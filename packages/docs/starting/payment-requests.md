@@ -189,12 +189,26 @@ const result = await coco.paymentRequests.incoming.claimPayload(request.id, payl
 console.log(result.operation.state);
 ```
 
-When a claim or recovery links a prepared Receive Operation, the attempt records
-the child's input fee and net amount. These amounts can be present while the
-attempt is still `receiving`. Check for `finalized` before treating the payment as settled.
+Coco checks the net amount before the first swap. For a 100-sat request with a
+1-sat mint input fee, a delivery of 100 sats returns a `rejected` attempt and
+leaves the request open. A delivery of 101 sats covers the request.
 
-If `claimPayload()` throws after the child Receive Operation is saved, the payment can still
-finish. On startup, Coco resumes a `prepared` child using its saved inputs and outputs.
+Coco saves the prepared Receive Operation, its output allocation and the attempt’s
+child ID, fee and net amount in one wallet transaction. These amounts can be present
+while the attempt is still `receiving`. Check for `finalized` before treating the
+payment as settled.
+
+If linking fails or the output keyset changes during preparation, the transport can
+redeliver the payload. On restart, Coco checks a saved payload against its hash
+before preparing it. A temporary failure leaves it available for another recovery
+pass. For older wallets, Coco can find an unlinked child by its attempt ID. If the
+child and payload are both missing, the wallet can accept redelivery.
+
+When a claim encounters an error, Coco checks the saved attempt and child. If the
+child has finalized, Coco can repair the local records and return the settled payment
+without another swap. If `claimPayload()` throws after the child is saved, the
+payment can still finish. On startup, Coco resumes a `prepared` child using its
+saved inputs and outputs.
 For an `executing` child, recovery first checks the wallet for output proofs saved by that
 child. If the wallet has the complete set, recovery can finalize the child offline.
 Otherwise it checks the inputs at the mint. It replays the saved swap if all inputs are
