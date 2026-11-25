@@ -42,6 +42,7 @@ import {
   type FinalizedReceiveOperation,
   type RolledBackReceiveOperation,
 } from './ReceiveOperation.ts';
+import { prepareReceiveToken } from './prepareReceiveToken.ts';
 import type { ReceiveOperationQueries } from './ReceiveOperationQueries.ts';
 import type { ReceiveRemote, ReceiveRemoteSession } from './ReceiveRemote.ts';
 
@@ -182,7 +183,7 @@ export class ReceiveOperationService {
   }
 
   async receive(token: Token | string): Promise<void> {
-    const prepared = await this.prepare(await this.init(token));
+    const prepared = await prepareReceiveToken(this, token);
     try {
       await this.execute(prepared);
     } catch (error) {
