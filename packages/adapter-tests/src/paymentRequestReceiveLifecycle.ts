@@ -14,10 +14,11 @@ import type { IntegrationTestOptions, IntegrationTestRunner } from './integratio
 
 type IngestPayload = PluginContext['paymentRequests']['incoming']['ingestPayload'];
 
-// Interrupt the caller only after the real adapter has committed the received attempt.
-export function afterDeliveryRecorded(
+// Interrupt the caller only after the real adapter has committed the requested attempt state.
+export function afterAttemptCommitted(
   repositories: Repositories,
   operationId: string,
+  state: 'received' | 'receiving',
   next: () => void | Promise<void>,
 ) {
   const transaction = repositories.withTransaction.bind(repositories);
@@ -27,7 +28,7 @@ export function afterDeliveryRecorded(
       await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
         operationId,
       );
-    if (attempts.some((attempt) => attempt.state === 'received')) {
+    if (attempts.some((attempt) => attempt.state === state)) {
       repositories.withTransaction = transaction;
       await next();
     }
@@ -38,7 +39,7 @@ export function afterDeliveryRecorded(
 function pauseAfterDelivery(repositories: Repositories, operationId: string) {
   const recorded = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  afterDeliveryRecorded(repositories, operationId, () => {
+  afterAttemptCommitted(repositories, operationId, 'received', () => {
     recorded.resolve();
     return resume.promise;
   });
@@ -110,16 +111,16 @@ export function createReceiveTestWallets(options: IntegrationTestOptions, mintAm
     return { open, repositories, restart };
   }
 
-  async function fundedPayload() {
+  async function fundedPayload(amount = 7, coverReceiverFees = true) {
     const { open: openPayer } = await createWallet();
     const payer = await openPayer();
     await payer.mint.addMint(mintUrl, { trusted: true });
-    await mintAmount(payer, mintUrl, 32, unit);
+    await mintAmount(payer, mintUrl, amount + 25, unit);
     const prepared = await payer.ops.send.prepare({
       mintUrl,
-      amount: 7,
+      amount,
       unit,
-      coverReceiverFees: true,
+      coverReceiverFees,
     });
     const { token } = await payer.ops.send.execute(prepared);
     return { id: 'during-activation', mint: mintUrl, unit, proofs: token.proofs };
@@ -516,7 +517,7 @@ export function runPaymentRequestReceiveLifecycleTests(
       await receiver.mint.addMint(mintUrl, { trusted: true });
       const incoming = receiver.paymentRequests.incoming;
       const request = await incoming.create({ requestId: funded.id, amount: 7, unit });
-      afterDeliveryRecorded(repositories, request.id, () => {
+      afterAttemptCommitted(repositories, request.id, 'received', () => {
         throw new Error('Session interrupted after acceptance');
       });
       const delivery = incoming.ingestPayload(payload);
@@ -579,6 +580,51 @@ export function runPaymentRequestReceiveLifecycleTests(
         (await second.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
       ).toBe(true);
     }, 30000);
+
+    for (const seedOutcome of ['available', 'unavailable'] as const) {
+      it(`returns the payment settled by another session when the original seed becomes ${seedOutcome}`, async () => {
+        const payload = await fundedPayload();
+        const paused = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        let pauseNextRead = false;
+        const { open, repositories } = await createWallet(async () => {
+          if (!pauseNextRead) return;
+          pauseNextRead = false;
+          paused.resolve();
+          await resume.promise;
+          if (seedOutcome === 'unavailable') throw new Error('Seed temporarily unavailable');
+        });
+        const first = await open();
+        const second = await open();
+        await first.mint.addMint(mintUrl, { trusted: true });
+        const request = await first.paymentRequests.incoming.create({
+          requestId: payload.id,
+          amount: 7,
+          unit,
+        });
+        pauseNextRead = true;
+        const claim = first.paymentRequests.incoming.claimPayload(request, payload);
+        try {
+          expect(await Promise.race([paused.promise, claim])).toBe(undefined);
+          await second.paymentRequests.incoming.recovery.run();
+          expect((await second.paymentRequests.incoming.get(request.id))?.state).toBe('completed');
+        } finally {
+          resume.resolve();
+        }
+        const result = await claim;
+        expect(result.attempt.state).toBe('finalized');
+        expect(result.attempt.receiveOperationId).toBe(result.receiveOperation?.id);
+        expect(await repositories.receiveOperationRepository.getByMintUrl(mintUrl)).toHaveLength(1);
+        expect(
+          await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+            request.id,
+          ),
+        ).toHaveLength(1);
+        expect((await first.wallet.balances.total({ units: [unit] })).spendable.toString()).toBe(
+          '7',
+        );
+      }, 30000);
+    }
 
     it('deduplicates in-flight and settled deliveries and detects message ID conflicts', async () => {
       const firstPayload = await fundedPayload();
