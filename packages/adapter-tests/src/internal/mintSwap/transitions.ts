@@ -519,8 +519,14 @@ export function runMintSwapTransitionContract(
         }),
       );
       await fixture.saveDestination('PAID');
+      const child = await fixture.repositories.mintOperationRepository.getById('destination-child');
+      if (child?.state !== 'pending') throw new Error('Expected pending destination child');
       const destination = await fixture.runner.run((tx) =>
-        tx.perform(beginMintExecution, { operationId: 'destination-child', now: 4_000 }),
+        tx.perform(beginMintExecution, {
+          operationId: 'destination-child',
+          now: 4_000,
+          expectedOutputData: child.outputData,
+        }),
       );
       if (destination.operation.state !== 'executing') throw new Error('Expected executing');
       const executing = destination.operation;

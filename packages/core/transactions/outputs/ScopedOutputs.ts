@@ -48,6 +48,11 @@ export interface ScopedOutputs {
   ): Promise<Counter | undefined>;
   getCounter(mintUrl: string, keysetId: string): Promise<Counter | null>;
   assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void>;
+  /**
+   * Confirm from stored metadata that each keyset is known and inactive, so outputs planned on it
+   * can no longer be issued and may be replaced by a new allocation.
+   */
+  assertInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<void>;
   /** Calculate the proof amount whose spendable value covers `amount` after input fees. */
   includeInputFees(input: {
     mintUrl: string;
@@ -102,6 +107,14 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
         JSON.stringify(Object.entries(activeKeys.keys).sort())
     ) {
       throw new ProofValidationError(`Active keyset ${activeKeys.id} changed after preflight`);
+    }
+  }
+
+  async assertInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<void> {
+    for (const id of keysetIds) {
+      const keyset = await this.keysets.getKeysetById(mintUrl, id);
+      if (!keyset || keyset.active)
+        throw new ProofValidationError(`Keyset ${id} is not confirmed inactive`);
     }
   }
 

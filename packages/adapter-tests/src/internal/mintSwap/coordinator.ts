@@ -1653,11 +1653,14 @@ export function runMintSwapCoordinatorContract(
       await fixture.prepare();
       const mint = await fixture.repositories.mintRepository.getMintByUrl(destinationUrl);
       await fixture.repositories.mintRepository.addOrUpdateMint({ ...mint, trusted: false });
+      const child = await fixture.repositories.mintOperationRepository.getById('destination-child');
+      if (child?.state !== 'pending') throw new Error('Expected pending destination child');
       await expect(
         fixture.runner.run((tx) =>
           tx.perform(beginMintExecution, {
             operationId: 'destination-child',
             now: 2_000,
+            expectedOutputData: child.outputData,
           }),
         ),
       ).rejects.toThrow();

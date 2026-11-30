@@ -14,7 +14,7 @@ import {
   type PendingOrLaterOperation,
 } from '@core/operations/mint/MintOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
-import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
+import { mapProofToCoreProof, normalizeMintUrl, type SerializedOutputData } from '@core/utils.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -32,6 +32,7 @@ import type {
   BeginMintExecutionInput,
   FailMintInput,
   PrepareMintInput,
+  ReserveMintQuoteForExecutionInput,
 } from './MintTransitionTypes.ts';
 
 /** Persist the complete output plan and its counter allocation in the caller's transaction. */
@@ -125,15 +126,49 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
   },
 );
 
-/** Ordinary issuance still requires current trust before reserving paid quote value. */
+/**
+ * Ordinary issuance still requires current trust before reserving paid quote value. Execution
+ * begins only on the output plan preflight checked against the submitting Wallet Instance; a plan
+ * another caller changed meanwhile is left untouched for a later attempt.
+ *
+ * With `replacement`, the expected plan's keysets must be stored inactive. The new Output
+ * Allocation and the reservation commit together, and only for a quote that is claimable now, so a
+ * pending operation never holds a partial replacement. The replaced positions stay consumed
+ * (ADR-0019).
+ */
 export const beginMintExecution = defineTransition<
   BeginMintExecutionInput,
   BeginMintExecutionResult
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
+  if (!sameOutputData(operation.outputData, input.expectedOutputData))
+    return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  return tx.perform(reserveMintQuoteForExecution, input);
+  const reservation = { operationId: input.operationId, now: input.now };
+  if (!input.replacement) return tx.perform(reserveMintQuoteForExecution, reservation);
+
+  if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
+  await tx.outputs.assertInactiveKeysets(operation.mintUrl, outputKeysetIds(operation));
+  const allocation = await tx.outputs.allocate({
+    mintUrl: operation.mintUrl,
+    unit: operation.unit,
+    activeKeys: input.replacement.activeKeys,
+    seed: input.replacement.seed,
+    keepAmount: operation.amount,
+    sendAmount: Amount.zero(),
+  });
+  const replanned: PendingMintOperation = {
+    ...operation,
+    outputData: allocation.outputData,
+    updatedAt: input.now,
+  };
+  assertMintOutputPlan(replanned);
+  await tx.mintOperations.update(replanned);
+  const started = await tx.perform(reserveMintQuoteForExecution, reservation);
+  // Claimability was established in this scope; anything else must not commit the allocation.
+  if (!started.changed) throw new Error(`Mint operation ${operation.id} could not be reserved`);
+  return { ...started, counter: allocation.counter };
 });
 
 /**
@@ -142,25 +177,12 @@ export const beginMintExecution = defineTransition<
  * a funded Mint Swap validates its paid source and exact destination child instead.
  */
 export const reserveMintQuoteForExecution = defineTransition<
-  BeginMintExecutionInput,
+  ReserveMintQuoteForExecutionInput,
   BeginMintExecutionResult
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
-  const quote = await tx.mintQuotes.getMintQuote(
-    operation.mintUrl,
-    operation.method,
-    operation.quoteId,
-  );
-  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
-  const facts = await tx.mintQuoteClaims.getFacts(operation, {
-    excludeOperationId: operation.id,
-  });
-  const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, operation.amount));
-  if (assessment.status === 'invalid')
-    throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
-  if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting')
-    return { operation, changed: false };
+  if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
   assertMintOutputPlan(operation);
   const executing: ExecutingMintOperation = {
     ...operation,
@@ -256,6 +278,35 @@ export const deferMintRecovery = defineTransition<DeferMintRecoveryInput, void>(
   },
 );
 
+/** Whether the quote can fund this operation now, read in the caller's scope. */
+async function canReserveMintQuote(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+): Promise<boolean> {
+  const quote = await tx.mintQuotes.getMintQuote(
+    operation.mintUrl,
+    operation.method,
+    operation.quoteId,
+  );
+  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
+  const facts = await tx.mintQuoteClaims.getFacts(operation, {
+    excludeOperationId: operation.id,
+  });
+  const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, operation.amount));
+  if (assessment.status === 'invalid')
+    throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
+  return !holdsAtomicQuote(quote, facts) && assessment.status !== 'waiting';
+}
+
+function outputKeysetIds(operation: PendingOrLaterOperation): string[] {
+  const { keep, send } = operation.outputData;
+  return [...new Set([...keep, ...send].map((output) => output.blindedMessage.id))];
+}
+
+function sameOutputData(a: SerializedOutputData, b: SerializedOutputData): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 async function requireOperation(tx: CoreTransaction, id: string): Promise<MintOperation> {
   const operation = await tx.mintOperations.getById(id);
   if (!operation) throw new Error(`Operation ${id} not found`);
@@ -271,7 +322,7 @@ function sameRequest(a: Exclude<MintOperation, { state: 'init' }>, b: ExecutingM
     a.amount.equals(b.amount) &&
     a.pubkey === b.pubkey &&
     a.request === b.request &&
-    JSON.stringify(a.outputData) === JSON.stringify(b.outputData)
+    sameOutputData(a.outputData, b.outputData)
   );
 }
 

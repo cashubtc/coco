@@ -3,7 +3,11 @@ import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
 import type { CoreEvents } from '../../events/types.ts';
 import { MintOperationError, OutputKeysetInactiveError } from '../../models/Error.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
-import { createBatchMintHarness, type BatchMintHarness } from '../fixtures/BatchMintHarness.ts';
+import {
+  createBatchMintHarness,
+  ownedKey,
+  type BatchMintHarness,
+} from '../fixtures/BatchMintHarness.ts';
 import { FakeBatchMint } from '../fixtures/BatchMintMint.ts';
 
 /** NUT-00 12002: the mint no longer accepts outputs on this keyset. */
@@ -275,23 +279,39 @@ describe('Keyset rejection', () => {
     expect(h.mint.batchRequests).toHaveLength(1);
   });
 
-  it('keeps a prepared Mint pending after a rejection clears the cached wallet on rotation', async () => {
-    const h = await setup();
-    await fund(h, 'fund', 8);
-    const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
-    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
-    const prepared = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
-      amount: 4,
-    });
-    // Learn of rotation via rejection (not TTL expiry) so WalletService cache invalidation is exercised.
-    await rotateByRejection(h, trigger.id);
-    const start = h.mint.requests.length;
+  it.each(['bolt11', 'bolt12', 'onchain'] as const)(
+    'claims the %s quote on the current keyset after a rejection clears the cached wallet on rotation',
+    async (method) => {
+      const h = await setup();
+      await fund(h, 'fund', 8);
+      const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+      await h.quote({
+        quote: 'q',
+        method,
+        amountPaid: 4,
+        ...(method === 'bolt11' ? { amount: 4 } : { pubkey: ownedKey.publicKeyHex }),
+      });
+      const prepared = await h.coco.ops.mint.prepare({
+        quote: { mintUrl, method, quoteId: 'q' },
+        amount: 4,
+      });
+      // Learn of rotation via rejection (not TTL expiry) so WalletService cache invalidation is exercised.
+      await rotateByRejection(h, trigger.id);
+      const start = h.mint.requests.length;
 
-    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow('cannot issue new outputs');
-    expect((await h.coco.ops.mint.get(prepared.id))?.state).toBe('pending');
-    expect(paths(h, start)).toEqual([]);
-  });
+      const executed = await h.coco.ops.mint.execute(prepared.id);
+
+      expect(executed).toMatchObject({ id: prepared.id, quoteId: 'q', state: 'finalized' });
+      // Reusable quotes are checked before the request; the metadata is not fetched again.
+      expect(paths(h, start)).toEqual([
+        ...(method === 'bolt11' ? [] : [`/v1/mint/quote/${method}/q`]),
+        `/v1/mint/${method}`,
+      ]);
+      const outputs = (h.mint.requests.at(-1)!.body as { outputs: Array<{ id: string }> }).outputs;
+      expect(new Set(outputs.map(({ id }) => id))).toEqual(new Set([h.mint.keysetId()]));
+      expect(await readyAmounts(h)).toEqual([4, 8]);
+    },
+  );
 
   it.each([
     ['pre-swap', 8, 0, true],
