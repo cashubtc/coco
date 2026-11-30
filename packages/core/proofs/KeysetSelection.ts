@@ -16,8 +16,24 @@ export function assertOutputKeyset(wallet: Wallet, id: string): void {
 }
 
 export function assertOutputKeysets(wallet: Wallet, outputs: SerializedOutputData): void {
-  const ids = new Set([...outputs.keep, ...outputs.send].map((output) => output.blindedMessage.id));
-  for (const id of ids) assertOutputKeyset(wallet, id);
+  for (const id of getOutputKeysetIds(outputs)) assertOutputKeyset(wallet, id);
+}
+
+/** The rollback reason stored when execution cancels an operation for an inactive output keyset. */
+export function inactiveOutputKeysetReason(keysetIds: readonly string[]): string {
+  return `Cancelled before submission: output keyset ${keysetIds.join(', ')} is inactive`;
+}
+
+/** The distinct keyset IDs that saved output plans ask the mint to sign on. */
+export function getOutputKeysetIds(
+  ...plans: readonly (SerializedOutputData | undefined)[]
+): string[] {
+  const ids = new Set<string>();
+  for (const plan of plans) {
+    for (const output of [...(plan?.keep ?? []), ...(plan?.send ?? [])])
+      ids.add(output.blindedMessage.id);
+  }
+  return [...ids];
 }
 
 /**

@@ -4,6 +4,7 @@ import type {
   InitReceiveOperation,
   PreparedReceiveOperation,
   FinalizedReceiveOperation,
+  RolledBackReceiveOperation,
 } from '@core/operations/receive/ReceiveOperation.ts';
 import type { CoreProof } from '@core/types.ts';
 
@@ -43,4 +44,9 @@ export interface ApplyReceiveResult {
   changed: boolean;
   savedProofs: CoreProof[];
   spentSecrets: string[];
+}
+
+export interface CancelReceiveForInactiveOutputKeysetsResult {
+  operation: RolledBackReceiveOperation;
+  inactiveKeysetIds: string[];
 }

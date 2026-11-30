@@ -35,6 +35,7 @@ import {
   applyMeltPending,
   applyMeltSwapResult,
   beginMeltExecution,
+  cancelMeltForInactiveOutputKeysets,
   cancelPreparedMelt,
   deferMeltRecovery,
   prepareMelt,
@@ -1612,6 +1613,31 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
     );
     expect(retained?.state).toBe('inflight');
     expect(retained?.usedByOperationId).toBe('settlement');
+  });
+
+  it('cancels a prepared Melt only for an output keyset stored as inactive', async () => {
+    await saveReadyProof(10);
+    await runner.run((tx) => tx.perform(prepareMelt, input('retired')));
+    const cancelIfInactive = () =>
+      runner.run((tx) =>
+        tx.perform(cancelMeltForInactiveOutputKeysets, { operationId: 'retired', now: 2_000 }),
+      );
+    expect(await cancelIfInactive()).toBeNull();
+    expect((await repositories.meltOperationRepository.getById('retired'))?.state).toBe('prepared');
+
+    const stored = (await repositories.keysetRepository.getKeysetById(mintUrl, keysetId))!;
+    await repositories.keysetRepository.updateKeyset({ ...stored, active: false });
+    expect(await cancelIfInactive()).toMatchObject({
+      operation: { state: 'rolled_back' },
+      inactiveKeysetIds: [keysetId],
+      releasedSecrets: ['input-10'],
+      changed: true,
+    });
+    expect(
+      (await repositories.proofRepository.getProofBySecret(mintUrl, 'input-10'))?.usedByOperationId,
+    ).toBeUndefined();
+    // A cancelled Melt is no longer prepared, so a repeated check changes nothing.
+    expect(await cancelIfInactive()).toBeNull();
   });
 
   it('cancels prepared operations but retains ambiguous executing resources', async () => {

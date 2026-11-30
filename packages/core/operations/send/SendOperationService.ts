@@ -15,6 +15,7 @@ import {
   applySendResult,
   beginSendExecution,
   cancelPreparedSend,
+  cancelSendForInactiveOutputKeysets,
   executeExactSend,
   failSendExecution,
   claimSendRecovery,
@@ -69,6 +70,7 @@ import {
 import {
   MintOperationError,
   UnknownMintError,
+  OutputKeysetInactiveError,
   ProofValidationError,
   OperationInProgressError,
   SendOperationConflictError,
@@ -121,9 +123,12 @@ const DEFINITIVE_SWAP_MINT_ERROR_CODES = new Set([
   10001, 11005, 11007, 11008, 11009, 11010, 11014, 11015, 12001, 12002, 12003,
 ]);
 
-type SwapExecutionOutcome =
+type SwapSubmissionOutcome =
   | { status: 'PENDING'; result: ApplySendResult }
   | { status: 'FAILED'; result: FailSendExecutionResult; error: MintOperationError };
+type SwapExecutionOutcome =
+  | SwapSubmissionOutcome
+  | { status: 'CANCELLED'; result: CancelPreparedSendResult; error: OutputKeysetInactiveError };
 
 export interface SendOperationServiceDependencies {
   operationQueries: SendOperationQueries;
@@ -387,6 +392,10 @@ export class SendOperationService {
       await this.publishFailedSwap(outcome.result);
       throw outcome.error;
     }
+    if (outcome.status === 'CANCELLED') {
+      await this.publishCancelledSend(outcome.result);
+      throw outcome.error;
+    }
     await this.publishAppliedSwap(outcome.result);
     return { operation: outcome.result.operation, token: outcome.result.operation.token! };
   }
@@ -398,21 +407,55 @@ export class SendOperationService {
     if (!operation.outputData) {
       throw new Error('Missing output data for swap operation');
     }
-    const remote = this.remote.open(
-      await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl),
-      operation.unit,
-      operation.outputData,
-    );
+    // A metadata load failure leaves the Send prepared; it is not evidence about the keyset.
+    const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    let remote: SendRemoteSession | undefined;
+    let openError: unknown;
+    try {
+      remote = this.remote.open(metadata, operation.unit, operation.outputData);
+    } catch (error) {
+      openError = error;
+    }
+    const canSubmit = remote !== undefined;
     const updatedAt = Date.now();
     const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
-    const begun = await this.transactionRunner.run((tx) =>
-      tx.perform(beginSendExecution, {
+    // Authorization rechecks committed keyset activity, so a refresh committed since the metadata
+    // read is honored. Only a keyset stored as inactive cancels; other checks leave it prepared.
+    const started = await this.transactionRunner.run(async (tx) => {
+      const cancelled = await tx.perform(cancelSendForInactiveOutputKeysets, {
         operationId: operation.id,
         updatedAt,
-        memo,
-      }),
+      });
+      if (cancelled || !canSubmit) return { cancelled };
+      return {
+        begun: await tx.perform(beginSendExecution, {
+          operationId: operation.id,
+          updatedAt,
+          memo,
+        }),
+      };
+    });
+    if (started.cancelled) {
+      const { inactiveKeysetIds, ...result } = started.cancelled;
+      return {
+        status: 'CANCELLED',
+        result,
+        error: new OutputKeysetInactiveError(
+          'send',
+          operation.id,
+          operation.mintUrl,
+          inactiveKeysetIds,
+          openError,
+        ),
+      };
+    }
+    if (!started.begun || !remote) throw openError;
+    return this.submitPersistedSwap(
+      started.begun.operation,
+      started.begun.request,
+      remote,
+      'initial',
     );
-    return this.submitPersistedSwap(begun.operation, begun.request, remote, 'initial');
   }
 
   private async submitPersistedSwap(
@@ -420,7 +463,7 @@ export class SendOperationService {
     request: SwapTransportRequest,
     remote: SendRemoteSession,
     submission: 'initial' | 'replay',
-  ): Promise<SwapExecutionOutcome> {
+  ): Promise<SwapSubmissionOutcome> {
     let result: Awaited<ReturnType<SendRemoteSession['swap']>>;
     try {
       result = await remote.swap(request);

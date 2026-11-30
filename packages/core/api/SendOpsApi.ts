@@ -91,6 +91,10 @@ export class SendOpsApi {
    * Accepts either a prepared operation object or its ID. The latest operation
    * state is always reloaded before execution. When provided, `options.memo`
    * is trimmed and persisted on the returned token; whitespace-only memos are omitted.
+   *
+   * A swap Send whose saved outputs use a keyset that the stored mint metadata marks inactive is
+   * cancelled without contacting the mint: its inputs are released and the call rejects with
+   * `OutputKeysetInactiveError`. Prepare a new Send to retry.
    */
   async execute(
     operationOrId: SendOperation | string,

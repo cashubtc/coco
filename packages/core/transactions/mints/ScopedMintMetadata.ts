@@ -11,6 +11,11 @@ export interface ScopedMintMetadata {
   assertTrusted(mintUrl: string): Promise<void>;
   assertSupports(mintUrl: string, nuts: readonly (7 | 9 | 20)[]): Promise<void>;
   applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult>;
+  /**
+   * The given keyset IDs that committed metadata explicitly marks inactive. A keyset without a
+   * stored record is not reported: missing metadata is not evidence of retirement.
+   */
+  findInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<string[]>;
 }
 
 /** Cache persistence shared by owning transactions; remote metadata cannot change mint trust. */
@@ -64,6 +69,15 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
       if (!mint?.mintInfo.nuts[nut]?.supported)
         throw new ProofValidationError(`Mint does not support NUT-${nut}`);
     }
+  }
+
+  async findInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<string[]> {
+    const inactive: string[] = [];
+    for (const id of new Set(keysetIds)) {
+      const keyset = await this.keysets.getKeysetById(mintUrl, id);
+      if (keyset?.active === false) inactive.push(id);
+    }
+    return inactive;
   }
 
   async applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult> {

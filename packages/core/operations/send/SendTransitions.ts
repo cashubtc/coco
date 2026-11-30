@@ -1,6 +1,7 @@
 import { Amount, sumProofs, type Token } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, SendOperationConflictError } from '@core/models/Error.ts';
+import { getOutputKeysetIds, inactiveOutputKeysetReason } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -34,6 +35,8 @@ import type {
   BeginSendExecutionResult,
   CancelPreparedSendInput,
   CancelPreparedSendResult,
+  CancelSendForInactiveOutputKeysetsInput,
+  CancelSendForInactiveOutputKeysetsResult,
   ExecuteExactSendInput,
   ExecuteExactSendResult,
   FailSendExecutionInput,
@@ -586,6 +589,30 @@ export const cancelPreparedSend = defineTransition<
     releasedInputSecrets: [...current.inputProofSecrets],
     changed: true,
   };
+});
+
+/**
+ * Cancel a prepared swap Send instead of authorizing it when committed mint metadata marks a
+ * keyset of its saved output plan inactive. Otherwise, including when the Send is no longer
+ * prepared, changes nothing and returns null so that the caller's authorization decides.
+ */
+export const cancelSendForInactiveOutputKeysets = defineTransition<
+  CancelSendForInactiveOutputKeysetsInput,
+  CancelSendForInactiveOutputKeysetsResult | null
+>(async (tx, input) => {
+  const current = await tx.sendOperations.getById(input.operationId);
+  if (current?.state !== 'prepared' || !current.needsSwap) return null;
+  const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+    current.mintUrl,
+    getOutputKeysetIds(current.outputData),
+  );
+  if (inactiveKeysetIds.length === 0) return null;
+  const cancelled = await tx.perform(cancelPreparedSend, {
+    operationId: current.id,
+    updatedAt: input.updatedAt,
+    reason: inactiveOutputKeysetReason(inactiveKeysetIds),
+  });
+  return { ...cancelled, inactiveKeysetIds };
 });
 
 export const failSendExecution = defineTransition<FailSendExecutionInput, FailSendExecutionResult>(
