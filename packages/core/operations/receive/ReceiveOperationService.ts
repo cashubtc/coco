@@ -13,6 +13,7 @@ import type { P2pkSigner } from '@core/keypairs/P2pkSigner.ts';
 import type { Logger } from '@core/logging/Logger.ts';
 import {
   MintOperationError,
+  OutputKeysetInactiveError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
@@ -53,6 +54,7 @@ import {
   applyReceiveResult,
   failReceiveExecution,
   cancelReceive,
+  cancelReceiveForInactiveOutputKeysets,
   cleanupReceiveInit,
 } from './ReceiveTransitions.ts';
 import type { ApplyReceiveResult } from './ReceiveTransitionTypes.ts';
@@ -199,15 +201,40 @@ export class ReceiveOperationService {
           id,
           `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
         );
-      // Metadata loading can fail without turning a never-submitted operation into executing.
-      const remote = await this.openRemote(current);
+      // Metadata loading can fail without turning a never-submitted operation into executing,
+      // and is not evidence about the output keyset.
+      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(current.mintUrl);
+      let remote: ReceiveRemoteSession | undefined;
+      let openError: unknown;
+      try {
+        remote = this.deps.remote.open(metadata, current.unit, current.outputData);
+      } catch (error) {
+        openError = error;
+      }
+      const canSubmit = remote !== undefined;
       const executingInput = {
         operationId: id,
         updatedAt: Date.now(),
       };
-      const executing = await this.deps.transactionRunner.run((tx) =>
-        tx.perform(beginReceiveExecution, executingInput),
-      );
+      // Authorization rechecks committed keyset activity, so a refresh committed since the
+      // metadata read is honored. Only a keyset stored as inactive cancels.
+      const started = await this.deps.transactionRunner.run(async (tx) => {
+        const cancelled = await tx.perform(cancelReceiveForInactiveOutputKeysets, executingInput);
+        if (cancelled || !canSubmit) return { cancelled };
+        return { executing: await tx.perform(beginReceiveExecution, executingInput) };
+      });
+      if (started.cancelled) {
+        this.publishRolledBack(publications, started.cancelled.operation);
+        throw new OutputKeysetInactiveError(
+          'receive',
+          id,
+          current.mintUrl,
+          started.cancelled.inactiveKeysetIds,
+          openError,
+        );
+      }
+      if (!started.executing || !remote) throw openError;
+      const executing = started.executing;
       let received: Proof[];
       try {
         received = await remote.receive(executing);
@@ -396,11 +423,7 @@ export class ReceiveOperationService {
 
   private async openRemote(operation: ReceiveOperation) {
     const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
-    return this.deps.remote.open(
-      metadata,
-      operation.unit,
-      operation.state === 'prepared' ? operation.outputData : undefined,
-    );
+    return this.deps.remote.open(metadata, operation.unit);
   }
 
   async recoverPendingOperations(): Promise<void> {

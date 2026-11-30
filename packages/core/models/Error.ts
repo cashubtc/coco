@@ -153,6 +153,30 @@ export class ReceiveOperationConflictError extends Error {
   }
 }
 
+/**
+ * Execution cancelled a prepared Send, Receive or Melt instead of submitting it, because the
+ * committed mint metadata marks a keyset of its saved output plan inactive, so the mint would not
+ * sign those outputs. Nothing was sent to the mint, the operation is `rolled_back` and owned input
+ * proofs are released. Prepare a new operation to retry; it plans outputs on an active keyset.
+ */
+export class OutputKeysetInactiveError extends Error {
+  constructor(
+    readonly operationType: 'send' | 'receive' | 'melt',
+    readonly operationId: string,
+    readonly mintUrl: string,
+    readonly keysetIds: readonly string[],
+    cause?: unknown,
+  ) {
+    super(
+      `${operationType[0]!.toUpperCase()}${operationType.slice(1)} operation ${operationId} was ` +
+        `cancelled before submission: output keyset ` +
+        `${keysetIds.join(', ')} at ${mintUrl} is inactive`,
+    );
+    this.name = 'OutputKeysetInactiveError';
+    if (cause !== undefined) (this as unknown as { cause?: unknown }).cause = cause;
+  }
+}
+
 export class AuthSessionError extends Error {
   readonly mintUrl: string;
   constructor(mintUrl: string, message?: string, cause?: unknown) {

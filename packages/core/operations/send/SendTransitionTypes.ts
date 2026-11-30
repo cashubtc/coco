@@ -131,6 +131,15 @@ export interface CancelPreparedSendResult {
   changed: boolean;
 }
 
+export interface CancelSendForInactiveOutputKeysetsInput {
+  operationId: string;
+  updatedAt: number;
+}
+
+export interface CancelSendForInactiveOutputKeysetsResult extends CancelPreparedSendResult {
+  inactiveKeysetIds: string[];
+}
+
 export interface CompletePendingSendInput {
   operationId: string;
   updatedAt: number;

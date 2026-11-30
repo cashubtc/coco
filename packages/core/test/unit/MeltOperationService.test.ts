@@ -24,6 +24,7 @@ import {
   applyMeltPending,
   applyMeltSwapResult,
   beginMeltExecution,
+  cancelMeltForInactiveOutputKeysets,
   deferMeltRecovery,
   releaseMeltAfterNonPayment,
 } from '../../operations/melt/MeltTransitions.ts';
@@ -112,6 +113,8 @@ describe('MeltOperationService coordinator', () => {
             perform: async (transition: unknown, input: any) => {
               // No Mint Swap coordinates these operations.
               if (transition === assertOrdinaryChildWork) return;
+              // Committed metadata keeps the output keysets active.
+              if (transition === cancelMeltForInactiveOutputKeysets) return null;
               performed.push(transition);
               transitionInputs.push(input);
               if (transition === beginMeltExecution) {

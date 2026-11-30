@@ -14,7 +14,7 @@ import {
   type PendingOrLaterOperation,
 } from '@core/operations/mint/MintOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
-import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
+import { mapProofToCoreProof, normalizeMintUrl, type SerializedOutputData } from '@core/utils.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -32,6 +32,7 @@ import type {
   BeginMintExecutionInput,
   FailMintInput,
   PrepareMintInput,
+  ReserveMintQuoteForExecutionInput,
 } from './MintTransitionTypes.ts';
 
 /** Persist the complete output plan and its counter allocation in the caller's transaction. */
@@ -125,15 +126,56 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
   },
 );
 
-/** Ordinary issuance still requires current trust before reserving paid quote value. */
+/**
+ * Ordinary issuance still requires current trust before reserving paid quote value. Execution
+ * begins only on the output plan preflight checked against the submitting Wallet Instance; a plan
+ * another caller changed meanwhile is left untouched for a later attempt.
+ *
+ * With `replacement`, the expected plan's keysets must be stored inactive. The new Output
+ * Allocation and the reservation commit together, and only for a quote that is claimable now, so a
+ * pending operation never holds a partial replacement. The replaced positions stay consumed
+ * (ADR-0019).
+ */
 export const beginMintExecution = defineTransition<
   BeginMintExecutionInput,
   BeginMintExecutionResult
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
+  if (!sameOutputData(operation.outputData, input.expectedOutputData))
+    return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  return tx.perform(reserveMintQuoteForExecution, input);
+  if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
+  assertMintOutputPlan(operation);
+  // A valid Mint plan has exactly one keyset. Check its latest committed status even when
+  // preflight planned to keep it, since another session may have refreshed metadata since.
+  const keysetId = operation.outputData.keep[0]!.blindedMessage.id;
+  const active = await tx.mintMetadata.getKeysetActivity(operation.mintUrl, keysetId);
+  if (!input.replacement) {
+    if (active !== true)
+      throw new ProofValidationError(`Keyset ${keysetId} is not confirmed active`);
+    return markMintExecuting(tx, operation, input.now);
+  }
+  if (active !== false)
+    throw new ProofValidationError(`Keyset ${keysetId} is not confirmed inactive`);
+  if (await tx.mintSwapOperations.getByChild('mint', operation.id))
+    throw new ProofValidationError('A Mint Swap destination must retain its prepared output plan');
+  const allocation = await tx.outputs.allocate({
+    mintUrl: operation.mintUrl,
+    unit: operation.unit,
+    activeKeys: input.replacement.activeKeys,
+    seed: input.replacement.seed,
+    keepAmount: operation.amount,
+    sendAmount: Amount.zero(),
+  });
+  const replanned: PendingMintOperation = {
+    ...operation,
+    outputData: allocation.outputData,
+    updatedAt: input.now,
+  };
+  assertMintOutputPlan(replanned);
+  const started = await markMintExecuting(tx, replanned, input.now);
+  return { ...started, counter: allocation.counter };
 });
 
 /**
@@ -142,35 +184,30 @@ export const beginMintExecution = defineTransition<
  * a funded Mint Swap validates its paid source and exact destination child instead.
  */
 export const reserveMintQuoteForExecution = defineTransition<
-  BeginMintExecutionInput,
+  ReserveMintQuoteForExecutionInput,
   BeginMintExecutionResult
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
-  const quote = await tx.mintQuotes.getMintQuote(
-    operation.mintUrl,
-    operation.method,
-    operation.quoteId,
-  );
-  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
-  const facts = await tx.mintQuoteClaims.getFacts(operation, {
-    excludeOperationId: operation.id,
-  });
-  const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, operation.amount));
-  if (assessment.status === 'invalid')
-    throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
-  if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting')
-    return { operation, changed: false };
+  if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
   assertMintOutputPlan(operation);
+  return markMintExecuting(tx, operation, input.now);
+});
+
+async function markMintExecuting(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+  now: number,
+): Promise<BeginMintExecutionResult> {
   const executing: ExecutingMintOperation = {
     ...operation,
     state: 'executing',
-    updatedAt: input.now,
+    updatedAt: now,
     error: undefined,
   };
   await tx.mintOperations.update(executing);
   return { operation: executing, changed: true };
-});
+}
 
 /** Exact output proofs and finalized issuance commit together. Remote accounting is not fabricated. */
 export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintResult>(
@@ -256,6 +293,30 @@ export const deferMintRecovery = defineTransition<DeferMintRecoveryInput, void>(
   },
 );
 
+/** Whether the quote can fund this operation now, read in the caller's scope. */
+async function canReserveMintQuote(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+): Promise<boolean> {
+  const quote = await tx.mintQuotes.getMintQuote(
+    operation.mintUrl,
+    operation.method,
+    operation.quoteId,
+  );
+  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
+  const facts = await tx.mintQuoteClaims.getFacts(operation, {
+    excludeOperationId: operation.id,
+  });
+  const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, operation.amount));
+  if (assessment.status === 'invalid')
+    throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
+  return !holdsAtomicQuote(quote, facts) && assessment.status !== 'waiting';
+}
+
+function sameOutputData(a: SerializedOutputData, b: SerializedOutputData): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 async function requireOperation(tx: CoreTransaction, id: string): Promise<MintOperation> {
   const operation = await tx.mintOperations.getById(id);
   if (!operation) throw new Error(`Operation ${id} not found`);
@@ -271,7 +332,7 @@ function sameRequest(a: Exclude<MintOperation, { state: 'init' }>, b: ExecutingM
     a.amount.equals(b.amount) &&
     a.pubkey === b.pubkey &&
     a.request === b.request &&
-    JSON.stringify(a.outputData) === JSON.stringify(b.outputData)
+    sameOutputData(a.outputData, b.outputData)
   );
 }
 

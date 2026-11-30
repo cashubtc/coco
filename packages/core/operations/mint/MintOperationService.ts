@@ -1,4 +1,4 @@
-import { Amount, type Proof } from '@cashu/cashu-ts';
+import { Amount, type MintKeys, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { allowsOrdinaryWork } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { MintOperationRepository, ProofRepository } from '../../repositories';
@@ -17,6 +17,7 @@ import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
 import type { KeysetRejectionRefresh } from '../../services/KeysetRejectionRefresh';
 import { isKeysetRejection } from '../../infra/KeysetRejection';
+import { publishDeferred, type DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
@@ -49,7 +50,11 @@ import {
   deferMintRecovery,
 } from './MintTransitions.ts';
 import type { PrepareMintResult } from './MintTransitionTypes.ts';
-import { assertOutputKeysets, createKeyChain } from '../../proofs/KeysetSelection.ts';
+import {
+  assertOutputKeyset,
+  createKeyChain,
+  getOutputKeysetIds,
+} from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 export interface ClaimMintQuoteOptions {
@@ -85,7 +90,7 @@ export class MintOperationService {
         MintService,
         'isTrustedMint' | 'assertMethodUnitSupported' | 'refreshAndCommitIfStale'
       >;
-      walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+      walletService: Pick<WalletService, 'getWalletWithActiveKeysetId' | 'clearCache'>;
       /** Refreshes the mint's metadata after the mint rejects a submission for its keyset. */
       keysetRejectionRefresh: Pick<KeysetRejectionRefresh, 'refreshAfter'>;
       mintAdapter: MintAdapter;
@@ -264,6 +269,8 @@ export class MintOperationService {
 
   private async executeReadyOperation(operationId: string): Promise<MintOperation> {
     const releaseLock = await this.acquireOperationLockAfterWait(operationId);
+    const publications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication = (publish) => publications.push(publish);
     try {
       const operation = await this.dependencies.mintOperationQueries.getById(operationId);
       if (operation && isTerminalOperation(operation)) {
@@ -280,19 +287,25 @@ export class MintOperationService {
         throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);
       }
 
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        operation.mintUrl,
-        operation.unit,
+      const { wallet, replacement } = await this.planSubmission(
+        operation as PendingMintOperation,
+        defer,
       );
-      assertOutputKeysets(wallet, operation.outputData);
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
-        tx.perform(beginMintExecution, { operationId, now }),
+        tx.perform(beginMintExecution, {
+          operationId,
+          now,
+          expectedOutputData: operation.outputData,
+          replacement,
+        }),
       );
       if (!authorization.changed || authorization.operation.state !== 'executing')
         return authorization.operation;
       const executing = authorization.operation;
 
+      const counter = authorization.counter;
+      if (counter) defer(() => this.publishCommittedEvent('counter:updated', counter));
       await this.publishCommittedEvent('mint-op:executing', {
         mintUrl: executing.mintUrl,
         operationId: executing.id,
@@ -344,7 +357,71 @@ export class MintOperationService {
       }
     } finally {
       releaseLock();
+      await publishDeferred(publications);
     }
+  }
+
+  /**
+   * Decide which outputs a pending operation submits and the Wallet Instance that submits them.
+   *
+   * Stored metadata decides, refreshed only under the usual staleness policy. Outputs on a keyset
+   * that is still active are submitted unchanged, even when another keyset is now preferred. Outputs
+   * on a keyset stored as inactive can never be issued, so a replacement is allocated on the
+   * keyset `prepare` would choose now; `beginMintExecution` commits it with the reservation.
+   * A cached Wallet Instance built from older metadata is rebuilt once when it does not accept the
+   * chosen keyset. Any failure here leaves the operation pending, unsubmitted and unallocated.
+   */
+  private async planSubmission(
+    operation: PendingMintOperation,
+    defer: DeferPublication,
+  ): Promise<{
+    wallet: Wallet;
+    replacement?: { activeKeys: MintKeys; seed: Uint8Array };
+  }> {
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+      operation.mintUrl,
+      defer,
+    );
+    const savedIds = getOutputKeysetIds(operation.outputData);
+    const retired = metadata.keysets.some(
+      (keyset) => savedIds.includes(keyset.id) && keyset.active === false,
+    );
+    let replacement: { activeKeys: MintKeys; seed: Uint8Array } | undefined;
+    if (retired) {
+      const activeKeys = createKeyChain(operation.mintUrl, operation.unit, metadata.keysets)
+        .getCheapestKeyset()
+        .toMintKeys();
+      if (!activeKeys) throw new ProofValidationError('Active keyset is missing mint keys');
+      this.dependencies.logger?.info('Replacing mint outputs planned on an inactive keyset', {
+        operationId: operation.id,
+        mintUrl: operation.mintUrl,
+        savedKeysetIds: savedIds,
+        keysetId: activeKeys.id,
+      });
+      replacement = { activeKeys, seed: await this.dependencies.loadSeed() };
+    }
+    const keysetIds = replacement ? [replacement.activeKeys.id] : savedIds;
+    const loadWallet = async () =>
+      (
+        await this.dependencies.walletService.getWalletWithActiveKeysetId(
+          operation.mintUrl,
+          operation.unit,
+          defer,
+        )
+      ).wallet;
+    const assertAccepts = (wallet: Wallet) => {
+      for (const id of keysetIds) assertOutputKeyset(wallet, id);
+    };
+    let wallet = await loadWallet();
+    try {
+      assertAccepts(wallet);
+    } catch {
+      // The cached Wallet Instance can predate the stored metadata this decision used.
+      this.dependencies.walletService.clearCache(operation.mintUrl, operation.unit);
+      wallet = await loadWallet();
+      assertAccepts(wallet);
+    }
+    return { wallet, replacement };
   }
 
   async finalize(operationId: string): Promise<MintOperation> {

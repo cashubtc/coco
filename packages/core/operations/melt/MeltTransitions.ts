@@ -3,6 +3,7 @@ import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { MeltQuote } from '@core/models/MeltQuote.ts';
 import { resolveOnchainMeltFeeOption } from '@core/models/MeltQuote.ts';
+import { getOutputKeysetIds, inactiveOutputKeysetReason } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import {
@@ -34,6 +35,8 @@ import type {
   ApplyMeltSwapResultInput,
   BeginMeltExecutionInput,
   BeginMeltExecutionResult,
+  CancelMeltForInactiveOutputKeysetsInput,
+  CancelMeltForInactiveOutputKeysetsResult,
   CancelPreparedMeltInput,
   CancelPreparedMeltResult,
   CleanupMeltInitResult,
@@ -487,6 +490,30 @@ export const cancelPreparedMelt = defineTransition<
     releasedSecrets: current.inputProofSecrets,
     changed: true,
   };
+});
+
+/**
+ * Cancel a prepared Melt instead of authorizing it when committed mint metadata marks a keyset of
+ * its saved change or pre-swap output plan inactive. Otherwise, including when the Melt is no
+ * longer prepared, changes nothing and returns null so that the caller's authorization decides.
+ */
+export const cancelMeltForInactiveOutputKeysets = defineTransition<
+  CancelMeltForInactiveOutputKeysetsInput,
+  CancelMeltForInactiveOutputKeysetsResult | null
+>(async (tx, input) => {
+  const current = await tx.meltOperations.getById(input.operationId);
+  if (current?.state !== 'prepared') return null;
+  const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+    current.mintUrl,
+    getOutputKeysetIds(current.changeOutputData, current.swapOutputData),
+  );
+  if (inactiveKeysetIds.length === 0) return null;
+  const cancelled = await tx.perform(cancelPreparedMelt, {
+    operationId: current.id,
+    reason: inactiveOutputKeysetReason(inactiveKeysetIds),
+    now: input.now,
+  });
+  return { ...cancelled, inactiveKeysetIds };
 });
 
 /** Remove legacy init rows and any reservation that an interrupted legacy prepare left behind. */

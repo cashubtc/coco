@@ -77,7 +77,13 @@ export type MintRejection = { code: number; detail?: string };
  * script its rejection.
  */
 export class FakeBatchMint {
-  readonly keysets = ['sat', 'usd'].map((unit) => {
+  /** `feePpk` is the input fee the mint advertises for the keyset, 0 when unset. */
+  readonly keysets: Array<{
+    unit: string;
+    keys: ReturnType<typeof createNewMintKeys>;
+    active: boolean;
+    feePpk?: number;
+  }> = ['sat', 'usd'].map((unit) => {
     const keys = createNewMintKeys(10, keysetSeed(unit), { unit });
     return { unit, keys, active: true };
   });
@@ -204,11 +210,11 @@ export class FakeBatchMint {
     if (path === '/v1/keysets')
       return json({
         keysets: [
-          ...this.keysets.map(({ unit, keys, active }) => ({
+          ...this.keysets.map(({ unit, keys, active, feePpk }) => ({
             id: keys.keysetId,
             unit,
             active,
-            input_fee_ppk: 0,
+            input_fee_ppk: feePpk ?? 0,
           })),
           ...this.advertisedKeysets,
         ],
@@ -278,6 +284,8 @@ export class FakeBatchMint {
     if (mintMatch) {
       const rejection = this.mintRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
+      if (this.hasInactiveOutput(body.outputs as WireOutput[]))
+        return error(12002, 'Keyset is inactive');
       const result = this.issue(mintMatch[1] as Method, {
         quotes: [body.quote],
         // Reusable quotes mint the outputs' total, as NUT-04 requests carry no amount for them.
@@ -348,6 +356,12 @@ export class FakeBatchMint {
     if (behavior === 'issue-then-drop') throw new TypeError('connection reset');
     if (behavior === 'short') result.signatures.pop();
     return json(result);
+  }
+
+  private hasInactiveOutput(outputs: WireOutput[]): boolean {
+    return outputs.some((output) =>
+      this.keysets.some((keyset) => keyset.keys.keysetId === output.id && !keyset.active),
+    );
   }
 
   /** Validate the complete request first, then issue atomically. */

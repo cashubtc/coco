@@ -22,7 +22,10 @@ import {
   failMint,
   deferMintRecovery,
 } from '../../operations/mint/MintTransitions.ts';
-import type { PrepareMintInput } from '../../operations/mint/MintTransitionTypes.ts';
+import type {
+  BeginMintExecutionInput,
+  PrepareMintInput,
+} from '../../operations/mint/MintTransitionTypes.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import { deserializeOutputData } from '../../utils.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -145,11 +148,30 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
   });
   afterEach(() => database?.close());
 
+  /** Begin execution on the plan the operation holds now, as the coordinator's preflight does. */
+  async function begin(
+    operationId: string,
+    now: number,
+    options: {
+      runner?: RepositoryCoreTransactionRunner;
+      replacement?: BeginMintExecutionInput['replacement'];
+    } = {},
+  ) {
+    const pending = await repositories.mintOperationRepository.getById(operationId);
+    if (pending?.state !== 'pending') throw new Error('Expected pending operation');
+    return (options.runner ?? runner).run((tx) =>
+      tx.perform(beginMintExecution, {
+        operationId,
+        now,
+        expectedOutputData: pending.outputData,
+        replacement: options.replacement,
+      }),
+    );
+  }
+
   async function executing(method: PrepareMintInput['method'] = 'bolt11', id = 'mint-1') {
     await runner.run((tx) => tx.perform(prepareMint, input(id, method)));
-    const result = await runner.run((tx) =>
-      tx.perform(beginMintExecution, { operationId: id, now: 2000 }),
-    );
+    const result = await begin(id, 2000);
     if (result.operation.state !== 'executing') throw new Error('Expected executing operation');
     return result.operation;
   }
@@ -254,13 +276,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       'executing',
     );
     await runner.run((tx) => tx.perform(prepareMint, input('sibling', 'bolt12')));
-    expect(
-      (
-        await runner.run((tx) =>
-          tx.perform(beginMintExecution, { operationId: 'sibling', now: 3000 }),
-        )
-      ).operation.state,
-    ).toBe('pending');
+    expect((await begin('sibling', 3000)).operation.state).toBe('pending');
   });
 
   it('rejects mismatched output proofs and stale operation results without persisting candidates', async () => {
@@ -340,8 +356,8 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     await runner.run((tx) => tx.perform(prepareMint, input('second', 'onchain')));
     const otherRunner = new RepositoryCoreTransactionRunner(repositories);
     const results = await Promise.all([
-      runner.run((tx) => tx.perform(beginMintExecution, { operationId: 'first', now: 2000 })),
-      otherRunner.run((tx) => tx.perform(beginMintExecution, { operationId: 'second', now: 2000 })),
+      begin('first', 2000),
+      begin('second', 2000, { runner: otherRunner }),
     ]);
     expect(results.map((result) => result.operation.state).sort()).toEqual([
       'executing',
@@ -433,5 +449,168 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     expect((await repositories.mintOperationRepository.getById(operation.id))?.state).toBe(
       'executing',
     );
+  });
+  describe('replacing outputs on an inactive keyset', () => {
+    // Same keys, another id: the id commits to the fee.
+    const replacementId = testMintKeysetId('sat', { input_fee_ppk: 100 });
+    const replacement = () => ({
+      activeKeys: { id: replacementId, unit: 'sat', keys: testMintKeypairs },
+      seed: new Uint8Array(64).fill(1),
+    });
+    const counter = async (id: string) =>
+      (await repositories.counterRepository.getCounter(mintUrl, id))?.counter;
+    const setActive = (id: string, active: boolean, feePpk = 0) =>
+      repositories.keysetRepository.addKeyset({
+        mintUrl,
+        id,
+        unit: 'sat',
+        keypairs: testMintKeypairs,
+        active,
+        feePpk,
+      });
+    const rotate = async () => {
+      await setActive(keysetId, false);
+      await setActive(replacementId, true, 100);
+    };
+    const keysetIds = (operation: { outputData: PendingMintOperation['outputData'] }) => [
+      ...new Set(operation.outputData.keep.map((output) => output.blindedMessage.id)),
+    ];
+
+    it.each([...methods])(
+      'commits %s replacement outputs with the reservation in one step',
+      async (method) => {
+        const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-1', method)));
+        await rotate();
+
+        const result = await begin('mint-1', 2000, { replacement: replacement() });
+
+        expect(result.changed).toBe(true);
+        expect(result.operation.state).toBe('executing');
+        if (result.operation.state !== 'executing') throw new Error('Expected executing');
+        expect(keysetIds(result.operation)).toEqual([replacementId]);
+        expect(result.operation.outputData).not.toEqual(prepared.operation.outputData);
+        expect(result.counter).toEqual({ mintUrl, keysetId: replacementId, counter: 1 });
+        // The replaced positions stay consumed.
+        expect(await counter(keysetId)).toBe(1);
+        expect(await counter(replacementId)).toBe(1);
+        const stored = await repositories.mintOperationRepository.getById('mint-1');
+        expect(stored).toEqual(result.operation);
+        expect(stored && { id: stored.id, quoteId: stored.quoteId, amount: stored.amount }).toEqual(
+          { id: 'mint-1', quoteId: method, amount: Amount.from(8) },
+        );
+      },
+    );
+
+    it.each(['inactive', 'missing'] as const)(
+      'keeps the original request pending when its keyset becomes %s after preflight',
+      async (state) => {
+        const prepared = await runner.run((tx) => tx.perform(prepareMint, input()));
+        if (state === 'inactive') await rotate();
+        else await repositories.keysetRepository.deleteKeyset(mintUrl, keysetId);
+        await expect(begin('mint-1', 2000)).rejects.toThrow('not confirmed active');
+        expect(await repositories.mintOperationRepository.getById('mint-1')).toEqual(
+          prepared.operation,
+        );
+        expect(await counter(replacementId)).toBeUndefined();
+      },
+    );
+
+    it('refuses a replacement while the saved keyset is still active', async () => {
+      const prepared = await runner.run((tx) => tx.perform(prepareMint, input()));
+      await setActive(replacementId, true, 100);
+
+      await expect(begin('mint-1', 2000, { replacement: replacement() })).rejects.toThrow(
+        'not confirmed inactive',
+      );
+
+      expect(await repositories.mintOperationRepository.getById('mint-1')).toEqual(
+        prepared.operation,
+      );
+      expect(await counter(replacementId)).toBeUndefined();
+    });
+
+    it('allocates nothing while the quote cannot fund the operation', async () => {
+      const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-1', 'bolt12')));
+      await runner.run((tx) =>
+        tx.perform(prepareMint, { ...input('sibling', 'bolt12'), now: 1500 }),
+      );
+      await begin('sibling', 1500);
+      await rotate();
+
+      const result = await begin('mint-1', 2000, { replacement: replacement() });
+
+      expect(result.changed).toBe(false);
+      expect(result.counter).toBeUndefined();
+      expect(await repositories.mintOperationRepository.getById('mint-1')).toEqual(
+        prepared.operation,
+      );
+      expect(await counter(replacementId)).toBeUndefined();
+    });
+
+    it('leaves a plan another caller already replaced untouched', async () => {
+      await runner.run((tx) => tx.perform(prepareMint, input()));
+      const stale = await repositories.mintOperationRepository.getById('mint-1');
+      if (stale?.state !== 'pending') throw new Error('Expected pending');
+      await rotate();
+      const otherRunner = new RepositoryCoreTransactionRunner(repositories);
+      const [first, second] = await Promise.all([
+        runner.run((tx) =>
+          tx.perform(beginMintExecution, {
+            operationId: 'mint-1',
+            now: 2000,
+            expectedOutputData: stale.outputData,
+            replacement: replacement(),
+          }),
+        ),
+        otherRunner.run((tx) =>
+          tx.perform(beginMintExecution, {
+            operationId: 'mint-1',
+            now: 2000,
+            expectedOutputData: stale.outputData,
+            replacement: replacement(),
+          }),
+        ),
+      ]);
+
+      expect([first.changed, second.changed].sort()).toEqual([false, true]);
+      const winner = first.changed ? first : second;
+      expect(await repositories.mintOperationRepository.getById('mint-1')).toEqual(
+        winner.operation,
+      );
+      expect(await counter(replacementId)).toBe(1);
+    });
+
+    it('retries the replacement with the same outputs and one allocation', async () => {
+      await runner.run((tx) => tx.perform(prepareMint, input()));
+      const pending = await repositories.mintOperationRepository.getById('mint-1');
+      if (pending?.state !== 'pending') throw new Error('Expected pending');
+      await rotate();
+      let attempts = 0;
+      const outputs: unknown[] = [];
+      const retrying = new RepositoryCoreTransactionRunner(
+        overrideTransactions(repositories, (work) =>
+          repositories.withTransaction(async (scope) => {
+            const result = await work(scope);
+            outputs.push(await scope.mintOperationRepository.getById('mint-1'));
+            if (++attempts === 1) throw new RepositoryTransactionConflictError('retry');
+            return result;
+          }),
+        ),
+      );
+
+      const result = await retrying.run((tx) =>
+        tx.perform(beginMintExecution, {
+          operationId: 'mint-1',
+          now: 2000,
+          expectedOutputData: pending.outputData,
+          replacement: replacement(),
+        }),
+      );
+
+      expect(attempts).toBe(2);
+      expect(outputs[0]).toEqual(outputs[1]);
+      expect(result.operation.state).toBe('executing');
+      expect(await counter(replacementId)).toBe(1);
+    });
   });
 });

@@ -9,6 +9,7 @@ import type {
   FinalizedReceiveOperation,
   RolledBackReceiveOperation,
 } from '@core/operations/receive/ReceiveOperation.ts';
+import { getOutputKeysetIds, inactiveOutputKeysetReason } from '@core/proofs/KeysetSelection.ts';
 import type { CoreProof } from '@core/types.ts';
 import { getSecretsFromSerializedOutputData } from '@core/utils.ts';
 import type {
@@ -19,6 +20,7 @@ import type {
   ApplyReceiveResultInput,
   FailReceiveInput,
   ApplyReceiveResult,
+  CancelReceiveForInactiveOutputKeysetsResult,
 } from './ReceiveTransitionTypes.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -208,6 +210,33 @@ export const cancelReceive = defineTransition(
     };
     await transitionReceive(tx, current, cancelled);
     return cancelled;
+  },
+);
+
+/**
+ * Cancel a prepared Receive instead of authorizing it when committed mint metadata marks a keyset
+ * of its saved output plan inactive. Otherwise, including when the Receive is no longer prepared,
+ * changes nothing and returns null so that the caller's authorization decides.
+ */
+export const cancelReceiveForInactiveOutputKeysets = defineTransition(
+  async (
+    tx,
+    input: ReceiveOperationInput,
+  ): Promise<CancelReceiveForInactiveOutputKeysetsResult | null> => {
+    const current = await tx.receiveOperations.getById(input.operationId);
+    if (current?.state !== 'prepared') return null;
+    const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+      current.mintUrl,
+      getOutputKeysetIds(current.outputData),
+    );
+    if (inactiveKeysetIds.length === 0) return null;
+    const operation = await tx.perform(cancelReceive, {
+      operationId: current.id,
+      updatedAt: input.updatedAt,
+      reason: inactiveOutputKeysetReason(inactiveKeysetIds),
+    });
+    if (!operation) throw new ReceiveOperationConflictError(current.id);
+    return { operation, inactiveKeysetIds };
   },
 );
 

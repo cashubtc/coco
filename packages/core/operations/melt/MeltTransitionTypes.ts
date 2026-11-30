@@ -118,6 +118,15 @@ export interface CancelPreparedMeltResult {
   changed: boolean;
 }
 
+export interface CancelMeltForInactiveOutputKeysetsInput {
+  operationId: string;
+  now: number;
+}
+
+export interface CancelMeltForInactiveOutputKeysetsResult extends CancelPreparedMeltResult {
+  inactiveKeysetIds: string[];
+}
+
 export interface DeferMeltRecoveryInput {
   operationId: string;
   error?: string;

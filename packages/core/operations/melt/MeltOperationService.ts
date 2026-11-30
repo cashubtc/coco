@@ -1,4 +1,4 @@
-import { Amount, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
+import { Amount, type Wallet, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { unblindMeltChange } from './MeltChange.ts';
 import { allowsOrdinaryWork, type OrdinaryChildAuthority } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
@@ -23,6 +23,7 @@ import type {
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
 import type { KeysetRejectionRefresh } from '../../services/KeysetRejectionRefresh';
+import { publishDeferred, type DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
@@ -32,7 +33,7 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils';
-import { ProofValidationError } from '../../models/Error';
+import { OutputKeysetInactiveError, ProofValidationError } from '../../models/Error';
 import type { MintAdapter } from '@core/infra';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt';
 import { MintScopedLock } from '../MintScopedLock';
@@ -46,6 +47,7 @@ import {
   applyMeltPending,
   applyMeltSwapResult,
   beginMeltExecution,
+  cancelMeltForInactiveOutputKeysets,
   cancelPreparedMelt,
   cleanupMeltInit,
   deferMeltRecovery,
@@ -247,6 +249,8 @@ export class MeltOperationService {
     operationId: string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const releaseLock = await this.operationIdLock.acquire(operationId);
+    const publications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication = (publish) => publications.push(publish);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
       if (!current || current.state !== 'prepared') {
@@ -254,18 +258,56 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        current.mintUrl,
-        current.unit,
-      );
-      assertOutputKeysets(wallet, current.changeOutputData);
-      if (current.swapOutputData) assertOutputKeysets(wallet, current.swapOutputData);
+      // A failed metadata refresh leaves the Melt prepared. Once metadata is available, a
+      // retired last keyset can cancel the Melt even if no active Wallet can be constructed.
+      await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl, defer);
+      let wallet: Wallet | undefined;
+      let outputError: unknown;
+      try {
+        ({ wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+          current.mintUrl,
+          current.unit,
+          defer,
+        ));
+        assertOutputKeysets(wallet, current.changeOutputData);
+        if (current.swapOutputData) assertOutputKeysets(wallet, current.swapOutputData);
+      } catch (error) {
+        outputError = error;
+      }
+      const canSubmit = outputError === undefined;
       const authorizationNow = Date.now();
-      const authorization = await this.runChecked(
+      // Authorization rechecks committed keyset activity, which a cached Wallet can lag. Only a
+      // keyset stored as inactive cancels, and only where this command could have paid.
+      const started = await this.runChecked(
         operationId,
-        (tx) => tx.perform(beginMeltExecution, { operationId, now: authorizationNow }),
+        async (tx) => {
+          const cancelled = await tx.perform(cancelMeltForInactiveOutputKeysets, {
+            operationId,
+            now: authorizationNow,
+          });
+          if (cancelled || !canSubmit) return { cancelled };
+          return {
+            authorization: await tx.perform(beginMeltExecution, {
+              operationId,
+              now: authorizationNow,
+            }),
+          };
+        },
         'effect',
       );
+      if (started.cancelled) {
+        const cancellation = started.cancelled;
+        if (cancellation.changed) defer(() => this.publishRolledBack(cancellation));
+        throw new OutputKeysetInactiveError(
+          'melt',
+          operationId,
+          current.mintUrl,
+          started.cancelled.inactiveKeysetIds,
+          outputError,
+        );
+      }
+      if (!started.authorization || !wallet) throw outputError;
+      const authorization = started.authorization;
       if (!authorization.changed || authorization.operation.state !== 'executing') {
         throw new Error(`Melt operation ${operationId} could not be authorized`);
       }
@@ -322,6 +364,7 @@ export class MeltOperationService {
       }
     } finally {
       releaseLock();
+      await publishDeferred(publications);
     }
   }
 
