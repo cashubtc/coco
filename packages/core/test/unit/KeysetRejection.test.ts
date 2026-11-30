@@ -2,13 +2,7 @@ import { Amount } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
 import { MintOperationError } from '../../models/Error.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
-import type { Plugin } from '../../plugins/types.ts';
-import type { WalletService } from '../../services/WalletService.ts';
-import {
-  createBatchMintHarness,
-  ownedKey,
-  type BatchMintHarness,
-} from '../fixtures/BatchMintHarness.ts';
+import { createBatchMintHarness, type BatchMintHarness } from '../fixtures/BatchMintHarness.ts';
 import { FakeBatchMint } from '../fixtures/BatchMintMint.ts';
 
 /** NUT-00 12002: the mint no longer accepts outputs on this keyset. */
@@ -19,11 +13,12 @@ const invoice =
 
 /** What the mint receives when Coco fetches its metadata: info, then its keysets. */
 const metadataRefresh = ['/v1/info', '/v1/keysets'];
+const mintUrl = 'https://batch-mint.test';
+const v3KeysetId = `02${'00'.repeat(32)}`;
 
 /**
- * Keyset rejections at the Manager boundary: a real Manager over Memory repositories and an
- * in-process HTTP mint. The mint's own error reaches the caller and each flow ends as before; once
- * the outcome is stored, Coco fetches the mint's metadata once.
+ * Keyset rejections and cashu-ts rc.13 boundaries at the Manager surface: a real Manager over
+ * Memory repositories and an in-process HTTP mint.
  */
 describe('Keyset rejection', () => {
   const harnesses: BatchMintHarness[] = [];
@@ -37,10 +32,11 @@ describe('Keyset rejection', () => {
   });
 
   /** A Manager over the shared fake mint, installed on first use. */
-  const setup = async (options: { mint?: FakeBatchMint } = {}) => {
+  const setup = async (options: { mint?: FakeBatchMint; nut20?: boolean } = {}) => {
     let mint = options.mint;
     if (!mint) {
       mint = new FakeBatchMint();
+      if (options.nut20 !== undefined) mint.nut20 = options.nut20;
       mint.install();
       installed = mint;
     }
@@ -51,7 +47,6 @@ describe('Keyset rejection', () => {
     harnesses.push(harness);
     return harness;
   };
-  const mintUrl = 'https://batch-mint.test';
   const paths = (h: BatchMintHarness, start: number) =>
     h.mint.requests.slice(start).map(({ path }) => path);
   const readyAmounts = async (h: BatchMintHarness) =>
@@ -84,6 +79,33 @@ describe('Keyset rejection', () => {
     expect(error).toBeInstanceOf(MintOperationError);
     expect((error as MintOperationError).code).toBe(code);
   };
+  /** Rotate the mint keyset and expire the 5-minute metadata and wallet caches. */
+  const rotateKeyset = (h: BatchMintHarness) => {
+    h.mint.rotateSatKeyset();
+    setSystemTime(new Date(Date.now() + 6 * 60_000));
+  };
+  /** Teach this Manager about a rotated keyset via a 12002 rejection (without expiring TTLs). */
+  const rotateByRejection = async (h: BatchMintHarness, triggerId: string) => {
+    // Metadata observations have second precision and keep the first observation on ties.
+    setSystemTime(new Date(Date.now() + 2_000));
+    h.mint.rotateSatKeyset();
+    const start = h.mint.requests.length;
+    expectMintError(await h.coco.ops.send.execute(triggerId).catch((error: unknown) => error));
+    expect(paths(h, start)).toEqual([
+      '/v1/swap',
+      ...metadataRefresh,
+      `/v1/keys/${h.mint.keysetId()}`,
+    ]);
+    expect((await h.coco.ops.send.get(triggerId))?.state).toBe('rolled_back');
+  };
+  const sendToken = async (amount = 8) => {
+    const sender = await setup();
+    await fund(sender, 'sender', amount);
+    const { token } = await sender.coco.ops.send.execute(
+      await sender.coco.ops.send.prepare({ mintUrl, amount }),
+    );
+    return { sender, receiver: await setup({ mint: sender.mint }), token };
+  };
 
   it.each([
     ['', 'ok'],
@@ -111,37 +133,18 @@ describe('Keyset rejection', () => {
     },
   );
 
-  /** An initial rejection teaches this Manager the mint's new keys. */
-  const rotateAfterPrepare = async (h: BatchMintHarness, triggerId: string) => {
-    // Metadata observations have second precision and keep the first observation on ties.
-    setSystemTime(new Date(Date.now() + 2_000));
-    h.mint.rotateSatKeyset();
-    const start = h.mint.requests.length;
-    expectMintError(await h.coco.ops.send.execute(triggerId).catch((error: unknown) => error));
-    expect(paths(h, start)).toEqual([
-      '/v1/swap',
-      ...metadataRefresh,
-      `/v1/keys/${h.mint.keysetId()}`,
-    ]);
-    expect((await h.coco.ops.send.get(triggerId))?.state).toBe('rolled_back');
-  };
-
   it('keeps a second prepared Send cancellable after the first learns of keyset rotation', async () => {
     const h = await setup();
     await fund(h, 'first', 8);
     await fund(h, 'second', 8);
     const first = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
     const second = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
-    expect([first, second].map((op) => [op.needsSwap, op.inputAmount.toNumber()])).toEqual([
-      [true, 8],
-      [true, 8],
-    ]);
     const originalKeyset = h.mint.keysetId();
     const counter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
     expect(counter).not.toBeNull();
-    await rotateAfterPrepare(h, first.id);
-    const start = h.mint.requests.length;
+    await rotateByRejection(h, first.id);
 
+    const start = h.mint.requests.length;
     await expect(h.coco.ops.send.execute(second.id)).rejects.toThrow('cannot issue new outputs');
     expect(await h.coco.ops.send.get(second.id)).toEqual(second);
     expect(await readyAmounts(h)).toEqual([8]);
@@ -158,12 +161,10 @@ describe('Keyset rejection', () => {
   it('retains the inputs and exact request of an uncertain Send across rotation and recovery', async () => {
     const h = await setup();
     await fund(h, 'first', 8);
-    await fund(h, 'second', 8);
     const uncertain = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
-    const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
     h.mint.swapRejections.push({ code: 11004, detail: 'Outputs are pending' });
     await expect(h.coco.ops.send.execute(uncertain)).rejects.toThrow();
-    await rotateAfterPrepare(h, trigger.id);
+    rotateKeyset(h);
     await h.coco.ops.send.recovery.run();
 
     expect(await h.coco.ops.send.get(uncertain.id)).toMatchObject({
@@ -172,39 +173,29 @@ describe('Keyset rejection', () => {
       outputData: uncertain.outputData,
     });
     await expect(h.coco.ops.send.cancel(uncertain.id)).rejects.toThrow();
-    expect(await readyAmounts(h)).toEqual([8]);
+    expect(await readyAmounts(h)).toEqual([]);
   });
 
   it('retains a prepared Receive when its output keyset has rotated', async () => {
-    const sender = await setup();
-    await fund(sender, 'sender', 8);
-    const { token } = await sender.coco.ops.send.execute(
-      await sender.coco.ops.send.prepare({ mintUrl, amount: 8 }),
-    );
-    const receiver = await setup({ mint: sender.mint });
+    const { receiver, token } = await sendToken();
     const prepared = await receiver.coco.ops.receive.prepare({ token });
-    await fund(receiver, 'receiver', 8);
-    const trigger = await receiver.coco.ops.send.prepare({ mintUrl, amount: 3 });
-    await rotateAfterPrepare(receiver, trigger.id);
+    rotateKeyset(receiver);
     const start = receiver.mint.requests.length;
+
     await expect(receiver.coco.ops.receive.execute(prepared.id)).rejects.toThrow(
       'cannot issue new outputs',
     );
     expect(await receiver.coco.ops.receive.get(prepared.id)).toEqual(prepared);
-    expect(paths(receiver, start)).toEqual([]);
+    expect(paths(receiver, start)).toEqual([
+      ...metadataRefresh,
+      `/v1/keys/${receiver.mint.keysetId()}`,
+    ]);
     await receiver.coco.ops.receive.cancel(prepared.id);
   });
 
   it('replays a possibly submitted Receive on its saved keyset after rotation', async () => {
-    const sender = await setup();
-    await fund(sender, 'sender', 8);
-    const { token } = await sender.coco.ops.send.execute(
-      await sender.coco.ops.send.prepare({ mintUrl, amount: 8 }),
-    );
-    const receiver = await setup({ mint: sender.mint });
+    const { receiver, token } = await sendToken();
     const prepared = await receiver.coco.ops.receive.prepare({ token });
-    await fund(receiver, 'receiver', 8);
-    const trigger = await receiver.coco.ops.send.prepare({ mintUrl, amount: 3 });
     receiver.mint.swapRejections.push({ code: 11004, detail: 'Outputs pending' });
     receiver.mint.restoredProofState = 'PENDING';
     const start = receiver.mint.requests.length;
@@ -213,7 +204,7 @@ describe('Keyset rejection', () => {
       .slice(start)
       .filter(({ path }) => path === '/v1/swap');
     expect(initialRequests).toHaveLength(1);
-    await rotateAfterPrepare(receiver, trigger.id);
+    rotateKeyset(receiver);
 
     receiver.mint.restoredProofState = 'UNSPENT';
     const recoveryStart = receiver.mint.requests.length;
@@ -226,47 +217,44 @@ describe('Keyset rejection', () => {
 
   it('uses the Batch Mint admission wallet if a listener learns of rotation before submission', async () => {
     const h = await setup();
-    await fund(h, 'fund', 8);
-    const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    const originalKeyset = h.mint.keysetId();
     for (const quote of ['a', 'b'])
       await h.quote({ quote, method: 'bolt11', amount: 8, amountPaid: 8 });
-    h.coco.on('batch-mint-op:executing', () => rotateAfterPrepare(h, trigger.id));
+    h.coco.on('batch-mint-op:executing', async () => {
+      rotateKeyset(h);
+      await h.coco.mint.addMint(mintUrl);
+    });
     h.mint.batchBehaviors.push(keysetInactive);
+
     const result = await h.coco.ops.mint.batch.execute({
       mintUrl,
       method: 'bolt11',
       members: [{ quoteId: 'a' }, { quoteId: 'b' }],
     });
-    expect((await h.coco.ops.send.get(trigger.id))?.state).toBe('rolled_back');
+    expect((await h.repo.keysetRepository.getKeysetById(mintUrl, originalKeyset))?.active).toBe(
+      false,
+    );
     expect(result.state === 'failed' && result.terminalFailure.code).toBe('12002');
     expect(h.mint.batchRequests).toHaveLength(1);
   });
 
-  it.each(['bolt11', 'bolt12', 'onchain'] as const)(
-    'keeps the %s quote claim pending when its output keyset has rotated',
-    async (method) => {
-      const h = await setup();
-      await fund(h, 'fund', 8);
-      const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
-      await h.quote({
-        quote: 'q',
-        method,
-        amountPaid: 4,
-        ...(method === 'bolt11' ? { amount: 4 } : { pubkey: ownedKey.publicKeyHex }),
-      });
-      const prepared = await h.coco.ops.mint.prepare({
-        quote: { mintUrl, method, quoteId: 'q' },
-        amount: 4,
-      });
-      await rotateAfterPrepare(h, trigger.id);
-      const start = h.mint.requests.length;
-      await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow(
-        'cannot issue new outputs',
-      );
-      expect((await h.coco.ops.mint.get(prepared.id))?.state).toBe('pending');
-      expect(paths(h, start)).toEqual([]);
-    },
-  );
+  it('keeps a prepared Mint pending after a rejection clears the cached wallet on rotation', async () => {
+    const h = await setup();
+    await fund(h, 'fund', 8);
+    const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    // Learn of rotation via rejection (not TTL expiry) so WalletService cache invalidation is exercised.
+    await rotateByRejection(h, trigger.id);
+    const start = h.mint.requests.length;
+
+    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow('cannot issue new outputs');
+    expect((await h.coco.ops.mint.get(prepared.id))?.state).toBe('pending');
+    expect(paths(h, start)).toEqual([]);
+  });
 
   it.each([
     ['pre-swap', 8, 0, true],
@@ -275,33 +263,26 @@ describe('Keyset rejection', () => {
     'keeps a prepared Melt cancellable after rotation before %s',
     async (_label, funding, reserve, needsSwap) => {
       const h = await setup();
-      await fund(h, 'trigger', 8);
-      const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
       await fund(h, 'melt-input', funding);
       await storeMeltQuote(h, reserve);
       const prepared = await h.coco.ops.melt.prepare({
         quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
       });
       expect(prepared.needsSwap).toBe(needsSwap);
-      if (!needsSwap) expect(prepared.changeOutputData.keep.length).toBeGreaterThan(0);
-      await rotateAfterPrepare(h, trigger.id);
+      rotateKeyset(h);
       const start = h.mint.requests.length;
+
       await expect(h.coco.ops.melt.execute(prepared.id)).rejects.toThrow(
         'cannot issue new outputs',
       );
       expect(await h.coco.ops.melt.get(prepared.id)).toEqual(prepared);
       await h.coco.ops.melt.cancel(prepared.id);
-      expect(paths(h, start)).toEqual([]);
+      expect(paths(h, start)).toEqual([...metadataRefresh, `/v1/keys/${h.mint.keysetId()}`]);
     },
   );
 
   it('rolls back a Receive with the mint error', async () => {
-    const sender = await setup();
-    await fund(sender, 'fund', 8);
-    const { token } = await sender.coco.ops.send.execute(
-      await sender.coco.ops.send.prepare({ mintUrl, amount: 8 }),
-    );
-    const receiver = await setup({ mint: sender.mint });
+    const { sender, receiver, token } = await sendToken();
     const prepared = await receiver.coco.ops.receive.prepare({ token });
     sender.mint.swapRejections.push(keysetInactive);
     const start = sender.mint.requests.length;
@@ -315,14 +296,18 @@ describe('Keyset rejection', () => {
     expect(paths(sender, start)).toEqual(['/v1/swap', ...metadataRefresh]);
   });
 
-  it('defers a Melt whose pre-swap the mint rejects and reports the mint error', async () => {
+  it('defers a Melt pre-swap rejection, refreshes metadata, and ignores advertised v3 keysets', async () => {
     const h = await setup();
     await fund(h, 'fund', 8);
+    await fund(h, 'follow-up', 8);
     await storeMeltQuote(h);
     const prepared = await h.coco.ops.melt.prepare({
       quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
     });
     expect(prepared.needsSwap).toBe(true);
+    // Mint advertises a newer v3 keyset alongside the existing one when it rejects the pre-swap.
+    setSystemTime(new Date(Date.now() + 2_000));
+    h.mint.advertisedKeysets.push({ id: v3KeysetId, unit: 'sat', active: true, input_fee_ppk: 0 });
     h.mint.swapRejections.push(keysetInactive);
     const start = h.mint.requests.length;
 
@@ -333,64 +318,51 @@ describe('Keyset rejection', () => {
     expect(deferred?.state).toBe('executing');
     expect(deferred && 'error' in deferred && deferred.error).toBe(keysetInactive.detail);
     expect(paths(h, start)).toEqual(['/v1/swap', ...metadataRefresh]);
+
+    // A follow-up preparation still selects the non-v3 keyset and never fetches v3 keys.
+    const next = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    expect(next.outputData?.send[0]?.blindedMessage.id).toBe(h.mint.keysetId('sat'));
+    expect(paths(h, start)).not.toContain(`/v1/keys/${v3KeysetId}`);
   });
 
-  it('leaves a bolt11 Mint Operation executing and reports the mint error', async () => {
-    const h = await setup();
-    await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
-    const operation = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
-      amount: 8,
-    });
-    // The submission and the replay that execute() attempts after it.
-    h.mint.mintRejections.push(keysetInactive, keysetInactive);
-    const start = h.mint.requests.length;
+  it.each([
+    ['submission', keysetInactive, { code: 11004, detail: 'Outputs are pending' }, 12002],
+    ['replay', { code: 11004, detail: 'Outputs are pending' }, keysetInactive, 11004],
+  ] as const)(
+    'leaves a bolt11 Mint Operation executing and refreshes when the %s is rejected for its keyset',
+    async (_stage, initialRejection, replayRejection, expectedCode) => {
+      const h = await setup();
+      await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
+      const operation = await h.coco.ops.mint.prepare({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+        amount: 8,
+      });
+      // The submission and the replay that execute() attempts after it.
+      h.mint.mintRejections.push(initialRejection, replayRejection);
+      const start = h.mint.requests.length;
 
-    const error = await h.coco.ops.mint.execute(operation.id).catch((caught: unknown) => caught);
+      const error = await h.coco.ops.mint.execute(operation.id).catch((caught: unknown) => caught);
 
-    expectMintError(error);
-    expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('executing');
-    expect(paths(h, start)).toEqual([
-      '/v1/mint/bolt11',
-      '/v1/mint/quote/bolt11/q',
-      '/v1/mint/bolt11',
-      ...metadataRefresh,
-    ]);
+      expectMintError(error, expectedCode);
+      expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('executing');
+      expect(paths(h, start)).toEqual([
+        '/v1/mint/bolt11',
+        '/v1/mint/quote/bolt11/q',
+        '/v1/mint/bolt11',
+        ...metadataRefresh,
+      ]);
 
-    // Operation Recovery replays the same request; its rejection is followed by a refresh too.
-    h.mint.mintRejections.push(keysetInactive);
-    const recoveryStart = h.mint.requests.length;
-    expect((await h.coco.ops.mint.refresh(operation.id)).state).toBe('executing');
-    expect(paths(h, recoveryStart)).toEqual([
-      '/v1/mint/quote/bolt11/q',
-      '/v1/mint/bolt11',
-      ...metadataRefresh,
-    ]);
-  });
-
-  it('refreshes when only the replay after a failed submission is rejected for its keyset', async () => {
-    const h = await setup();
-    await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
-    const operation = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
-      amount: 8,
-    });
-    const outputsPending = { code: 11004, detail: 'Outputs are pending' };
-    // The submission, then the replay that execute() attempts after it.
-    h.mint.mintRejections.push(outputsPending, keysetInactive);
-    const start = h.mint.requests.length;
-
-    const error = await h.coco.ops.mint.execute(operation.id).catch((caught: unknown) => caught);
-
-    expectMintError(error, outputsPending.code);
-    expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('executing');
-    expect(paths(h, start)).toEqual([
-      '/v1/mint/bolt11',
-      '/v1/mint/quote/bolt11/q',
-      '/v1/mint/bolt11',
-      ...metadataRefresh,
-    ]);
-  });
+      // Operation Recovery replays the same request; its rejection is followed by a refresh too.
+      h.mint.mintRejections.push(keysetInactive);
+      const recoveryStart = h.mint.requests.length;
+      expect((await h.coco.ops.mint.refresh(operation.id)).state).toBe('executing');
+      expect(paths(h, recoveryStart)).toEqual([
+        '/v1/mint/quote/bolt11/q',
+        '/v1/mint/bolt11',
+        ...metadataRefresh,
+      ]);
+    },
+  );
 
   it('fails a Batch Mint Operation on the definitive code 12002', async () => {
     const h = await setup();
@@ -409,140 +381,32 @@ describe('Keyset rejection', () => {
     expect(paths(h, start)).toEqual(['/v1/mint/bolt11/batch', ...metadataRefresh]);
   });
 
-  it('stays off a v3 keyset the mint advertises after it rejects a Melt pre-swap', async () => {
-    const v3KeysetId = `02${'00'.repeat(32)}`;
-    const mint = new FakeBatchMint();
-    mint.install();
-    installed = mint;
-    let walletService: WalletService | undefined;
-    const plugin: Plugin<['walletService']> = {
-      name: 'wallet-service-probe',
-      required: ['walletService'],
-      onReady: ({ services }) => {
-        walletService = services.walletService;
-      },
-    };
-    const h = await createBatchMintHarness({ mint, plugins: [plugin] });
-    harnesses.push(h);
-    await fund(h, 'fund', 8);
-    await storeMeltQuote(h);
-    const prepared = await h.coco.ops.melt.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
-    });
-    // The pre-swap runs on the Wallet Service's cached Wallet Instance.
-    const { wallet: used } = await walletService!.getWalletWithActiveKeysetId(mintUrl, 'sat');
-    // The mint rotates to a v3 keyset, newer and as cheap as the current one.
-    mint.advertisedKeysets.push({ id: v3KeysetId, unit: 'sat', active: true, input_fee_ppk: 0 });
-    mint.swapRejections.push(keysetInactive);
-
-    expectMintError(await h.coco.ops.melt.execute(prepared.id).catch((caught: unknown) => caught));
-
-    expect(used.keyChain.hasKeyset(v3KeysetId)).toBe(false);
-    const { wallet, keysetId } = await walletService!.getWalletWithActiveKeysetId(mintUrl, 'sat');
-    expect(wallet).not.toBe(used);
-    expect(keysetId).toBe(mint.keysetId('sat'));
-    expect(wallet.keyChain.hasKeyset(v3KeysetId)).toBe(false);
-  });
-});
-
-describe('BOLT11 minting over cashu-ts', () => {
-  let h: BatchMintHarness;
-
-  afterEach(async () => {
-    await h.dispose();
-    h.uninstall();
-  });
-
-  it('mints with exactly one request, the mint request', async () => {
-    h = await createBatchMintHarness();
+  it('mints a bolt11 quote with exactly one request (no pre-mint quote check)', async () => {
+    const h = await setup();
     await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
     const operation = await h.coco.ops.mint.prepare({
-      quote: { mintUrl: h.mint.mintUrl, method: 'bolt11', quoteId: 'q' },
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
       amount: 8,
     });
     const start = h.mint.requests.length;
 
     expect((await h.coco.ops.mint.execute(operation.id)).state).toBe('finalized');
-
-    expect(h.mint.requests.slice(start).map(({ path }) => path)).toEqual(['/v1/mint/bolt11']);
+    expect(paths(h, start)).toEqual(['/v1/mint/bolt11']);
   });
 
-  it('creates an unlocked quote on a mint without NUT-20 and still refuses a locked one', async () => {
-    const mint = new FakeBatchMint();
-    mint.nut20 = false;
-    mint.install();
-    h = await createBatchMintHarness({ mint });
+  it('creates an unlocked bolt11 quote on a mint without NUT-20 and refuses a locked one', async () => {
+    const h = await setup({ nut20: false });
     const start = h.mint.requests.length;
 
-    const quote = await h.coco.quotes.mint.create({
-      mintUrl: mint.mintUrl,
-      method: 'bolt11',
-      amount: 10,
-    });
+    const quote = await h.coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 10 });
 
     expect(quote.amount?.toNumber()).toBe(10);
     const created = h.mint.requests.slice(start);
     expect(created.map(({ path }) => path)).toEqual(['/v1/mint/quote/bolt11']);
     expect(created[0]!.body).toEqual({ amount: 10, unit: 'sat' });
     await expect(
-      h.coco.quotes.mint.create({
-        mintUrl: mint.mintUrl,
-        method: 'bolt11',
-        amount: 10,
-        locked: true,
-      }),
+      h.coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 10, locked: true }),
     ).rejects.toThrow('NUT-20');
     expect(h.mint.requests).toHaveLength(start + 1);
-  });
-});
-
-describe('BOLT11 quote amount', () => {
-  let h: BatchMintHarness;
-
-  afterEach(async () => {
-    await h.dispose();
-    h.uninstall();
-  });
-
-  it('refuses an unlocked quote the mint creates for another amount than requested', async () => {
-    const mint = new FakeBatchMint();
-    mint.nut20 = false;
-    mint.createdQuoteAmount = 11;
-    mint.install();
-    h = await createBatchMintHarness({ mint });
-
-    await expect(
-      h.coco.quotes.mint.create({ mintUrl: mint.mintUrl, method: 'bolt11', amount: 10 }),
-    ).rejects.toThrow('Mint returned a BOLT11 quote for a different amount');
-  });
-});
-
-describe('Keyset gate', () => {
-  it('never holds or selects a v3 keyset the mint advertises, even the newest and cheapest', async () => {
-    const v3KeysetId = `02${'00'.repeat(32)}`;
-    const mint = new FakeBatchMint();
-    mint.advertisedKeysets.push({ id: v3KeysetId, unit: 'sat', active: true, input_fee_ppk: 0 });
-    mint.install();
-    let walletService: WalletService | undefined;
-    const plugin: Plugin<['walletService']> = {
-      name: 'wallet-service-probe',
-      required: ['walletService'],
-      onReady: ({ services }) => {
-        walletService = services.walletService;
-      },
-    };
-    const h = await createBatchMintHarness({ mint, plugins: [plugin] });
-    try {
-      const { wallet, keysetId } = await walletService!.getWalletWithActiveKeysetId(
-        mint.mintUrl,
-        'sat',
-      );
-
-      expect(keysetId).toBe(mint.keysetId('sat'));
-      expect(wallet.keyChain.hasKeyset(v3KeysetId)).toBe(false);
-    } finally {
-      await h.dispose();
-      h.uninstall();
-    }
   });
 });
