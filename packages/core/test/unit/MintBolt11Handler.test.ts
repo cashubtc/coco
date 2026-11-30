@@ -299,6 +299,18 @@ describe('MintBolt11Handler', () => {
         'Mint returned a BOLT11 quote with an unexpected NUT-20 public key',
       );
     });
+
+    it('rejects an unlocked quote whose returned amount differs from the request', async () => {
+      (wallet.createMintQuote as Mock<any>).mockResolvedValueOnce({
+        ...quote,
+        amount: Amount.from(11),
+      });
+
+      const error = await handler.createQuote(buildCreateQuoteContext()).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(MintQuoteValidationError);
+      expect(error.message).toBe('Mint returned a BOLT11 quote for a different amount');
+    });
   });
 
   describe('execute', () => {

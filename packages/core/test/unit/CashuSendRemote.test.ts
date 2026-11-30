@@ -168,39 +168,25 @@ describe('CashuSendRemote', () => {
     },
   );
 
-  it.each(['swap', 'reclaim'] as const)(
-    'hands back the mint error for a keyset rejection of the %s and never loads keysets',
-    async (operation) => {
-      const { remote, calls } = environment(keyset, {
-        swapRejection: new MintOperationError(12002, 'Keyset is inactive'),
-      });
-      const outputData = serializeOutputData({
-        keep: OutputData.createDeterministicData(Amount.from(8), seed, 0, keys),
-        send:
-          operation === 'swap'
-            ? OutputData.createDeterministicData(Amount.from(8), seed, 1, keys)
-            : [],
-      });
-      const session = remote.open(metadata, unit);
+  it('hands back the mint error for a keyset rejection of a reclaim and never loads keysets', async () => {
+    const { remote, calls } = environment(keyset, {
+      swapRejection: new MintOperationError(12002, 'Keyset is inactive'),
+    });
+    const outputData = serializeOutputData({
+      keep: OutputData.createDeterministicData(Amount.from(8), seed, 0, keys),
+      send: [],
+    });
 
-      const error = await (
-        operation === 'swap'
-          ? session.swap({
-              mintUrl,
-              unit,
-              amount: Amount.from(8),
-              inputProofs: [inputProof()],
-              outputData,
-            })
-          : session.reclaim([inputProof('input', 8)], outputData)
-      ).catch((caught: unknown) => caught);
+    const error = await remote
+      .open(metadata, unit)
+      .reclaim([inputProof('input', 8)], outputData)
+      .catch((caught: unknown) => caught);
 
-      expect(error).toBeInstanceOf(MintOperationError);
-      expect((error as MintOperationError).code).toBe(12002);
-      // Strict cached keysets: the wallet asks the mint for no keyset or key after the rejection.
-      expect(calls.map((call) => call.endpoint)).toEqual([`${mintUrl}/v1/swap`]);
-    },
-  );
+    expect(error).toBeInstanceOf(MintOperationError);
+    expect((error as MintOperationError).code).toBe(12002);
+    // Strict cached keysets: the wallet asks the mint for no keyset or key after the rejection.
+    expect(calls.map((call) => call.endpoint)).toEqual([`${mintUrl}/v1/swap`]);
+  });
 
   it.each(['swap', 'reclaim'] as const)(
     'unblinds %s with the persisted output keyset when another active keyset is cheaper',

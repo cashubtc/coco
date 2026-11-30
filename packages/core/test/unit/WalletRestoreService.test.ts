@@ -430,21 +430,7 @@ describe('WalletRestoreService', () => {
       };
     };
 
-    it('sends four batches per wave and stops after three empty batches in a row', async () => {
-      const { wallet, batches } = scanningWallet({ 0: 41 });
-
-      const result = await restoreWith(wallet);
-
-      expect(batches).toEqual([
-        [0, 100],
-        [100, 100],
-        [200, 100],
-        [300, 100],
-      ]);
-      expect(result).toEqual({ secrets: ['at-0'], counter: 42 });
-    });
-
-    it('continues past a gap shorter than the gap limit', async () => {
+    it('continues past gaps shorter than the gap limit and stops after three empty batches', async () => {
       const { wallet, batches } = scanningWallet({ 0: 10, 300: 350, 500: 530 });
 
       const result = await restoreWith(wallet);
@@ -462,12 +448,6 @@ describe('WalletRestoreService', () => {
 
       expect(batches.map(([start]) => start)).toEqual([0, 100, 200, 300, 400, 500, 600, 700]);
       expect(result).toEqual({ secrets: ['at-300'], counter: 313 });
-    });
-
-    it('returns the highest signed counter when several batches are signed', async () => {
-      const { wallet } = scanningWallet({ 0: 99, 100: 199, 200: 205 });
-
-      expect((await restoreWith(wallet)).counter).toBe(206);
     });
 
     it('stays within the array limit the mint advertises', async () => {

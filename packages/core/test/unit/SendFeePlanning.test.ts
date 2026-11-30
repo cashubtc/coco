@@ -6,13 +6,11 @@ import {
   feeCoveredSendAmount,
   selectProofInputs,
 } from '../../proofs/ProofSelection.ts';
-import type { CoreProof } from '../../types.ts';
 import {
   testLegacyMintKeysetId,
   testMintKeypairs,
   testMintKeysetId,
 } from '../fixtures/MintMetadata.ts';
-import { createSendEnvironment } from '../fixtures/SendEnvironment.ts';
 
 const mintUrl = 'https://mint.test';
 const keyset = (feePpk: number, active = true) => ({
@@ -79,45 +77,28 @@ describe('Send fee calculations', () => {
       ),
     ).toThrow('Unable to fund receiver input fees');
   });
-});
-
-describe('Send proof selection over stored keyset units', () => {
-  // Storage adapters return an empty unit for a keyset row without one, and an older row may differ
-  // in case. cashu-ts selects only proofs whose keyset unit is exactly the selection unit.
   it.each([
     ['blank', ''],
     ['upper case', 'SAT'],
-  ])(
-    'selects ready proofs on an older keyset whose stored unit is %s',
-    async (_name, storedUnit) => {
-      const { repositories, service } = await createSendEnvironment(['sat']);
-      const older = testLegacyMintKeysetId();
-      await repositories.keysetRepository.addKeyset({
-        mintUrl,
-        id: older,
-        unit: storedUnit,
-        keypairs: testMintKeypairs,
-        active: false,
-        feePpk: 0,
-      });
-      await repositories.proofRepository.saveProofs(mintUrl, [
-        {
-          id: older,
-          amount: Amount.from(8),
-          secret: 'older',
-          C: 'C_older',
-          mintUrl,
-          unit: 'sat',
-          state: 'ready',
-        } as CoreProof,
-      ]);
+  ])('selects proofs on an older keyset whose stored unit is %s', (_name, storedUnit) => {
+    const older = { ...keyset(0, false), id: testLegacyMintKeysetId(), unit: storedUnit };
+    const proof = {
+      id: older.id,
+      unit: 'sat',
+      amount: Amount.from(8),
+      secret: 'older',
+      C: testMintKeypairs['8'],
+    };
 
-      const prepared = await service.prepare(
-        await service.init(mintUrl, { amount: Amount.from(8), unit: 'sat' }),
-      );
+    const selected = selectProofInputs(
+      { amount: Amount.from(8), unit: 'sat' },
+      [proof],
+      createKeyChain(mintUrl, 'sat', [keyset(0), older]),
+      selectProofsRGLI,
+      false,
+    );
 
-      expect(prepared.inputProofSecrets).toEqual(['older']);
-      expect(prepared.needsSwap).toBe(false);
-    },
-  );
+    expect(selected.proofs.map((item) => item.secret)).toEqual(['older']);
+    expect(selected.needsSwap).toBe(false);
+  });
 });
