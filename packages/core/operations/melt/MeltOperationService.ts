@@ -1,4 +1,4 @@
-import { Amount, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
+import { Amount, type Wallet, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { unblindMeltChange } from './MeltChange.ts';
 import { allowsOrdinaryWork, type OrdinaryChildAuthority } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
@@ -23,6 +23,7 @@ import type {
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
 import type { KeysetRejectionRefresh } from '../../services/KeysetRejectionRefresh';
+import { publishDeferred, type DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
@@ -248,6 +249,8 @@ export class MeltOperationService {
     operationId: string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const releaseLock = await this.operationIdLock.acquire(operationId);
+    const publications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication = (publish) => publications.push(publish);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
       if (!current || current.state !== 'prepared') {
@@ -255,13 +258,17 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      // A Wallet load failure leaves the Melt prepared; it is not evidence about the keyset.
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        current.mintUrl,
-        current.unit,
-      );
+      // A failed metadata refresh leaves the Melt prepared. Once metadata is available, a
+      // retired last keyset can cancel the Melt even if no active Wallet can be constructed.
+      await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl, defer);
+      let wallet: Wallet | undefined;
       let outputError: unknown;
       try {
+        ({ wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+          current.mintUrl,
+          current.unit,
+          defer,
+        ));
         assertOutputKeysets(wallet, current.changeOutputData);
         if (current.swapOutputData) assertOutputKeysets(wallet, current.swapOutputData);
       } catch (error) {
@@ -289,7 +296,8 @@ export class MeltOperationService {
         'effect',
       );
       if (started.cancelled) {
-        if (started.cancelled.changed) await this.publishRolledBack(started.cancelled);
+        const cancellation = started.cancelled;
+        if (cancellation.changed) defer(() => this.publishRolledBack(cancellation));
         throw new OutputKeysetInactiveError(
           'melt',
           operationId,
@@ -298,7 +306,7 @@ export class MeltOperationService {
           outputError,
         );
       }
-      if (!started.authorization) throw outputError;
+      if (!started.authorization || !wallet) throw outputError;
       const authorization = started.authorization;
       if (!authorization.changed || authorization.operation.state !== 'executing') {
         throw new Error(`Melt operation ${operationId} could not be authorized`);
@@ -356,6 +364,7 @@ export class MeltOperationService {
       }
     } finally {
       releaseLock();
+      await publishDeferred(publications);
     }
   }
 

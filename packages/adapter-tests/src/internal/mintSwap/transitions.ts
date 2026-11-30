@@ -416,6 +416,31 @@ export function runMintSwapTransitionContract(
       ).toBeUndefined();
     });
 
+    it('preserves the destination plan of a stopped parent when its keyset retires', async () => {
+      await fixture.prepare();
+      await fixture.runner.run((tx) => tx.perform(cancelMintSwap, { id: 'swap', now }));
+      await fixture.saveDestination('PAID');
+      const child = await fixture.repositories.mintOperationRepository.getById('destination-child');
+      if (child?.state !== 'pending') throw new Error('Expected a pending destination');
+      const keyset = await fixture.repositories.keysetRepository.getKeysetById(
+        destinationUrl,
+        keys.id,
+      );
+      await fixture.repositories.keysetRepository.updateKeyset({ ...keyset!, active: false });
+
+      await expect(
+        fixture.runner.run((tx) =>
+          tx.perform(beginMintExecution, {
+            operationId: child.id,
+            expectedOutputData: child.outputData,
+            replacement: { activeKeys: keys, seed: new Uint8Array(64) },
+            now,
+          }),
+        ),
+      ).rejects.toThrow('must retain its prepared output plan');
+      expect(await fixture.repositories.mintOperationRepository.getById(child.id)).toEqual(child);
+    });
+
     it('recovers exact locally restored outputs without issuance or resetting their spend state', async () => {
       await fund();
       await fixture.saveDestination('PAID');

@@ -124,8 +124,10 @@ describe('Mint Operation keyset replacement', () => {
     mint.rotateSatKeyset();
     await h.learnKeysets();
     const counterEvents: unknown[] = [];
-    h.coco.on('counter:updated', (payload) => {
+    let retryState: MintOperation['state'] | undefined;
+    h.coco.on('counter:updated', async (payload) => {
       counterEvents.push(payload);
+      retryState = (await h.coco.ops.mint.execute(prepared.id)).state;
     });
     const eventStart = h.events.length;
     const start = mint.requests.length;
@@ -143,6 +145,7 @@ describe('Mint Operation keyset replacement', () => {
     expect(await counter(h, original)).toBe(originalCounter);
     const replacementCounter = await counter(h, mint.keysetId());
     expect(replacementCounter).toBe(blinded(executed).length);
+    expect(retryState).toBe('finalized');
     expect(counterEvents).toEqual([
       { mintUrl: quoteRef.mintUrl, keysetId: mint.keysetId(), counter: replacementCounter },
     ]);

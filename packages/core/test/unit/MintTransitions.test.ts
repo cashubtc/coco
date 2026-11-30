@@ -501,6 +501,20 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       },
     );
 
+    it.each(['inactive', 'missing'] as const)(
+      'keeps the original request pending when its keyset becomes %s after preflight',
+      async (state) => {
+        const prepared = await runner.run((tx) => tx.perform(prepareMint, input()));
+        if (state === 'inactive') await rotate();
+        else await repositories.keysetRepository.deleteKeyset(mintUrl, keysetId);
+        await expect(begin('mint-1', 2000)).rejects.toThrow('not confirmed active');
+        expect(await repositories.mintOperationRepository.getById('mint-1')).toEqual(
+          prepared.operation,
+        );
+        expect(await counter(replacementId)).toBeUndefined();
+      },
+    );
+
     it('refuses a replacement while the saved keyset is still active', async () => {
       const prepared = await runner.run((tx) => tx.perform(prepareMint, input()));
       await setActive(replacementId, true, 100);

@@ -145,11 +145,21 @@ export const beginMintExecution = defineTransition<
   if (!sameOutputData(operation.outputData, input.expectedOutputData))
     return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  const reservation = { operationId: input.operationId, now: input.now };
-  if (!input.replacement) return tx.perform(reserveMintQuoteForExecution, reservation);
-
   if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
-  await tx.outputs.assertInactiveKeysets(operation.mintUrl, outputKeysetIds(operation));
+  assertMintOutputPlan(operation);
+  // A valid Mint plan has exactly one keyset. Check its latest committed status even when
+  // preflight planned to keep it, since another session may have refreshed metadata since.
+  const keysetId = operation.outputData.keep[0]!.blindedMessage.id;
+  const active = await tx.mintMetadata.getKeysetActivity(operation.mintUrl, keysetId);
+  if (!input.replacement) {
+    if (active !== true)
+      throw new ProofValidationError(`Keyset ${keysetId} is not confirmed active`);
+    return markMintExecuting(tx, operation, input.now);
+  }
+  if (active !== false)
+    throw new ProofValidationError(`Keyset ${keysetId} is not confirmed inactive`);
+  if (await tx.mintSwapOperations.getByChild('mint', operation.id))
+    throw new ProofValidationError('A Mint Swap destination must retain its prepared output plan');
   const allocation = await tx.outputs.allocate({
     mintUrl: operation.mintUrl,
     unit: operation.unit,
@@ -164,10 +174,7 @@ export const beginMintExecution = defineTransition<
     updatedAt: input.now,
   };
   assertMintOutputPlan(replanned);
-  await tx.mintOperations.update(replanned);
-  const started = await tx.perform(reserveMintQuoteForExecution, reservation);
-  // Claimability was established in this scope; anything else must not commit the allocation.
-  if (!started.changed) throw new Error(`Mint operation ${operation.id} could not be reserved`);
+  const started = await markMintExecuting(tx, replanned, input.now);
   return { ...started, counter: allocation.counter };
 });
 
@@ -184,15 +191,23 @@ export const reserveMintQuoteForExecution = defineTransition<
   if (operation.state !== 'pending') return { operation, changed: false };
   if (!(await canReserveMintQuote(tx, operation))) return { operation, changed: false };
   assertMintOutputPlan(operation);
+  return markMintExecuting(tx, operation, input.now);
+});
+
+async function markMintExecuting(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+  now: number,
+): Promise<BeginMintExecutionResult> {
   const executing: ExecutingMintOperation = {
     ...operation,
     state: 'executing',
-    updatedAt: input.now,
+    updatedAt: now,
     error: undefined,
   };
   await tx.mintOperations.update(executing);
   return { operation: executing, changed: true };
-});
+}
 
 /** Exact output proofs and finalized issuance commit together. Remote accounting is not fabricated. */
 export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintResult>(
@@ -296,11 +311,6 @@ async function canReserveMintQuote(
   if (assessment.status === 'invalid')
     throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
   return !holdsAtomicQuote(quote, facts) && assessment.status !== 'waiting';
-}
-
-function outputKeysetIds(operation: PendingOrLaterOperation): string[] {
-  const { keep, send } = operation.outputData;
-  return [...new Set([...keep, ...send].map((output) => output.blindedMessage.id))];
 }
 
 function sameOutputData(a: SerializedOutputData, b: SerializedOutputData): boolean {

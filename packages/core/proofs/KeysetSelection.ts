@@ -30,8 +30,8 @@ export function getOutputKeysetIds(
 ): string[] {
   const ids = new Set<string>();
   for (const plan of plans) {
-    for (const output of [...(plan?.keep ?? []), ...(plan?.send ?? [])])
-      ids.add(output.blindedMessage.id);
+    if (!plan) continue;
+    for (const output of [...plan.keep, ...plan.send]) ids.add(output.blindedMessage.id);
   }
   return [...ids];
 }

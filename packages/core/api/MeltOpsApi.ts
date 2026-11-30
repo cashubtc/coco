@@ -77,7 +77,7 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    * state is always reloaded before execution.
    *
    * A prepared Melt whose saved change or pre-swap outputs use a keyset that the stored mint
-   * metadata marks inactive is cancelled without contacting the mint: its inputs are released and
+   * metadata marks inactive is cancelled before swap or payment submission. Its inputs are released and
    * the call rejects with `OutputKeysetInactiveError`. Prepare a new Melt to retry.
    */
   async execute(

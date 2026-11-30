@@ -8,3 +8,10 @@ export async function publishOrDefer(
   if (defer) defer(publish);
   else await publish();
 }
+
+/** Deliver queued events in registration order after the coordinator releases its lock. */
+export async function publishDeferred(
+  publications: readonly (() => Promise<void>)[],
+): Promise<void> {
+  for (const publish of publications) await publish();
+}

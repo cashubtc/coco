@@ -362,6 +362,31 @@ describe('Keyset rejection', () => {
     expect(paths(h, start)).toEqual([]);
   });
 
+  it('releases Melt inputs when the last keyset retires and a rollback listener retries', async () => {
+    const h = await setup();
+    await fund(h, 'melt-input', 8);
+    await storeMeltQuote(h);
+    const prepared = await h.coco.ops.melt.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
+    });
+    const keysetId = h.mint.keysetId();
+    h.mint.keysets.find(({ keys }) => keys.keysetId === keysetId)!.active = false;
+    setSystemTime(new Date(Date.now() + 10 * 60_000));
+    const start = h.mint.requests.length;
+    let retryError: unknown;
+    h.coco.on('melt-op:rolled-back', async ({ operationId }) => {
+      retryError = await h.coco.ops.melt.execute(operationId).catch((error: unknown) => error);
+    });
+
+    const error = await h.coco.ops.melt.execute(prepared.id).catch((caught: unknown) => caught);
+
+    expectCancelled(error, 'melt', prepared.id, keysetId);
+    expect(retryError).toBeInstanceOf(Error);
+    expect((retryError as Error).message).toContain('rolled_back');
+    expect(await readyAmounts(h)).toEqual([8]);
+    expect(paths(h, start)).toEqual(metadataRefresh);
+  });
+
   it('cancels a prepared Send when keyset retirement commits after its metadata read', async () => {
     const h = await setup();
     await fund(h, 'fund', 8);
