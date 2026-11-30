@@ -1,10 +1,16 @@
-import { isBlsKeyset, KeyChain, type KeyChainCache, type Wallet } from '@cashu/cashu-ts';
+import {
+  isBlsKeyset,
+  KeyChain,
+  type KeyChainCache,
+  type MintKeys,
+  type Wallet,
+} from '@cashu/cashu-ts';
 import { DEFAULT_UNIT, normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { Keyset } from '@core/models/Keyset.ts';
 import type { SerializedOutputData } from '@core/utils.ts';
 
-export type OutputKeysetStatus = { status: 'active' } | { status: 'inactive'; keysetId: string };
+export type CheckedOutputKeysets = { status: 'active' } | { status: 'inactive'; keysetId: string };
 
 /**
  * Extract the single non-empty output keyset ID from a swap Send output plan.
@@ -74,7 +80,7 @@ export function getMeltOutputKeysetIds(operation: {
  * inactivity. Returns `{ status: 'inactive', keysetId }` only when every referenced output keyset
  * is valid and loaded on the wallet and at least one is positively marked inactive.
  */
-export function checkOutputKeysetIds(wallet: Wallet, ids: readonly string[]): OutputKeysetStatus {
+export function checkOutputKeysetIds(wallet: Wallet, ids: readonly string[]): CheckedOutputKeysets {
   let inactiveKeysetId: string | undefined;
   const seen = new Set<string>();
   for (const id of ids) {
@@ -103,7 +109,7 @@ export function checkKeyChainOutputKeysetIds(
   keyChain: KeyChain,
   unit: string,
   ids: readonly string[],
-): OutputKeysetStatus {
+): CheckedOutputKeysets {
   const normalizedUnit = normalizeKeysetUnit(unit);
   let inactiveKeysetId: string | undefined;
   const seen = new Set<string>();
@@ -130,6 +136,63 @@ export function checkKeyChainOutputKeysetIds(
   return inactiveKeysetId
     ? { status: 'inactive', keysetId: inactiveKeysetId }
     : { status: 'active' };
+}
+
+export type OutputKeysetStatus = 'active' | 'inactive' | 'unavailable';
+
+/**
+ * Classifies one saved output keyset against local mint metadata for `unit`.
+ * - `active`: stored for `unit`, active, supported hex keyset version, and verified keys loaded.
+ * - `inactive`: stored for `unit` and positively marked inactive (`active === false`).
+ * - `unavailable`: missing, unsupported version, wrong unit, or active without usable verified keys.
+ */
+export function classifyOutputKeyset(
+  mintUrl: string,
+  unit: string,
+  keysetId: string,
+  keyset: Keyset | null | undefined,
+): OutputKeysetStatus {
+  const normalizedUnit = normalizeUnit(unit);
+  if (!keysetId || isBlsKeyset(keysetId) || !keyset) return 'unavailable';
+  if (normalizeKeysetUnit(keyset.unit) !== normalizedUnit) return 'unavailable';
+  if (!keyset.active) return 'inactive';
+  const chain = createKeyChain(mintUrl, normalizedUnit, [keyset]);
+  if (!chain.hasKeyset(keysetId)) return 'unavailable';
+  const candidate = chain.getKeyset(keysetId);
+  return candidate.isActive && candidate.hasHexId && candidate.hasKeys && candidate.version <= 2
+    ? 'active'
+    : 'unavailable';
+}
+
+/**
+ * Selects the preferred eligible active keyset for new outputs in `unit`, excluding BLS keysets.
+ * Throws `ProofValidationError` when no eligible active keyset with verified keys exists.
+ */
+export function selectEligibleActiveOutputKeys(
+  mintUrl: string,
+  unit: string,
+  keysets: readonly Keyset[],
+): MintKeys {
+  const normalizedUnit = normalizeUnit(unit);
+  const supported = keysets.filter((keyset) => !isBlsKeyset(keyset.id));
+  try {
+    const activeKeys = createKeyChain(mintUrl, normalizedUnit, supported)
+      .getCheapestKeyset()
+      .toMintKeys();
+    if (!activeKeys) {
+      throw new ProofValidationError(
+        `Active keyset is missing mint keys for unit ${normalizedUnit}`,
+      );
+    }
+    return activeKeys;
+  } catch (error) {
+    if (error instanceof ProofValidationError) throw error;
+    const wrapped = new ProofValidationError(
+      `No eligible active keyset available for unit ${normalizedUnit}`,
+    );
+    wrapped.cause = error;
+    throw wrapped;
+  }
 }
 
 /**

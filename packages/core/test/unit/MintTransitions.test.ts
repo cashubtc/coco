@@ -434,4 +434,191 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       'executing',
     );
   });
+
+  it('atomically replaces inactive saved outputs with executing authorization and rolls back together', async () => {
+    const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-rot', 'bolt12')));
+    const rotatedKeysetId = testMintKeysetId('sat', { input_fee_ppk: 100 });
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: keysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: false,
+      feePpk: 0,
+    });
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: rotatedKeysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: true,
+      feePpk: 100,
+    });
+    const replacement = {
+      activeKeys: { id: rotatedKeysetId, unit: 'sat', keys: testMintKeypairs },
+      seed: new Uint8Array(64).fill(1),
+    };
+
+    await expect(
+      runner.run(async (tx) => {
+        await tx.perform(beginMintExecution, {
+          operationId: prepared.operation.id,
+          now: 2000,
+          replacement,
+        });
+        throw new Error('rollback check');
+      }),
+    ).rejects.toThrow('rollback check');
+    expect(await repositories.counterRepository.getCounter(mintUrl, rotatedKeysetId)).toBeNull();
+    expect(await repositories.mintOperationRepository.getById(prepared.operation.id)).toEqual(
+      prepared.operation,
+    );
+
+    const started = await runner.run((tx) =>
+      tx.perform(beginMintExecution, {
+        operationId: prepared.operation.id,
+        now: 2000,
+        replacement,
+      }),
+    );
+    expect(started.changed).toBe(true);
+    expect(started.counter).toEqual({ mintUrl, keysetId: rotatedKeysetId, counter: 1 });
+    expect(started.operation.state).toBe('executing');
+    if (started.operation.state !== 'executing') throw new Error('Expected executing operation');
+    expect(started.operation.id).toBe(prepared.operation.id);
+    expect(started.operation.quoteId).toBe(prepared.operation.quoteId);
+    expect(started.operation.pubkey).toBe(prepared.operation.pubkey);
+    expect(started.operation.request).toBe(prepared.operation.request);
+    expect(started.operation.expiry).toBe(prepared.operation.expiry);
+    expect(started.operation.createdAt).toBe(prepared.operation.createdAt);
+    expect(
+      started.operation.outputData.keep.every((o) => o.blindedMessage.id === rotatedKeysetId),
+    ).toBe(true);
+    expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(1);
+    expect(
+      (await repositories.counterRepository.getCounter(mintUrl, rotatedKeysetId))?.counter,
+    ).toBe(1);
+
+    const finalized = await runner.run((tx) =>
+      tx.perform(applyMintResult, {
+        operation: started.operation as ExecutingMintOperation,
+        proofs: proofs(started.operation as ExecutingMintOperation),
+        now: 3000,
+      }),
+    );
+    expect(finalized.operation.state).toBe('finalized');
+  });
+
+  it('keeps waiting quotes pending without reallocating outputs or advancing counters', async () => {
+    const prepared = await runner.run((tx) =>
+      tx.perform(prepareMint, input('mint-wait', 'bolt11')),
+    );
+    const rotatedKeysetId = testMintKeysetId('sat', { input_fee_ppk: 100 });
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: keysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: false,
+      feePpk: 0,
+    });
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: rotatedKeysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: true,
+      feePpk: 100,
+    });
+    await repositories.mintQuoteRepository.upsertMintQuote(
+      mintQuoteFromBolt11Fixture(mintUrl, {
+        quote: 'bolt11',
+        request: 'lnbc1test',
+        amount: Amount.from(8),
+        unit: 'sat',
+        state: 'UNPAID',
+        expiry: 1,
+      }),
+    );
+
+    const result = await runner.run((tx) =>
+      tx.perform(beginMintExecution, {
+        operationId: prepared.operation.id,
+        now: 2000,
+        replacement: {
+          activeKeys: { id: rotatedKeysetId, unit: 'sat', keys: testMintKeypairs },
+          seed: new Uint8Array(64).fill(1),
+        },
+      }),
+    );
+    expect(result.changed).toBe(false);
+    expect(result.counter).toBeUndefined();
+    expect(result.operation).toEqual(prepared.operation);
+    expect(await repositories.counterRepository.getCounter(mintUrl, rotatedKeysetId)).toBeNull();
+  });
+
+  it('rejects stale preflight keyset assumptions inside beginMintExecution without mutating state', async () => {
+    const prepared = await runner.run((tx) =>
+      tx.perform(prepareMint, input('mint-stale', 'bolt11')),
+    );
+    const rotatedKeysetId = testMintKeysetId('sat', { input_fee_ppk: 100 });
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: rotatedKeysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: true,
+      feePpk: 100,
+    });
+    const replacement = {
+      activeKeys: { id: rotatedKeysetId, unit: 'sat', keys: testMintKeypairs },
+      seed: new Uint8Array(64).fill(1),
+    };
+
+    // Saved keyset is still active, so passing a replacement is rejected.
+    await expect(
+      runner.run((tx) =>
+        tx.perform(beginMintExecution, {
+          operationId: prepared.operation.id,
+          now: 2000,
+          replacement,
+        }),
+      ),
+    ).rejects.toThrow('replacement was unexpected');
+
+    // Saved keyset became inactive after preflight, so omitting replacement is rejected.
+    await repositories.keysetRepository.addKeyset({
+      mintUrl,
+      id: keysetId,
+      unit: 'sat',
+      keypairs: testMintKeypairs,
+      active: false,
+      feePpk: 0,
+    });
+    await expect(
+      runner.run((tx) =>
+        tx.perform(beginMintExecution, {
+          operationId: prepared.operation.id,
+          now: 2000,
+        }),
+      ),
+    ).rejects.toThrow('cannot issue new outputs');
+
+    // Missing saved keyset metadata is rejected even when a replacement is supplied.
+    await repositories.keysetRepository.deleteKeyset(mintUrl, keysetId);
+    await expect(
+      runner.run((tx) =>
+        tx.perform(beginMintExecution, {
+          operationId: prepared.operation.id,
+          now: 2000,
+          replacement,
+        }),
+      ),
+    ).rejects.toThrow('unavailable in local mint metadata');
+
+    expect(await repositories.mintOperationRepository.getById(prepared.operation.id)).toEqual(
+      prepared.operation,
+    );
+    expect(await repositories.counterRepository.getCounter(mintUrl, rotatedKeysetId)).toBeNull();
+  });
 });

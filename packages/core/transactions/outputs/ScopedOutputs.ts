@@ -9,7 +9,13 @@ import {
 import { normalizeUnit } from '@core/amounts.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
-import { checkKeyChainOutputKeysetIds, createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  checkKeyChainOutputKeysetIds,
+  createKeyChain,
+  classifyOutputKeyset,
+  normalizeKeysetUnit,
+  type OutputKeysetStatus,
+} from '@core/proofs/KeysetSelection.ts';
 import type { CounterRepository, KeysetRepository } from '@core/repositories';
 import { normalizeMintUrl, serializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 
@@ -48,6 +54,11 @@ export interface ScopedOutputs {
     nextCounter: number,
   ): Promise<Counter | undefined>;
   getCounter(mintUrl: string, keysetId: string): Promise<Counter | null>;
+  getOutputKeysetStatus(
+    mintUrl: string,
+    unit: string,
+    keysetId: string,
+  ): Promise<OutputKeysetStatus>;
   assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void>;
   /**
    * Re-verify inside the owning transaction that every referenced output keyset has valid stored
@@ -101,12 +112,22 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     return this.counters.getCounter(mintUrl, keysetId);
   }
 
+  async getOutputKeysetStatus(
+    mintUrl: string,
+    unit: string,
+    keysetId: string,
+  ): Promise<OutputKeysetStatus> {
+    const normalizedMintUrl = normalizeMintUrl(mintUrl);
+    const keyset = await this.keysets.getKeysetById(normalizedMintUrl, keysetId);
+    return classifyOutputKeyset(normalizedMintUrl, unit, keysetId, keyset);
+  }
+
   async assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void> {
     const keyset = await this.keysets.getKeysetById(mintUrl, activeKeys.id);
     if (
       !keyset ||
       !keyset.active ||
-      normalizeUnit(keyset.unit) !== normalizeUnit(unit) ||
+      normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit) ||
       normalizeUnit(activeKeys.unit) !== normalizeUnit(unit) ||
       JSON.stringify(Object.entries(keyset.keypairs).sort()) !==
         JSON.stringify(Object.entries(activeKeys.keys).sort())

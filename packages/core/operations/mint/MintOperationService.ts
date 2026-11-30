@@ -1,4 +1,4 @@
-import { Amount, type Proof } from '@cashu/cashu-ts';
+import { Amount, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { allowsOrdinaryWork } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { MintOperationRepository, ProofRepository } from '../../repositories';
@@ -48,8 +48,13 @@ import {
   cleanupMintInit,
   deferMintRecovery,
 } from './MintTransitions.ts';
-import type { PrepareMintResult } from './MintTransitionTypes.ts';
-import { assertOutputKeysets, createKeyChain } from '../../proofs/KeysetSelection.ts';
+import type { BeginMintExecutionReplacement, PrepareMintResult } from './MintTransitionTypes.ts';
+import {
+  assertOutputKeyset,
+  classifyOutputKeyset,
+  createKeyChain,
+  selectEligibleActiveOutputKeys,
+} from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 export interface ClaimMintQuoteOptions {
@@ -85,7 +90,7 @@ export class MintOperationService {
         MintService,
         'isTrustedMint' | 'assertMethodUnitSupported' | 'refreshAndCommitIfStale'
       >;
-      walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+      walletService: Pick<WalletService, 'getWalletWithActiveKeysetId' | 'clearCache'>;
       /** Refreshes the mint's metadata after the mint rejects a submission for its keyset. */
       keysetRejectionRefresh: Pick<KeysetRejectionRefresh, 'refreshAfter'>;
       mintAdapter: MintAdapter;
@@ -280,19 +285,18 @@ export class MintOperationService {
         throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);
       }
 
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        operation.mintUrl,
-        operation.unit,
-      );
-      assertOutputKeysets(wallet, operation.outputData);
+      const { wallet, replacement } = await this.prepareSubmissionContext(operation);
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
-        tx.perform(beginMintExecution, { operationId, now }),
+        tx.perform(beginMintExecution, { operationId, now, replacement }),
       );
       if (!authorization.changed || authorization.operation.state !== 'executing')
         return authorization.operation;
       const executing = authorization.operation;
 
+      if (authorization.counter) {
+        await this.publishCommittedEvent('counter:updated', authorization.counter);
+      }
       await this.publishCommittedEvent('mint-op:executing', {
         mintUrl: executing.mintUrl,
         operationId: executing.id,
@@ -344,6 +348,94 @@ export class MintOperationService {
       }
     } finally {
       releaseLock();
+    }
+  }
+
+  /**
+   * Preflight for pending standalone Mint execution: checks fresh local mint metadata (honoring
+   * TTL refresh) so newer committed keysets win even if the cached Wallet Instance disagrees.
+   * Keeps the saved outputs when their keyset is still active, and prepares replacement inputs
+   * only when local metadata marks that keyset positively inactive.
+   */
+  private async prepareSubmissionContext(operation: PendingMintOperation): Promise<{
+    wallet: Wallet;
+    replacement?: BeginMintExecutionReplacement;
+  }> {
+    const savedKeysetIds = new Set(
+      [...operation.outputData.keep, ...operation.outputData.send].map(
+        (output) => output.blindedMessage.id,
+      ),
+    );
+    if (
+      operation.outputData.keep.length === 0 ||
+      operation.outputData.send.length !== 0 ||
+      savedKeysetIds.size !== 1
+    ) {
+      throw new ProofValidationError('Mint output plan does not match operation amount');
+    }
+    const [savedKeysetId] = savedKeysetIds;
+    if (!savedKeysetId) {
+      throw new ProofValidationError('Missing output keyset ID');
+    }
+
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
+    const savedKeyset = metadata.keysets.find((keyset) => keyset.id === savedKeysetId);
+    const status = classifyOutputKeyset(
+      operation.mintUrl,
+      operation.unit,
+      savedKeysetId,
+      savedKeyset,
+    );
+
+    if (status === 'active') {
+      const wallet = await this.getSubmissionWallet(
+        operation.mintUrl,
+        operation.unit,
+        savedKeysetId,
+      );
+      return { wallet };
+    }
+
+    if (status === 'inactive') {
+      const activeKeys = selectEligibleActiveOutputKeys(
+        operation.mintUrl,
+        operation.unit,
+        metadata.keysets,
+      );
+      const wallet = await this.getSubmissionWallet(
+        operation.mintUrl,
+        operation.unit,
+        activeKeys.id,
+      );
+      const seed = await this.dependencies.loadSeed();
+      return { wallet, replacement: { activeKeys, seed } };
+    }
+
+    throw new ProofValidationError(`Keyset ${savedKeysetId} is unavailable in local mint metadata`);
+  }
+
+  /**
+   * Obtains a Wallet Instance whose KeyChain can submit `keysetId`. If the cached Wallet
+   * Instance disagrees with newer committed metadata, clears its unit cache and rebuilds once.
+   */
+  private async getSubmissionWallet(
+    mintUrl: string,
+    unit: string,
+    keysetId: string,
+  ): Promise<Wallet> {
+    const loadAndAssert = async (): Promise<Wallet> => {
+      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+        mintUrl,
+        unit,
+      );
+      assertOutputKeyset(wallet, keysetId);
+      return wallet;
+    };
+    try {
+      return await loadAndAssert();
+    } catch {
+      this.dependencies.walletService.clearCache(mintUrl, unit);
+      return await loadAndAssert();
     }
   }
 

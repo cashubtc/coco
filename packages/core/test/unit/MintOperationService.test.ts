@@ -387,6 +387,7 @@ describe('MintOperationService', () => {
     } as unknown as MintService;
 
     walletService = {
+      clearCache: mock(() => {}),
       getWalletWithActiveKeysetId: mock(async (_mintUrl: string, unit: string) => ({
         wallet: {
           getKeyset: () => ({ isActive: true, hasHexId: true }),

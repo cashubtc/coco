@@ -355,7 +355,7 @@ describe('Keyset rejection', () => {
   });
 
   it.each(['bolt11', 'bolt12', 'onchain'] as const)(
-    'keeps the %s quote claim pending when its output keyset has rotated',
+    'reallocates and issues a pending %s quote claim once when its output keyset has rotated',
     async (method) => {
       const h = await setup();
       await fund(h, 'fund', 8);
@@ -370,15 +370,244 @@ describe('Keyset rejection', () => {
         quote: { mintUrl, method, quoteId: 'q' },
         amount: 4,
       });
-      await rotateAfterPrepare(h, trigger.id);
-      const start = h.mint.requests.length;
-      await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow(
-        'cannot issue new outputs',
+      const originalKeyset = h.mint.keysetId();
+      const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+      expect(originalCounter).not.toBeNull();
+      expect(prepared.outputData.keep.every((o) => o.blindedMessage.id === originalKeyset)).toBe(
+        true,
       );
-      expect((await h.coco.ops.mint.get(prepared.id))?.state).toBe('pending');
-      expect(paths(h, start)).toEqual([]);
+
+      await rotateAfterPrepare(h, trigger.id);
+      const rotatedKeyset = h.mint.keysetId();
+      expect(rotatedKeyset).not.toBe(originalKeyset);
+      expect(await h.repo.counterRepository.getCounter(mintUrl, rotatedKeyset)).toBeNull();
+
+      const start = h.mint.requests.length;
+      const executed = await h.coco.ops.mint.execute(prepared.id);
+
+      expect(executed.state).toBe('finalized');
+      if (executed.state !== 'finalized') throw new Error('Expected finalized operation');
+      expect(executed.id).toBe(prepared.id);
+      expect(executed.quoteId).toBe(prepared.quoteId);
+      expect(executed.amount.equals(prepared.amount)).toBe(true);
+      expect(executed.unit).toBe(prepared.unit);
+      expect(executed.pubkey).toBe(prepared.pubkey);
+      expect(executed.outputData).not.toEqual(prepared.outputData);
+      expect(executed.outputData.keep.every((o) => o.blindedMessage.id === rotatedKeyset)).toBe(
+        true,
+      );
+      expect(paths(h, start)).toEqual(
+        method === 'bolt11'
+          ? ['/v1/mint/bolt11']
+          : [`/v1/mint/quote/${method}/q`, `/v1/mint/${method}`],
+      );
+      expect(h.mint.quotes.get('q')?.amountIssued).toBe(4);
+      expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+        originalCounter,
+      );
+      expect((await h.repo.counterRepository.getCounter(mintUrl, rotatedKeyset))?.counter).toBe(
+        executed.outputData.keep.length,
+      );
+      const issuedProofs = await h.repo.proofRepository.getProofsByOperationId(
+        mintUrl,
+        prepared.id,
+      );
+      expect(issuedProofs).toHaveLength(executed.outputData.keep.length);
+      expect(
+        issuedProofs.every((proof) => proof.id === rotatedKeyset && proof.state === 'ready'),
+      ).toBe(true);
+      expect(Amount.sum(issuedProofs.map((proof) => proof.amount)).toNumber()).toBe(4);
     },
   );
+
+  it('keeps a pending Mint Operation allocation when its keyset is still active even if a newer keyset is preferred', async () => {
+    const mint = new FakeBatchMint(mintUrl, { satFeePpk: 100 });
+    mint.install();
+    installed = mint;
+    const h = await setup({ mint });
+    const originalKeyset = h.mint.keysetId();
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+    const preferredKeyset = h.mint.addActiveSatKeyset({ feePpk: 0 });
+    expect(preferredKeyset).not.toBe(originalKeyset);
+    // Advance past the metadata TTL so execution refreshes and sees the cheaper preferred keyset.
+    setSystemTime(new Date(Date.now() + 301_000));
+    const start = h.mint.requests.length;
+
+    const executed = await h.coco.ops.mint.execute(prepared.id);
+
+    expect(executed.state).toBe('finalized');
+    if (executed.state !== 'finalized') throw new Error('Expected finalized operation');
+    expect(executed.outputData).toEqual(prepared.outputData);
+    expect(executed.outputData.keep.every((o) => o.blindedMessage.id === originalKeyset)).toBe(
+      true,
+    );
+    expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+      originalCounter,
+    );
+    expect(await h.repo.counterRepository.getCounter(mintUrl, preferredKeyset)).toBeNull();
+    expect(paths(h, start)).toEqual([
+      ...metadataRefresh,
+      `/v1/keys/${preferredKeyset}`,
+      '/v1/mint/bolt11',
+    ]);
+    const issuedProofs = await h.repo.proofRepository.getProofsByOperationId(mintUrl, prepared.id);
+    expect(issuedProofs.every((proof) => proof.id === originalKeyset)).toBe(true);
+
+    // Confirm the newly added cheaper keyset is indeed preferred for fresh preparations.
+    await h.quote({ quote: 'q-fresh', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const fresh = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q-fresh' },
+      amount: 4,
+    });
+    expect(fresh.outputData.keep.every((o) => o.blindedMessage.id === preferredKeyset)).toBe(true);
+  });
+
+  it('honors TTL refresh and reallocates a pending Mint Operation even when the cached Wallet disagrees', async () => {
+    const h = await setup();
+    const originalKeyset = h.mint.keysetId();
+    // Warm the cached Wallet near the end of the mint metadata TTL so the Wallet stays cached
+    // after the mint metadata TTL expires.
+    setSystemTime(new Date(Date.now() + 290_000));
+    await fund(h, 'fund', 8);
+    await h.quote({
+      quote: 'locked-q',
+      method: 'bolt11',
+      amount: 4,
+      amountPaid: 4,
+      pubkey: ownedKey.publicKeyHex,
+    });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'locked-q' },
+      amount: 4,
+    });
+    const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+    h.mint.rotateSatKeyset();
+    const rotatedKeyset = h.mint.keysetId();
+    // 15s later: mint metadata TTL (300s) has expired, while WalletService cache (300s) is fresh.
+    setSystemTime(new Date(Date.now() + 15_000));
+    const start = h.mint.requests.length;
+
+    const executed = await h.coco.ops.mint.execute(prepared.id);
+
+    expect(executed.state).toBe('finalized');
+    if (executed.state !== 'finalized') throw new Error('Expected finalized operation');
+    expect(executed.id).toBe(prepared.id);
+    expect(executed.quoteId).toBe('locked-q');
+    expect(executed.pubkey).toBe(ownedKey.publicKeyHex);
+    expect(executed.outputData.keep.every((o) => o.blindedMessage.id === rotatedKeyset)).toBe(true);
+    expect(paths(h, start)).toEqual([
+      ...metadataRefresh,
+      `/v1/keys/${rotatedKeyset}`,
+      '/v1/mint/bolt11',
+    ]);
+    expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+      originalCounter,
+    );
+    expect((await h.repo.counterRepository.getCounter(mintUrl, rotatedKeyset))?.counter).toBe(
+      executed.outputData.keep.length,
+    );
+  });
+
+  it('keeps a pending Mint Operation pending when no eligible active replacement keyset exists', async () => {
+    const h = await setup();
+    const originalKeyset = h.mint.keysetId();
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+    h.mint.deactivateSatKeysets();
+    h.mint.advertisedKeysets.push({
+      id: `02${'00'.repeat(32)}`,
+      unit: 'sat',
+      active: true,
+      input_fee_ppk: 0,
+    });
+    setSystemTime(new Date(Date.now() + 301_000));
+    const start = h.mint.requests.length;
+
+    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow(
+      'No eligible active keyset available',
+    );
+    expect(await h.coco.ops.mint.get(prepared.id)).toEqual(prepared);
+    expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+      originalCounter,
+    );
+    expect(paths(h, start)).toEqual(metadataRefresh);
+  });
+
+  it('keeps a pending Mint Operation pending without reallocating when metadata is unavailable or missing', async () => {
+    const h = await setup();
+    const originalKeyset = h.mint.keysetId();
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+
+    // Uncertain metadata refresh failure leaves the operation pending without reallocation.
+    h.mint.metadataBehavior = 'unavailable';
+    setSystemTime(new Date(Date.now() + 301_000));
+    const refreshStart = h.mint.requests.length;
+    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow();
+    expect(await h.coco.ops.mint.get(prepared.id)).toEqual(prepared);
+    expect(paths(h, refreshStart)).toEqual(['/v1/info']);
+
+    // Missing saved keyset metadata must not reallocate even if another active keyset exists.
+    h.mint.metadataBehavior = 'ok';
+    const otherActive = h.mint.addActiveSatKeyset();
+    setSystemTime(new Date(Date.now() + 2_000));
+    await h.coco.mint.addMint(mintUrl, { trusted: true });
+    await h.repo.keysetRepository.deleteKeyset(mintUrl, originalKeyset);
+    const missingStart = h.mint.requests.length;
+
+    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow(
+      'unavailable in local mint metadata',
+    );
+    expect(await h.coco.ops.mint.get(prepared.id)).toEqual(prepared);
+    expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+      originalCounter,
+    );
+    expect(await h.repo.counterRepository.getCounter(mintUrl, otherActive)).toBeNull();
+    expect(paths(h, missingStart)).toEqual([]);
+  });
+
+  it('does not reallocate an executing Mint Operation during recovery replay after rotation', async () => {
+    const h = await setup();
+    await fund(h, 'fund', 8);
+    const trigger = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const prepared = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    const originalKeyset = h.mint.keysetId();
+    const originalCounter = await h.repo.counterRepository.getCounter(mintUrl, originalKeyset);
+    h.mint.mintRejections.push(
+      { code: 11004, detail: 'Outputs are pending' },
+      { code: 11004, detail: 'Outputs are pending' },
+    );
+    await expect(h.coco.ops.mint.execute(prepared.id)).rejects.toThrow('Outputs are pending');
+    await rotateAfterPrepare(h, trigger.id);
+    const rotatedKeyset = h.mint.keysetId();
+
+    const recovered = await h.coco.ops.mint.refresh(prepared.id);
+    expect(recovered).toMatchObject({
+      state: 'executing',
+      outputData: prepared.outputData,
+    });
+    expect(await h.repo.counterRepository.getCounter(mintUrl, originalKeyset)).toEqual(
+      originalCounter,
+    );
+    expect(await h.repo.counterRepository.getCounter(mintUrl, rotatedKeyset)).toBeNull();
+  });
 
   it.each([
     ['pre-swap', 'memory', 8, 0, true],

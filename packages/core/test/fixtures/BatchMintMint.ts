@@ -79,7 +79,7 @@ export type MintRejection = { code: number; detail?: string };
 export class FakeBatchMint {
   readonly keysets = ['sat', 'usd'].map((unit) => {
     const keys = createNewMintKeys(10, keysetSeed(unit), { unit });
-    return { unit, keys, active: true };
+    return { unit, keys, active: true, feePpk: 0 };
   });
   readonly quotes = new Map<string, FakeMintQuote>();
   readonly signed = new Map<string, { id: string; amount: number; C_: string }>();
@@ -122,7 +122,19 @@ export class FakeBatchMint {
 
   private originalFetch?: typeof fetch;
 
-  constructor(readonly mintUrl = 'https://batch-mint.test') {}
+  constructor(
+    readonly mintUrl = 'https://batch-mint.test',
+    options: { satFeePpk?: number } = {},
+  ) {
+    if (options.satFeePpk !== undefined) {
+      const index = this.keysets.findIndex((keyset) => keyset.unit === 'sat');
+      const keys = createNewMintKeys(10, keysetSeed('sat'), {
+        unit: 'sat',
+        input_fee_ppk: options.satFeePpk,
+      });
+      this.keysets[index] = { unit: 'sat', keys, active: true, feePpk: options.satFeePpk };
+    }
+  }
 
   install(): void {
     this.originalFetch = globalThis.fetch;
@@ -139,11 +151,25 @@ export class FakeBatchMint {
   }
 
   rotateSatKeyset(): void {
-    this.keysets.find((keyset) => keyset.unit === 'sat' && keyset.active)!.active = false;
-    const keys = createNewMintKeys(10, new Uint8Array(32).fill(this.keysets.length), {
+    this.deactivateSatKeysets();
+    this.addActiveSatKeyset();
+  }
+
+  addActiveSatKeyset(options: { feePpk?: number; versionByte?: number } = {}): string {
+    const feePpk = options.feePpk ?? 0;
+    const keys = createNewMintKeys(10, new Uint8Array(32).fill(this.keysets.length + 1), {
       unit: 'sat',
+      input_fee_ppk: feePpk,
+      versionByte: options.versionByte,
     });
-    this.keysets.push({ unit: 'sat', keys, active: true });
+    this.keysets.push({ unit: 'sat', keys, active: true, feePpk });
+    return keys.keysetId;
+  }
+
+  deactivateSatKeysets(): void {
+    for (const keyset of this.keysets) {
+      if (keyset.unit === 'sat') keyset.active = false;
+    }
   }
 
   addQuote(
@@ -206,11 +232,11 @@ export class FakeBatchMint {
     if (path === '/v1/keysets')
       return json({
         keysets: [
-          ...this.keysets.map(({ unit, keys, active }) => ({
+          ...this.keysets.map(({ unit, keys, active, feePpk }) => ({
             id: keys.keysetId,
             unit,
             active,
-            input_fee_ppk: 0,
+            input_fee_ppk: feePpk,
           })),
           ...this.advertisedKeysets,
         ],
@@ -395,6 +421,12 @@ export class FakeBatchMint {
     const total = (body.outputs as WireOutput[]).reduce((sum, o) => sum + Number(o.amount), 0);
     if (total !== amounts.reduce((sum, amount) => sum + amount, 0))
       return { code: 11002, detail: 'unbalanced' };
+    if (
+      body.outputs.some((output) =>
+        this.keysets.some((keyset) => keyset.keys.keysetId === output.id && !keyset.active),
+      )
+    )
+      return { code: 12002, detail: 'Keyset is inactive' };
     if (body.outputs.some((output) => this.signed.has(output.B_)))
       return { code: 10002, detail: 'outputs already signed' };
     for (const [index, quoteId] of body.quotes.entries())

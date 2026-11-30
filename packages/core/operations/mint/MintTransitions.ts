@@ -1,5 +1,6 @@
 import { Amount } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
+import type { Counter } from '@core/models/Counter.ts';
 import { MintQuoteKeyError, ProofValidationError } from '@core/models/Error.ts';
 import { getMintQuoteAmount } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
@@ -26,10 +27,12 @@ import type {
   ApplyMintResultInput,
   ApplyMintResult,
   PrepareMintResult,
+  BeginMintExecutionReplacement,
   BeginMintExecutionResult,
   FailMintResult,
   DeferMintRecoveryInput,
   BeginMintExecutionInput,
+  ReserveMintQuoteForExecutionInput,
   FailMintInput,
   PrepareMintInput,
 } from './MintTransitionTypes.ts';
@@ -125,7 +128,11 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
   },
 );
 
-/** Ordinary issuance still requires current trust before reserving paid quote value. */
+/**
+ * Ordinary issuance requires current trust, checks the saved output keyset against local mint
+ * metadata inside this transaction, replaces outputs atomically only when that keyset is
+ * positively inactive, and reserves paid quote value.
+ */
 export const beginMintExecution = defineTransition<
   BeginMintExecutionInput,
   BeginMintExecutionResult
@@ -133,20 +140,30 @@ export const beginMintExecution = defineTransition<
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  return tx.perform(reserveMintQuoteForExecution, input);
+  return reservePendingMintOperation(tx, operation, input.now, input.replacement, true);
 });
 
 /**
  * Reserve claimable value for the exact persisted output plan in the caller's scope.
- * The caller must authorize issuance in that scope: ordinary execution requires trust;
+ * The caller must authorize issuance in that scope: ordinary execution uses `beginMintExecution`;
  * a funded Mint Swap validates its paid source and exact destination child instead.
  */
 export const reserveMintQuoteForExecution = defineTransition<
-  BeginMintExecutionInput,
+  ReserveMintQuoteForExecutionInput,
   BeginMintExecutionResult
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
+  return reservePendingMintOperation(tx, operation, input.now);
+});
+
+async function reservePendingMintOperation(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+  now: number,
+  replacement?: BeginMintExecutionReplacement,
+  validateSavedKeyset = false,
+): Promise<BeginMintExecutionResult> {
   const quote = await tx.mintQuotes.getMintQuote(
     operation.mintUrl,
     operation.method,
@@ -162,15 +179,67 @@ export const reserveMintQuoteForExecution = defineTransition<
   if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting')
     return { operation, changed: false };
   assertMintOutputPlan(operation);
+
+  let outputData = operation.outputData;
+  let counter: Counter | undefined;
+  if (validateSavedKeyset) {
+    const savedKeysetId = operation.outputData.keep[0]!.blindedMessage.id;
+    const status = await tx.outputs.getOutputKeysetStatus(
+      operation.mintUrl,
+      operation.unit,
+      savedKeysetId,
+    );
+    if (status === 'active') {
+      if (replacement) {
+        throw new ProofValidationError(
+          `Saved output keyset ${savedKeysetId} is active; replacement was unexpected`,
+        );
+      }
+    } else if (status === 'inactive') {
+      if (!replacement) {
+        throw new ProofValidationError(`Keyset ${savedKeysetId} cannot issue new outputs`);
+      }
+      const replacementStatus = await tx.outputs.getOutputKeysetStatus(
+        operation.mintUrl,
+        operation.unit,
+        replacement.activeKeys.id,
+      );
+      if (replacementStatus !== 'active') {
+        throw new ProofValidationError(
+          `Replacement keyset ${replacement.activeKeys.id} cannot issue new outputs`,
+        );
+      }
+      const allocation = await tx.outputs.allocate({
+        mintUrl: operation.mintUrl,
+        unit: operation.unit,
+        activeKeys: replacement.activeKeys,
+        seed: replacement.seed,
+        keepAmount: operation.amount,
+        sendAmount: Amount.zero(),
+      });
+      if (allocation.outputData.keep.length === 0) {
+        throw new Error('Failed to create deterministic outputs for mint operation');
+      }
+      outputData = allocation.outputData;
+      counter = allocation.counter;
+    } else {
+      throw new ProofValidationError(
+        `Keyset ${savedKeysetId} is unavailable in local mint metadata`,
+      );
+    }
+  }
+
   const executing: ExecutingMintOperation = {
     ...operation,
+    outputData,
     state: 'executing',
-    updatedAt: input.now,
+    updatedAt: now,
     error: undefined,
   };
+  assertMintOutputPlan(executing);
   await tx.mintOperations.update(executing);
-  return { operation: executing, changed: true };
-});
+  return { operation: executing, counter, changed: true };
+}
 
 /** Exact output proofs and finalized issuance commit together. Remote accounting is not fabricated. */
 export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintResult>(

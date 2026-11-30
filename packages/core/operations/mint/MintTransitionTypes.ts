@@ -23,9 +23,22 @@ export interface PrepareMintInput {
   now: number;
 }
 
-export interface BeginMintExecutionInput {
+export interface BeginMintExecutionReplacement {
+  activeKeys: MintKeys;
+  seed: Uint8Array;
+}
+
+export interface ReserveMintQuoteForExecutionInput {
   operationId: string;
   now: number;
+}
+
+export interface BeginMintExecutionInput extends ReserveMintQuoteForExecutionInput {
+  /**
+   * Replacement output allocation inputs used only when the pending operation's saved output
+   * keyset is positively inactive in local mint metadata inside the transaction.
+   */
+  replacement?: BeginMintExecutionReplacement;
 }
 
 export interface ApplyMintResultInput {
@@ -48,6 +61,7 @@ export interface PrepareMintResult {
 }
 export interface BeginMintExecutionResult {
   operation: MintOperation;
+  counter?: Counter;
   changed: boolean;
 }
 export interface ApplyMintResult {
