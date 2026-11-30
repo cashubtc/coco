@@ -111,9 +111,7 @@ export interface CancelPreparedMeltInput {
   now: number;
 }
 
-export interface CancelMeltForInactiveOutputKeysetInput extends CancelPreparedMeltInput {
-  keysetId: string;
-}
+export type CancelMeltForInactiveOutputKeysetInput = Omit<CancelPreparedMeltInput, 'reason'>;
 
 export interface CancelPreparedMeltResult {
   operation: MeltOperation;

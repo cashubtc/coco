@@ -10,8 +10,6 @@ import { ProofValidationError } from '@core/models/Error.ts';
 import type { Keyset } from '@core/models/Keyset.ts';
 import type { SerializedOutputData } from '@core/utils.ts';
 
-export type CheckedOutputKeysets = { status: 'active' } | { status: 'inactive'; keysetId: string };
-
 /**
  * Extract the single non-empty output keyset ID from a swap Send output plan.
  */
@@ -72,70 +70,27 @@ export function getMeltOutputKeysetIds(operation: {
   return ids;
 }
 
-/**
- * Validate output keyset IDs against the Wallet Instance that will submit them.
- *
- * Missing metadata, missing or unverified keys, unit mismatches, unsupported versions, empty IDs,
- * and legacy non-hex IDs throw before returning so callers never confuse them with confirmed
- * inactivity. Returns `{ status: 'inactive', keysetId }` only when every referenced output keyset
- * is valid and loaded on the wallet and at least one is positively marked inactive.
- */
-export function checkOutputKeysetIds(wallet: Wallet, ids: readonly string[]): CheckedOutputKeysets {
-  let inactiveKeysetId: string | undefined;
-  const seen = new Set<string>();
-  for (const id of ids) {
-    if (!id) throw new ProofValidationError('Missing output keyset ID');
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const keyset = wallet.getKeyset(id);
-    if (!keyset.hasHexId || isBlsKeyset(id)) {
-      throw new ProofValidationError(`Keyset ${id} cannot issue new outputs`);
-    }
-    if (!keyset.isActive && inactiveKeysetId === undefined) {
-      inactiveKeysetId = id;
-    }
-  }
-  return inactiveKeysetId
-    ? { status: 'inactive', keysetId: inactiveKeysetId }
-    : { status: 'active' };
-}
-
-/**
- * Validate output keyset IDs against a cached KeyChain snapshot using the same rules as
- * {@link checkOutputKeysetIds}: missing metadata, missing or unverified keys, wrong units,
- * unsupported versions, empty IDs, and legacy non-hex IDs throw instead of reporting inactivity.
- */
-export function checkKeyChainOutputKeysetIds(
-  keyChain: KeyChain,
+/** Return the first retired output keyset only after validating every referenced ID. */
+export function findInactiveOutputKeyset(
+  mintUrl: string,
   unit: string,
+  keysets: readonly Keyset[],
   ids: readonly string[],
-): CheckedOutputKeysets {
-  const normalizedUnit = normalizeKeysetUnit(unit);
-  let inactiveKeysetId: string | undefined;
-  const seen = new Set<string>();
-  for (const id of ids) {
-    if (!id) throw new ProofValidationError('Missing output keyset ID');
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const keyset = keyChain.getKeyset(id);
-    if (keyset.unit !== normalizedUnit) {
-      throw new ProofValidationError(
-        `Keyset ${id} unit ${keyset.unit} does not match ${normalizedUnit}`,
-      );
-    }
-    if (!keyset.hasHexId || isBlsKeyset(id) || keyset.version > 2) {
-      throw new ProofValidationError(`Keyset ${id} cannot issue new outputs`);
-    }
-    if (!keyset.hasKeys) {
-      throw new ProofValidationError(`Keyset ${id} has no keys loaded`);
-    }
-    if (!keyset.isActive && inactiveKeysetId === undefined) {
-      inactiveKeysetId = id;
-    }
+): string | undefined {
+  let inactive: string | undefined;
+  for (const id of new Set(ids)) {
+    const status = classifyOutputKeyset(
+      mintUrl,
+      unit,
+      id,
+      keysets.find((keyset) => keyset.id === id),
+      { requireRetiredKeys: true },
+    );
+    if (status === 'unavailable')
+      throw new ProofValidationError(`Keyset ${id} is unavailable in local mint metadata`);
+    if (status === 'inactive') inactive ??= id;
   }
-  return inactiveKeysetId
-    ? { status: 'inactive', keysetId: inactiveKeysetId }
-    : { status: 'active' };
+  return inactive;
 }
 
 export type OutputKeysetStatus = 'active' | 'inactive' | 'unavailable';
@@ -143,7 +98,7 @@ export type OutputKeysetStatus = 'active' | 'inactive' | 'unavailable';
 /**
  * Classifies one saved output keyset against local mint metadata for `unit`.
  * - `active`: stored for `unit`, active, supported hex keyset version, and verified keys loaded.
- * - `inactive`: stored for `unit` and positively marked inactive (`active === false`).
+ * - `inactive`: supported ID for `unit`, explicitly retired. Cancellation also requires verified keys.
  * - `unavailable`: missing, unsupported version, wrong unit, or active without usable verified keys.
  */
 export function classifyOutputKeyset(
@@ -151,17 +106,18 @@ export function classifyOutputKeyset(
   unit: string,
   keysetId: string,
   keyset: Keyset | null | undefined,
+  options: { requireRetiredKeys?: boolean } = {},
 ): OutputKeysetStatus {
   const normalizedUnit = normalizeUnit(unit);
   if (!keysetId || isBlsKeyset(keysetId) || !keyset) return 'unavailable';
   if (normalizeKeysetUnit(keyset.unit) !== normalizedUnit) return 'unavailable';
-  if (!keyset.active) return 'inactive';
   const chain = createKeyChain(mintUrl, normalizedUnit, [keyset]);
   if (!chain.hasKeyset(keysetId)) return 'unavailable';
   const candidate = chain.getKeyset(keysetId);
-  return candidate.isActive && candidate.hasHexId && candidate.hasKeys && candidate.version <= 2
-    ? 'active'
-    : 'unavailable';
+  if (!candidate.hasHexId || candidate.version > 2) return 'unavailable';
+  if (keyset.active === false && (!options.requireRetiredKeys || candidate.hasKeys))
+    return 'inactive';
+  return keyset.active === true && candidate.hasKeys ? 'active' : 'unavailable';
 }
 
 /**
@@ -200,17 +156,15 @@ export function selectEligibleActiveOutputKeys(
  * getKeyset checks the unit, version and loaded keys. Only new outputs require an active hex ID.
  */
 export function assertOutputKeyset(wallet: Wallet, id: string): void {
-  if (checkOutputKeysetIds(wallet, [id]).status === 'inactive') {
+  if (!id) throw new ProofValidationError('Missing output keyset ID');
+  const keyset = wallet.getKeyset(id);
+  if (!keyset.hasHexId || !keyset.isActive)
     throw new ProofValidationError(`Keyset ${id} cannot issue new outputs`);
-  }
 }
 
 export function assertOutputKeysets(wallet: Wallet, outputs: SerializedOutputData): void {
-  const ids = [...outputs.keep, ...outputs.send].map((output) => output.blindedMessage.id);
-  const status = checkOutputKeysetIds(wallet, ids);
-  if (status.status === 'inactive') {
-    throw new ProofValidationError(`Keyset ${status.keysetId} cannot issue new outputs`);
-  }
+  const ids = new Set([...outputs.keep, ...outputs.send].map((output) => output.blindedMessage.id));
+  for (const id of ids) assertOutputKeyset(wallet, id);
 }
 
 /**

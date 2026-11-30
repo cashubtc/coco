@@ -9,7 +9,7 @@ import type { MintService } from '@core/services/MintService.ts';
 import type { KeysetRejectionRefresh } from '@core/services/KeysetRejectionRefresh.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
 import {
-  checkKeyChainOutputKeysetIds,
+  findInactiveOutputKeyset,
   createKeyChain,
   getSendOutputKeysetId,
 } from '@core/proofs/KeysetSelection.ts';
@@ -424,42 +424,42 @@ export class SendOperationService {
     }
     const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
     const outputKeysetId = getSendOutputKeysetId(operation.outputData);
-    const keysetStatus = checkKeyChainOutputKeysetIds(
-      createKeyChain(operation.mintUrl, operation.unit, metadata.keysets),
-      operation.unit,
-      [outputKeysetId],
-    );
-    if (keysetStatus.status === 'inactive') {
-      const keysetId = keysetStatus.keysetId;
-      const reason = `Saved output keyset ${keysetId} is inactive`;
-      const updatedAt = Date.now();
-      const expectedRevision = operation.revision ?? 0;
-      const cancelled = await this.transactionRunner.run((tx) =>
-        tx.perform(cancelSendForInactiveOutputKeyset, {
-          operationId: operation.id,
-          expectedRevision,
-          keysetId,
-          updatedAt,
-          reason,
-        }),
-      );
-      return {
-        status: 'CANCELLED',
-        result: cancelled,
-        error: new InactiveOutputKeysetError('send', operation.id, operation.mintUrl, keysetId),
-      };
-    }
-    const remote = this.remote.open(metadata, operation.unit, operation.outputData);
+    const inactive = findInactiveOutputKeyset(operation.mintUrl, operation.unit, metadata.keysets, [
+      outputKeysetId,
+    ]);
+    const remote = inactive
+      ? undefined
+      : this.remote.open(metadata, operation.unit, operation.outputData);
     const updatedAt = Date.now();
     const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
-    const begun = await this.transactionRunner.run((tx) =>
-      tx.perform(beginSendExecution, {
+    const started = await this.transactionRunner.run(async (tx) => {
+      const cancelled = await tx.perform(cancelSendForInactiveOutputKeyset, {
+        operationId: operation.id,
+        expectedRevision: operation.revision ?? 0,
+        updatedAt,
+      });
+      if (cancelled) return { cancelled };
+      if (!remote) throw new ProofValidationError('Send output keyset changed after preflight');
+      const begun = await tx.perform(beginSendExecution, {
         operationId: operation.id,
         updatedAt,
         memo,
-      }),
-    );
-    return this.submitPersistedSwap(begun.operation, begun.request, remote, 'initial');
+      });
+      return { begun, remote };
+    });
+    if (started.cancelled)
+      return {
+        status: 'CANCELLED',
+        result: started.cancelled.result,
+        error: new InactiveOutputKeysetError(
+          'send',
+          operation.id,
+          operation.mintUrl,
+          started.cancelled.keysetId,
+        ),
+      };
+    const { begun } = started;
+    return this.submitPersistedSwap(begun.operation, begun.request, started.remote, 'initial');
   }
 
   private async submitPersistedSwap(

@@ -221,7 +221,7 @@ export const cancelReceiveForInactiveOutputKeyset = defineTransition(
   async (
     tx,
     input: CancelReceiveForInactiveOutputKeysetInput,
-  ): Promise<RolledBackReceiveOperation> => {
+  ): Promise<{ result: RolledBackReceiveOperation; keysetId: string } | undefined> => {
     const current = await requireReceive(tx, input.operationId);
     if (current.state !== 'prepared' || (current.revision ?? 0) !== input.expectedRevision) {
       throw new ReceiveOperationConflictError(
@@ -229,25 +229,23 @@ export const cancelReceiveForInactiveOutputKeyset = defineTransition(
         `Cannot cancel Receive in state '${current.state}'`,
       );
     }
-    assertRequest(current);
     const outputKeysetId = getReceiveOutputKeysetId(current.outputData);
-    const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
+    const inactiveKeysetId = await tx.outputs.findInactiveOutputKeyset(
       current.mintUrl,
       current.unit,
       [outputKeysetId],
     );
-    if (inactiveKeysetId !== input.keysetId) {
-      throw new ProofValidationError('Saved output keyset changed after preflight');
-    }
+    if (!inactiveKeysetId) return;
+    assertRequest(current);
     const cancelled = await tx.perform(cancelReceive, {
       operationId: current.id,
       updatedAt: input.updatedAt,
-      reason: input.reason,
+      reason: `Saved output keyset ${inactiveKeysetId} is inactive`,
     });
     if (!cancelled) {
       throw new ReceiveOperationConflictError(current.id);
     }
-    return cancelled;
+    return { result: cancelled, keysetId: inactiveKeysetId };
   },
 );
 

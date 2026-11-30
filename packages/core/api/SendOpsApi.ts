@@ -91,6 +91,9 @@ export class SendOpsApi {
    * Accepts either a prepared operation object or its ID. The latest operation
    * state is always reloaded before execution. When provided, `options.memo`
    * is trimmed and persisted on the returned token; whitespace-only memos are omitted.
+   *
+   * @throws InactiveOutputKeysetError after rolling back a prepared operation whose saved
+   * output keyset is confirmed inactive.
    */
   async execute(
     operationOrId: SendOperation | string,

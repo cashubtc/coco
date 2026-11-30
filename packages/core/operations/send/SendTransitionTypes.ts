@@ -124,10 +124,9 @@ export interface CancelPreparedSendInput {
   reason: string;
 }
 
-export interface CancelSendForInactiveOutputKeysetInput extends CancelPreparedSendInput {
+export type CancelSendForInactiveOutputKeysetInput = Omit<CancelPreparedSendInput, 'reason'> & {
   expectedRevision: number;
-  keysetId: string;
-}
+};
 
 export interface CancelPreparedSendResult {
   operation: RolledBackSendOperation;

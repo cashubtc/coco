@@ -1,3 +1,4 @@
+import { publishOrDefer, type DeferPublication } from '../../events/DeferredPublication.ts';
 import { Amount, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { allowsOrdinaryWork } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
@@ -267,7 +268,12 @@ export class MintOperationService {
     }
   }
 
-  private async executeReadyOperation(operationId: string): Promise<MintOperation> {
+  private async executeReadyOperation(
+    operationId: string,
+    outerDefer?: DeferPublication,
+  ): Promise<MintOperation> {
+    const publications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication = (publish) => publications.push(publish);
     const releaseLock = await this.acquireOperationLockAfterWait(operationId);
     try {
       const operation = await this.dependencies.mintOperationQueries.getById(operationId);
@@ -285,7 +291,7 @@ export class MintOperationService {
         throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);
       }
 
-      const { wallet, replacement } = await this.prepareSubmissionContext(operation);
+      const { wallet, replacement } = await this.prepareSubmissionContext(operation, defer);
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
         tx.perform(beginMintExecution, { operationId, now, replacement }),
@@ -294,9 +300,8 @@ export class MintOperationService {
         return authorization.operation;
       const executing = authorization.operation;
 
-      if (authorization.counter) {
-        await this.publishCommittedEvent('counter:updated', authorization.counter);
-      }
+      const counter = authorization.counter;
+      if (counter) defer(() => this.publishCommittedEvent('counter:updated', counter));
       await this.publishCommittedEvent('mint-op:executing', {
         mintUrl: executing.mintUrl,
         operationId: executing.id,
@@ -318,17 +323,14 @@ export class MintOperationService {
             throw error;
           });
 
-        switch (result.status) {
-          case 'ISSUED':
-            return await this.finalizeIssuedOperation(executing, result.proofs);
-          case 'ALREADY_ISSUED':
-            return await this.finalizeIssuedOperation(
-              executing,
-              (await this.hasSavedOutputs(executing)) ? [] : await this.restoreOutputs(executing),
-            );
-          case 'FAILED':
-            throw new Error(result.error ?? 'Mint execution failed');
-        }
+        if (result.status === 'FAILED') throw new Error(result.error ?? 'Mint execution failed');
+        const proofs =
+          result.status === 'ISSUED'
+            ? result.proofs
+            : (await this.hasSavedOutputs(executing))
+              ? []
+              : await this.restoreOutputs(executing);
+        return await this.finalizeIssuedOperation(executing, proofs);
       } catch (e) {
         const replayError = await this.tryRecoverExecutingOperation(executing);
         // Once the rejection has left the handler and recovery has run. Nothing is stored for it:
@@ -348,6 +350,7 @@ export class MintOperationService {
       }
     } finally {
       releaseLock();
+      for (const publish of publications) await publishOrDefer(publish, outerDefer);
     }
   }
 
@@ -357,7 +360,10 @@ export class MintOperationService {
    * Keeps the saved outputs when their keyset is still active, and prepares replacement inputs
    * only when local metadata marks that keyset positively inactive.
    */
-  private async prepareSubmissionContext(operation: PendingMintOperation): Promise<{
+  private async prepareSubmissionContext(
+    operation: PendingMintOperation,
+    defer: DeferPublication,
+  ): Promise<{
     wallet: Wallet;
     replacement?: BeginMintExecutionReplacement;
   }> {
@@ -378,7 +384,10 @@ export class MintOperationService {
       throw new ProofValidationError('Missing output keyset ID');
     }
 
-    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+      operation.mintUrl,
+      defer,
+    );
     const savedKeyset = metadata.keysets.find((keyset) => keyset.id === savedKeysetId);
     const status = classifyOutputKeyset(
       operation.mintUrl,
@@ -392,6 +401,7 @@ export class MintOperationService {
         operation.mintUrl,
         operation.unit,
         savedKeysetId,
+        defer,
       );
       return { wallet };
     }
@@ -406,6 +416,7 @@ export class MintOperationService {
         operation.mintUrl,
         operation.unit,
         activeKeys.id,
+        defer,
       );
       const seed = await this.dependencies.loadSeed();
       return { wallet, replacement: { activeKeys, seed } };
@@ -422,21 +433,19 @@ export class MintOperationService {
     mintUrl: string,
     unit: string,
     keysetId: string,
+    defer: DeferPublication,
   ): Promise<Wallet> {
-    const loadAndAssert = async (): Promise<Wallet> => {
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        mintUrl,
-        unit,
-      );
-      assertOutputKeyset(wallet, keysetId);
-      return wallet;
-    };
+    const load = () =>
+      this.dependencies.walletService.getWalletWithActiveKeysetId(mintUrl, unit, defer);
+    let { wallet } = await load();
     try {
-      return await loadAndAssert();
+      assertOutputKeyset(wallet, keysetId);
     } catch {
       this.dependencies.walletService.clearCache(mintUrl, unit);
-      return await loadAndAssert();
+      ({ wallet } = await load());
+      assertOutputKeyset(wallet, keysetId);
     }
+    return wallet;
   }
 
   async finalize(operationId: string): Promise<MintOperation> {
@@ -734,6 +743,8 @@ export class MintOperationService {
     options: ClaimMintQuoteOptions = {},
   ): Promise<MintOperation[]> {
     await this.assertCanResolve({ mintUrl, method, quoteId });
+    const publications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication = (publish) => publications.push(publish);
     const releaseQuoteLock = await this.mintScopedLock.acquire(
       mintQuoteLockKey({ mintUrl, method, quoteId }),
     );
@@ -752,7 +763,7 @@ export class MintOperationService {
         const completed: MintOperation[] = [];
         for (const operation of siblings) {
           if (operation.state === 'pending') {
-            completed.push(await this.executeReadyOperation(operation.id));
+            completed.push(await this.executeReadyOperation(operation.id, defer));
           }
         }
         return completed;
@@ -780,7 +791,7 @@ export class MintOperationService {
 
       const claimed: MintOperation[] = [];
       for (const operation of selected) {
-        claimed.push(await this.executeReadyOperation(operation.id));
+        claimed.push(await this.executeReadyOperation(operation.id, defer));
       }
 
       const remaining = claimable.subtract(selectedAmount);
@@ -798,7 +809,7 @@ export class MintOperationService {
 
           if (!autoClaimAmount.isZero()) {
             const autoClaim = await this.createAutoClaimOperation(refreshedQuote, autoClaimAmount);
-            claimed.push(await this.executeReadyOperation(autoClaim.id));
+            claimed.push(await this.executeReadyOperation(autoClaim.id, defer));
           }
         }
       }
@@ -806,6 +817,7 @@ export class MintOperationService {
       return claimed;
     } finally {
       releaseQuoteLock();
+      for (const publish of publications) await publish();
     }
   }
 

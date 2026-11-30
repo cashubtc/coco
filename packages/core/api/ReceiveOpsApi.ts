@@ -62,6 +62,9 @@ export class ReceiveOpsApi {
    *
    * Accepts either a prepared operation object or its ID. The latest operation
    * state is always reloaded before execution.
+   *
+   * @throws InactiveOutputKeysetError after rolling back a prepared operation whose saved
+   * output keyset is confirmed inactive.
    */
   async execute(operationOrId: ReceiveOperation | string): Promise<FinalizedReceiveOperation> {
     const operation = await this.resolveOperation(operationOrId);

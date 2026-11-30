@@ -75,6 +75,8 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Executes or resumes a mint operation and returns its latest persisted state.
    *
+   * A pending operation replaces its saved outputs if their keyset has retired. If there is no
+   * eligible active keyset, the operation stays pending. Executing operations reuse their saved outputs.
    * Concurrent calls join active local execution, while terminal outcomes are returned as-is.
    */
   async execute(operationOrId: MintOperation | string): Promise<MintOperation> {

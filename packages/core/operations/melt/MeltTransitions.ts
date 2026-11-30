@@ -497,12 +497,20 @@ export const cancelPreparedMelt = defineTransition<
  */
 export const cancelMeltForInactiveOutputKeyset = defineTransition<
   CancelMeltForInactiveOutputKeysetInput,
-  CancelPreparedMeltResult
+  { result: CancelPreparedMeltResult; keysetId: string } | undefined
 >(async (tx, input) => {
   const current = await requireOperation(tx, input.operationId);
   if (current.state !== 'prepared') {
     throw new Error(`Cannot cancel melt operation ${current.id} in state ${current.state}`);
   }
+  const outputKeysetIds = getMeltOutputKeysetIds(current);
+  const inactiveKeysetId = await tx.outputs.findInactiveOutputKeyset(
+    current.mintUrl,
+    current.unit,
+    outputKeysetIds,
+  );
+  if (!inactiveKeysetId) return;
+  assertPreparedPlan(current);
   await tx.proofs.getOwned({
     mintUrl: current.mintUrl,
     unit: current.unit,
@@ -510,20 +518,12 @@ export const cancelMeltForInactiveOutputKeyset = defineTransition<
     secrets: current.inputProofSecrets,
     state: 'ready',
   });
-  const outputKeysetIds = getMeltOutputKeysetIds(current);
-  const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
-    current.mintUrl,
-    current.unit,
-    outputKeysetIds,
-  );
-  if (inactiveKeysetId !== input.keysetId) {
-    throw new ProofValidationError('Saved output keyset changed after preflight');
-  }
-  return tx.perform(cancelPreparedMelt, {
+  const result = await tx.perform(cancelPreparedMelt, {
     operationId: current.id,
-    reason: input.reason,
+    reason: `Saved output keyset ${inactiveKeysetId} is inactive`,
     now: input.now,
   });
+  return { result, keysetId: inactiveKeysetId };
 });
 
 /** Remove legacy init rows and any reservation that an interrupted legacy prepare left behind. */

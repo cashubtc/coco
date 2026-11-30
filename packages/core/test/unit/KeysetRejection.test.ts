@@ -490,10 +490,18 @@ describe('Keyset rejection', () => {
     const rotatedKeyset = h.mint.keysetId();
     // 15s later: mint metadata TTL (300s) has expired, while WalletService cache (300s) is fresh.
     setSystemTime(new Date(Date.now() + 15_000));
+    const retried: string[] = [];
+    for (const event of ['mint:metadata-refreshed', 'counter:updated'] as const) {
+      h.coco.on(event, async () => {
+        const retry = await h.coco.ops.mint.execute(prepared.id);
+        retried.push(`${event}:${retry.state}`);
+      });
+    }
     const start = h.mint.requests.length;
 
     const executed = await h.coco.ops.mint.execute(prepared.id);
 
+    expect(retried).toEqual(['mint:metadata-refreshed:finalized', 'counter:updated:finalized']);
     expect(executed.state).toBe('finalized');
     if (executed.state !== 'finalized') throw new Error('Expected finalized operation');
     expect(executed.id).toBe(prepared.id);
@@ -511,6 +519,29 @@ describe('Keyset rejection', () => {
     expect((await h.repo.counterRepository.getCounter(mintUrl, rotatedKeyset))?.counter).toBe(
       executed.outputData.keep.length,
     );
+  });
+
+  it('can replace outputs on an explicitly retired Mint keyset when only its metadata remains', async () => {
+    const h = await setup();
+    const oldId = h.mint.keysetId();
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    const op = await h.coco.ops.mint.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      amount: 4,
+    });
+    h.mint.rotateSatKeyset();
+    setSystemTime(new Date(Date.now() + 301_000));
+    await h.coco.mint.addMint(mintUrl, { trusted: true });
+    const repo = h.repo.keysetRepository;
+    const retired = await repo.getKeysetById(mintUrl, oldId);
+    expect(retired?.active).toBe(false);
+    await repo.deleteKeyset(mintUrl, oldId);
+    await repo.addKeyset({ ...retired!, keypairs: {} });
+    const executed = await h.coco.ops.mint.execute(op.id);
+    expect(executed.state).toBe('finalized');
+    expect(
+      (await h.repo.proofRepository.getProofsByOperationId(mintUrl, op.id)).map((p) => p.id),
+    ).toEqual([h.mint.keysetId()]);
   });
 
   it('keeps a pending Mint Operation pending when no eligible active replacement keyset exists', async () => {
@@ -843,6 +874,45 @@ describe('Keyset rejection', () => {
       if (failureKind === 'invalid-outputs') expect(meltErr).toBeInstanceOf(ProofValidationError);
       expect((await activeMeltH.coco.ops.melt.get(preparedMelt.id))?.state).toBe('prepared');
       expect(await readyAmounts(activeMeltH)).toEqual([]);
+    },
+  );
+
+  it.each(['send', 'receive', 'melt'] as const)(
+    'uses the committed keyset when it retires after %s preflight reads its snapshot',
+    async (kind) => {
+      const sender = await setup();
+      await fund(sender, 'fund', 8);
+      const h = kind === 'receive' ? await setup({ mint: sender.mint }) : sender;
+      let id: string;
+      if (kind === 'send') {
+        id = (await h.coco.ops.send.prepare({ mintUrl, amount: 3 })).id;
+      } else if (kind === 'receive') {
+        const { token } = await sender.coco.ops.send.execute(
+          await sender.coco.ops.send.prepare({ mintUrl, amount: 8 }),
+        );
+        id = (await h.coco.ops.receive.prepare({ token })).id;
+      } else {
+        await storeMeltQuote(h);
+        id = (
+          await h.coco.ops.melt.prepare({ quote: { mintUrl, method: 'bolt11', quoteId: 'melt' } })
+        ).id;
+      }
+      const repo = h.repo.keysetRepository;
+      const read = repo.getKeysetsByMintUrl.bind(repo);
+      const keysetId = h.mint.keysetId();
+      repo.getKeysetsByMintUrl = async (url) => {
+        const snapshot = await read(url);
+        repo.getKeysetsByMintUrl = read;
+        // Another Manager commits retirement after this Manager read its active snapshot.
+        const saved = snapshot.find((keyset) => keyset.id === keysetId)!;
+        await repo.addKeyset({ ...saved, active: false });
+        return snapshot;
+      };
+      const start = h.mint.requests.length;
+      const error = await h.coco.ops[kind].execute(id).catch((caught: unknown) => caught);
+      expectInactiveOutputKeysetError(error, kind, id, keysetId);
+      expect((await h.coco.ops[kind].get(id))?.state).toBe('rolled_back');
+      expect(paths(h, start)).toEqual([]);
     },
   );
 

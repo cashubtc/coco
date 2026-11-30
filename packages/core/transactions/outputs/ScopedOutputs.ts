@@ -10,8 +10,7 @@ import { normalizeUnit } from '@core/amounts.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import {
-  checkKeyChainOutputKeysetIds,
-  createKeyChain,
+  findInactiveOutputKeyset,
   classifyOutputKeyset,
   normalizeKeysetUnit,
   type OutputKeysetStatus,
@@ -62,13 +61,13 @@ export interface ScopedOutputs {
   assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void>;
   /**
    * Re-verify inside the owning transaction that every referenced output keyset has valid stored
-   * metadata and keys for `unit` and that at least one is durably marked inactive.
+   * metadata and keys for `unit`. Return the first retired ID, if any.
    */
-  assertConfirmedInactiveOutputKeysets(
+  findInactiveOutputKeyset(
     mintUrl: string,
     unit: string,
     keysetIds: readonly string[],
-  ): Promise<string>;
+  ): Promise<string | undefined>;
   /** Calculate the proof amount whose spendable value covers `amount` after input fees. */
   includeInputFees(input: {
     mintUrl: string;
@@ -136,16 +135,13 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     }
   }
 
-  async assertConfirmedInactiveOutputKeysets(
+  async findInactiveOutputKeyset(
     mintUrl: string,
     unit: string,
     keysetIds: readonly string[],
-  ): Promise<string> {
+  ): Promise<string | undefined> {
     mintUrl = normalizeMintUrl(mintUrl);
     const uniqueIds = [...new Set(keysetIds)];
-    if (uniqueIds.length === 0) {
-      throw new ProofValidationError('No output keysets to validate');
-    }
     const stored = [];
     for (const id of uniqueIds) {
       if (!id) throw new ProofValidationError('Missing output keyset ID');
@@ -153,15 +149,7 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
       if (!keyset) throw new ProofValidationError(`Keyset ${id} metadata is missing`);
       stored.push(keyset);
     }
-    const status = checkKeyChainOutputKeysetIds(
-      createKeyChain(mintUrl, unit, stored),
-      unit,
-      uniqueIds,
-    );
-    if (status.status !== 'inactive') {
-      throw new ProofValidationError('Saved output keysets are active');
-    }
-    return status.keysetId;
+    return findInactiveOutputKeyset(mintUrl, unit, stored, uniqueIds);
   }
 
   async includeInputFees(input: {

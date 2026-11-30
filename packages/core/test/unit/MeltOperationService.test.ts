@@ -24,6 +24,7 @@ import {
   applyMeltPending,
   applyMeltSwapResult,
   beginMeltExecution,
+  cancelMeltForInactiveOutputKeyset,
   deferMeltRecovery,
   releaseMeltAfterNonPayment,
 } from '../../operations/melt/MeltTransitions.ts';
@@ -111,7 +112,11 @@ describe('MeltOperationService coordinator', () => {
             mintSwapOperations: { getByChild: async () => null },
             perform: async (transition: unknown, input: any) => {
               // No Mint Swap coordinates these operations.
-              if (transition === assertOrdinaryChildWork) return;
+              if (
+                transition === assertOrdinaryChildWork ||
+                transition === cancelMeltForInactiveOutputKeyset
+              )
+                return;
               performed.push(transition);
               transitionInputs.push(input);
               if (transition === beginMeltExecution) {

@@ -596,7 +596,7 @@ export const cancelPreparedSend = defineTransition<
  */
 export const cancelSendForInactiveOutputKeyset = defineTransition<
   CancelSendForInactiveOutputKeysetInput,
-  CancelPreparedSendResult
+  { result: CancelPreparedSendResult; keysetId: string } | undefined
 >(async (tx, input) => {
   const current = await tx.sendOperations.getById(input.operationId);
   if (!current) {
@@ -615,19 +615,18 @@ export const cancelSendForInactiveOutputKeyset = defineTransition<
     );
   }
   const outputKeysetId = getSendOutputKeysetId(current.outputData);
-  const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
+  const inactiveKeysetId = await tx.outputs.findInactiveOutputKeyset(
     current.mintUrl,
     current.unit,
     [outputKeysetId],
   );
-  if (inactiveKeysetId !== input.keysetId) {
-    throw new ProofValidationError('Saved output keyset changed after preflight');
-  }
-  return tx.perform(cancelPreparedSend, {
+  if (!inactiveKeysetId) return;
+  const result = await tx.perform(cancelPreparedSend, {
     operationId: current.id,
     updatedAt: input.updatedAt,
-    reason: input.reason,
+    reason: `Saved output keyset ${inactiveKeysetId} is inactive`,
   });
+  return { result, keysetId: inactiveKeysetId };
 });
 
 export const failSendExecution = defineTransition<FailSendExecutionInput, FailSendExecutionResult>(
