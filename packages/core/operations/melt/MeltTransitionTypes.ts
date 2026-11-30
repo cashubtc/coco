@@ -111,6 +111,10 @@ export interface CancelPreparedMeltInput {
   now: number;
 }
 
+export interface CancelMeltForInactiveOutputKeysetInput extends CancelPreparedMeltInput {
+  keysetId: string;
+}
+
 export interface CancelPreparedMeltResult {
   operation: MeltOperation;
   restoredSecrets: string[];

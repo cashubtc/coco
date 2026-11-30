@@ -6,6 +6,7 @@ import {
   mintQuoteFromBolt12Response,
   mintQuoteFromOnchainResponse,
 } from '../../models/MintQuote.ts';
+import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { FakeBatchMint, quoteKey, type FakeMintQuote } from './BatchMintMint.ts';
 
@@ -23,7 +24,8 @@ type QuoteSpec = Omit<FakeMintQuote, 'request' | 'expiry' | 'amountIssued' | 'un
  */
 export async function createBatchMintHarness(
   options: {
-    repo?: MemoryRepositories;
+    repo?: Repositories;
+    seedMint?: boolean;
     seedGetter?: CocoConfig['seedGetter'];
     watchers?: CocoConfig['watchers'];
     plugins?: CocoConfig['plugins'];
@@ -56,7 +58,7 @@ export async function createBatchMintHarness(
       ...options.processors,
     },
   });
-  if (!options.repo) {
+  if (options.seedMint ?? !options.repo) {
     await coco.mint.addMint(mint.mintUrl, { trusted: true });
     await repo.keyRingRepository.setPersistedKeyPair({
       ...ownedKey,

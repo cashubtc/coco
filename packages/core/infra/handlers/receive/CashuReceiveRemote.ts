@@ -9,7 +9,11 @@ import {
 } from '@cashu/cashu-ts';
 import { unwrapKeysetRejection } from '@core/infra/KeysetRejection.ts';
 import { normalizeUnit } from '@core/amounts.ts';
-import { assertOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  assertOutputKeyset,
+  createKeyChain,
+  getReceiveOutputKeysetId,
+} from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type {
@@ -46,7 +50,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
       metadata.mint.mintInfo,
       createKeyChain(mintUrl, unit, metadata.keysets).cache,
     );
-    if (initialOutputs) assertOutputKeysets(wallet, initialOutputs);
+    if (initialOutputs) assertOutputKeyset(wallet, getReceiveOutputKeysetId(initialOutputs));
     const unblind = (output: OutputDataLike, signature: SerializedBlindedSignature) => {
       if (
         signature.id !== output.blindedMessage.id ||

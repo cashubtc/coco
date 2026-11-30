@@ -9,6 +9,7 @@ import {
 import { normalizeUnit } from '@core/amounts.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
+import { checkKeyChainOutputKeysetIds, createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import type { CounterRepository, KeysetRepository } from '@core/repositories';
 import { normalizeMintUrl, serializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 
@@ -48,6 +49,15 @@ export interface ScopedOutputs {
   ): Promise<Counter | undefined>;
   getCounter(mintUrl: string, keysetId: string): Promise<Counter | null>;
   assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void>;
+  /**
+   * Re-verify inside the owning transaction that every referenced output keyset has valid stored
+   * metadata and keys for `unit` and that at least one is durably marked inactive.
+   */
+  assertConfirmedInactiveOutputKeysets(
+    mintUrl: string,
+    unit: string,
+    keysetIds: readonly string[],
+  ): Promise<string>;
   /** Calculate the proof amount whose spendable value covers `amount` after input fees. */
   includeInputFees(input: {
     mintUrl: string;
@@ -103,6 +113,34 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     ) {
       throw new ProofValidationError(`Active keyset ${activeKeys.id} changed after preflight`);
     }
+  }
+
+  async assertConfirmedInactiveOutputKeysets(
+    mintUrl: string,
+    unit: string,
+    keysetIds: readonly string[],
+  ): Promise<string> {
+    mintUrl = normalizeMintUrl(mintUrl);
+    const uniqueIds = [...new Set(keysetIds)];
+    if (uniqueIds.length === 0) {
+      throw new ProofValidationError('No output keysets to validate');
+    }
+    const stored = [];
+    for (const id of uniqueIds) {
+      if (!id) throw new ProofValidationError('Missing output keyset ID');
+      const keyset = await this.keysets.getKeysetById(mintUrl, id);
+      if (!keyset) throw new ProofValidationError(`Keyset ${id} metadata is missing`);
+      stored.push(keyset);
+    }
+    const status = checkKeyChainOutputKeysetIds(
+      createKeyChain(mintUrl, unit, stored),
+      unit,
+      uniqueIds,
+    );
+    if (status.status !== 'inactive') {
+      throw new ProofValidationError('Saved output keysets are active');
+    }
+    return status.keysetId;
   }
 
   async includeInputFees(input: {

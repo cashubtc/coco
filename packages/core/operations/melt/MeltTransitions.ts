@@ -3,6 +3,7 @@ import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { MeltQuote } from '@core/models/MeltQuote.ts';
 import { resolveOnchainMeltFeeOption } from '@core/models/MeltQuote.ts';
+import { getMeltOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import {
@@ -34,6 +35,7 @@ import type {
   ApplyMeltSwapResultInput,
   BeginMeltExecutionInput,
   BeginMeltExecutionResult,
+  CancelMeltForInactiveOutputKeysetInput,
   CancelPreparedMeltInput,
   CancelPreparedMeltResult,
   CleanupMeltInitResult,
@@ -487,6 +489,41 @@ export const cancelPreparedMelt = defineTransition<
     releasedSecrets: current.inputProofSecrets,
     changed: true,
   };
+});
+
+/**
+ * Cancel a still-prepared Melt inside one transaction only when its reserved inputs are still
+ * ready and a saved output keyset is durably confirmed inactive.
+ */
+export const cancelMeltForInactiveOutputKeyset = defineTransition<
+  CancelMeltForInactiveOutputKeysetInput,
+  CancelPreparedMeltResult
+>(async (tx, input) => {
+  const current = await requireOperation(tx, input.operationId);
+  if (current.state !== 'prepared') {
+    throw new Error(`Cannot cancel melt operation ${current.id} in state ${current.state}`);
+  }
+  await tx.proofs.getOwned({
+    mintUrl: current.mintUrl,
+    unit: current.unit,
+    operationId: current.id,
+    secrets: current.inputProofSecrets,
+    state: 'ready',
+  });
+  const outputKeysetIds = getMeltOutputKeysetIds(current);
+  const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
+    current.mintUrl,
+    current.unit,
+    outputKeysetIds,
+  );
+  if (inactiveKeysetId !== input.keysetId) {
+    throw new ProofValidationError('Saved output keyset changed after preflight');
+  }
+  return tx.perform(cancelPreparedMelt, {
+    operationId: current.id,
+    reason: input.reason,
+    now: input.now,
+  });
 });
 
 /** Remove legacy init rows and any reservation that an interrupted legacy prepare left behind. */

@@ -238,3 +238,34 @@ export class BatchMintAdmissionError extends Error {
     this.name = 'BatchMintAdmissionError';
   }
 }
+
+export type InactiveOutputKeysetOperationKind = 'send' | 'receive' | 'melt';
+
+/**
+ * A prepared operation was cancelled before submission because a saved output keyset is confirmed
+ * inactive. Any reserved inputs were released; allocated output counters remain consumed.
+ */
+export class InactiveOutputKeysetError extends Error {
+  readonly operationKind: InactiveOutputKeysetOperationKind;
+  readonly operationId: string;
+  readonly mintUrl: string;
+  readonly keysetId: string;
+
+  constructor(
+    operationKind: InactiveOutputKeysetOperationKind,
+    operationId: string,
+    mintUrl: string,
+    keysetId: string,
+    message?: string,
+  ) {
+    super(
+      message ??
+        `Prepared ${operationKind} operation ${operationId} was cancelled because saved output keyset ${keysetId} for mint ${mintUrl} is inactive`,
+    );
+    this.name = 'InactiveOutputKeysetError';
+    this.operationKind = operationKind;
+    this.operationId = operationId;
+    this.mintUrl = mintUrl;
+    this.keysetId = keysetId;
+  }
+}

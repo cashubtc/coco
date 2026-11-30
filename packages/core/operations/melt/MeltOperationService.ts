@@ -32,7 +32,7 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils';
-import { ProofValidationError } from '../../models/Error';
+import { InactiveOutputKeysetError, ProofValidationError } from '../../models/Error';
 import type { MintAdapter } from '@core/infra';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt';
 import { MintScopedLock } from '../MintScopedLock';
@@ -46,13 +46,19 @@ import {
   applyMeltPending,
   applyMeltSwapResult,
   beginMeltExecution,
+  cancelMeltForInactiveOutputKeyset,
   cancelPreparedMelt,
   cleanupMeltInit,
   deferMeltRecovery,
   prepareMelt,
   releaseMeltAfterNonPayment,
 } from './MeltTransitions.ts';
-import { assertOutputKeysets, createKeyChain } from '../../proofs/KeysetSelection.ts';
+import type { CancelPreparedMeltResult } from './MeltTransitionTypes.ts';
+import {
+  checkOutputKeysetIds,
+  createKeyChain,
+  getMeltOutputKeysetIds,
+} from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 type MeltOperationQueries = Pick<
@@ -78,7 +84,8 @@ export interface MeltOperationServiceDependencies {
   loadSeed: () => Promise<Uint8Array>;
   quoteLifecycle: MeltQuoteLifecycle;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'> &
+    Partial<Pick<WalletService, 'getWallet'>>;
   /** Refreshes the mint's metadata after the mint rejects a pre-swap for its keyset. */
   keysetRejectionRefresh: Pick<KeysetRejectionRefresh, 'refreshAfter'>;
   mintAdapter: MintAdapter;
@@ -246,6 +253,8 @@ export class MeltOperationService {
   private async executePrepared(
     operationId: string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
+    let cancelled: CancelPreparedMeltResult | undefined;
+    let inactiveError: InactiveOutputKeysetError | undefined;
     const releaseLock = await this.operationIdLock.acquire(operationId);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
@@ -254,75 +263,105 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-        current.mintUrl,
-        current.unit,
-      );
-      assertOutputKeysets(wallet, current.changeOutputData);
-      if (current.swapOutputData) assertOutputKeysets(wallet, current.swapOutputData);
-      const authorizationNow = Date.now();
-      const authorization = await this.runChecked(
-        operationId,
-        (tx) => tx.perform(beginMeltExecution, { operationId, now: authorizationNow }),
-        'effect',
-      );
-      if (!authorization.changed || authorization.operation.state !== 'executing') {
-        throw new Error(`Melt operation ${operationId} could not be authorized`);
-      }
-      const executing = authorization.operation;
-      await this.publishProofState(
-        executing.mintUrl,
-        authorization.inputProofs.map((proof) => proof.secret),
-        'inflight',
-      );
-      let meltInputs = authorization.inputProofs;
-      let preSwapError: unknown;
-      try {
-        const handler = this.dependencies.handlerProvider.get(executing.method);
-        if (executing.needsSwap) {
-          const swapped = await handler
-            .swap({
-              operation: executing as any,
-              wallet,
-              inputProofs: meltInputs,
-              logger: this.dependencies.logger,
-            })
-            .catch((error: unknown) => {
-              preSwapError = error;
-              throw error;
-            });
-          const swapAppliedAt = Date.now();
-          const applied = await this.runChecked(executing.id, (tx) =>
-            tx.perform(applyMeltSwapResult, {
-              operation: executing,
-              keepProofs: swapped.keep,
-              sendProofs: swapped.send,
-              now: swapAppliedAt,
+      await this.assertCanPay(operationId);
+      const wallet = this.dependencies.walletService.getWallet
+        ? await this.dependencies.walletService.getWallet(current.mintUrl, current.unit)
+        : (
+            await this.dependencies.walletService.getWalletWithActiveKeysetId(
+              current.mintUrl,
+              current.unit,
+            )
+          ).wallet;
+      const keysetStatus = checkOutputKeysetIds(wallet, getMeltOutputKeysetIds(current));
+      if (keysetStatus.status === 'inactive') {
+        const keysetId = keysetStatus.keysetId;
+        const reason = `Saved output keyset ${keysetId} is inactive`;
+        const now = Date.now();
+        cancelled = await this.runChecked(
+          operationId,
+          (tx) =>
+            tx.perform(cancelMeltForInactiveOutputKeyset, {
+              operationId,
+              keysetId,
+              reason,
+              now,
             }),
-          );
-          await this.publishAppliedSwap(applied);
-          meltInputs = applied.sendProofs;
-        }
-        const remote = await handler.melt({
-          operation: executing as any,
-          inputProofs: meltInputs,
-          mintAdapter: this.dependencies.mintAdapter,
-          logger: this.dependencies.logger,
-        });
-        const quote = await this.recordRemoteResult(executing, remote);
-        return await this.applyObservedQuote(executing, quote);
-      } catch (error) {
-        // Any failure defers the operation for recovery, the pre-swap's included.
-        await this.defer(executing.id, error);
-        await this.dependencies.keysetRejectionRefresh.refreshAfter(
-          executing.mintUrl,
-          preSwapError,
+          'effect',
         );
-        throw error;
+        inactiveError = new InactiveOutputKeysetError(
+          'melt',
+          operationId,
+          current.mintUrl,
+          keysetId,
+        );
+      } else {
+        const authorizationNow = Date.now();
+        const authorization = await this.runChecked(
+          operationId,
+          (tx) => tx.perform(beginMeltExecution, { operationId, now: authorizationNow }),
+          'effect',
+        );
+        if (!authorization.changed || authorization.operation.state !== 'executing') {
+          throw new Error(`Melt operation ${operationId} could not be authorized`);
+        }
+        const executing = authorization.operation;
+        await this.publishProofState(
+          executing.mintUrl,
+          authorization.inputProofs.map((proof) => proof.secret),
+          'inflight',
+        );
+        let meltInputs = authorization.inputProofs;
+        let preSwapError: unknown;
+        try {
+          const handler = this.dependencies.handlerProvider.get(executing.method);
+          if (executing.needsSwap) {
+            const swapped = await handler
+              .swap({
+                operation: executing as any,
+                wallet,
+                inputProofs: meltInputs,
+                logger: this.dependencies.logger,
+              })
+              .catch((error: unknown) => {
+                preSwapError = error;
+                throw error;
+              });
+            const swapAppliedAt = Date.now();
+            const applied = await this.runChecked(executing.id, (tx) =>
+              tx.perform(applyMeltSwapResult, {
+                operation: executing,
+                keepProofs: swapped.keep,
+                sendProofs: swapped.send,
+                now: swapAppliedAt,
+              }),
+            );
+            await this.publishAppliedSwap(applied);
+            meltInputs = applied.sendProofs;
+          }
+          const remote = await handler.melt({
+            operation: executing as any,
+            inputProofs: meltInputs,
+            mintAdapter: this.dependencies.mintAdapter,
+            logger: this.dependencies.logger,
+          });
+          const quote = await this.recordRemoteResult(executing, remote);
+          return await this.applyObservedQuote(executing, quote);
+        } catch (error) {
+          // Any failure defers the operation for recovery, the pre-swap's included.
+          await this.defer(executing.id, error);
+          await this.dependencies.keysetRejectionRefresh.refreshAfter(
+            executing.mintUrl,
+            preSwapError,
+          );
+          throw error;
+        }
       }
     } finally {
       releaseLock();
     }
+    if (cancelled?.changed) await this.publishRolledBack(cancelled);
+    if (inactiveError) throw inactiveError;
+    throw new Error(`Melt operation ${operationId} did not produce a result`);
   }
 
   async finalize(

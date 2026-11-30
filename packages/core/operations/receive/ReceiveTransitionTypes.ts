@@ -33,6 +33,11 @@ export interface FailReceiveInput extends ClaimReceiveRecoveryInput {
   error: string;
 }
 
+export interface CancelReceiveForInactiveOutputKeysetInput extends ClaimReceiveRecoveryInput {
+  keysetId: string;
+  reason: string;
+}
+
 export interface PrepareReceiveResult {
   operation: PreparedReceiveOperation;
   counter: Counter;

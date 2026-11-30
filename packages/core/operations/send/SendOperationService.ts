@@ -8,13 +8,18 @@ import {
 import type { MintService } from '@core/services/MintService.ts';
 import type { KeysetRejectionRefresh } from '@core/services/KeysetRejectionRefresh.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  checkKeyChainOutputKeysetIds,
+  createKeyChain,
+  getSendOutputKeysetId,
+} from '@core/proofs/KeysetSelection.ts';
 import { feeCoveredSendAmount } from '@core/proofs/ProofSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
   applySendResult,
   beginSendExecution,
   cancelPreparedSend,
+  cancelSendForInactiveOutputKeyset,
   executeExactSend,
   failSendExecution,
   claimSendRecovery,
@@ -67,6 +72,7 @@ import {
   normalizeMintUrl,
 } from '../../utils';
 import {
+  InactiveOutputKeysetError,
   MintOperationError,
   UnknownMintError,
   ProofValidationError,
@@ -121,9 +127,17 @@ const DEFINITIVE_SWAP_MINT_ERROR_CODES = new Set([
   10001, 11005, 11007, 11008, 11009, 11010, 11014, 11015, 12001, 12002, 12003,
 ]);
 
-type SwapExecutionOutcome =
+type SwapSubmissionOutcome =
   | { status: 'PENDING'; result: ApplySendResult }
   | { status: 'FAILED'; result: FailSendExecutionResult; error: MintOperationError };
+
+type SwapExecutionOutcome =
+  | SwapSubmissionOutcome
+  | {
+      status: 'CANCELLED';
+      result: CancelPreparedSendResult;
+      error: InactiveOutputKeysetError;
+    };
 
 export interface SendOperationServiceDependencies {
   operationQueries: SendOperationQueries;
@@ -374,6 +388,12 @@ export class SendOperationService {
           `Cannot execute Send operation in state ${current.state}`,
         );
       }
+      if (!current.needsSwap) {
+        throw new SendOperationConflictError(
+          operationId,
+          `Send operation ${operationId} does not require a swap`,
+        );
+      }
 
       outcome = await this.executeSwap(current, options);
     } finally {
@@ -382,6 +402,10 @@ export class SendOperationService {
 
     if (!outcome) {
       throw new Error(`Send operation ${operationId} did not produce a pending result`);
+    }
+    if (outcome.status === 'CANCELLED') {
+      await this.publishCancelledSend(outcome.result);
+      throw outcome.error;
     }
     if (outcome.status === 'FAILED') {
       await this.publishFailedSwap(outcome.result);
@@ -398,11 +422,34 @@ export class SendOperationService {
     if (!operation.outputData) {
       throw new Error('Missing output data for swap operation');
     }
-    const remote = this.remote.open(
-      await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl),
+    const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    const outputKeysetId = getSendOutputKeysetId(operation.outputData);
+    const keysetStatus = checkKeyChainOutputKeysetIds(
+      createKeyChain(operation.mintUrl, operation.unit, metadata.keysets),
       operation.unit,
-      operation.outputData,
+      [outputKeysetId],
     );
+    if (keysetStatus.status === 'inactive') {
+      const keysetId = keysetStatus.keysetId;
+      const reason = `Saved output keyset ${keysetId} is inactive`;
+      const updatedAt = Date.now();
+      const expectedRevision = operation.revision ?? 0;
+      const cancelled = await this.transactionRunner.run((tx) =>
+        tx.perform(cancelSendForInactiveOutputKeyset, {
+          operationId: operation.id,
+          expectedRevision,
+          keysetId,
+          updatedAt,
+          reason,
+        }),
+      );
+      return {
+        status: 'CANCELLED',
+        result: cancelled,
+        error: new InactiveOutputKeysetError('send', operation.id, operation.mintUrl, keysetId),
+      };
+    }
+    const remote = this.remote.open(metadata, operation.unit, operation.outputData);
     const updatedAt = Date.now();
     const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
     const begun = await this.transactionRunner.run((tx) =>
@@ -420,7 +467,7 @@ export class SendOperationService {
     request: SwapTransportRequest,
     remote: SendRemoteSession,
     submission: 'initial' | 'replay',
-  ): Promise<SwapExecutionOutcome> {
+  ): Promise<SwapSubmissionOutcome> {
     let result: Awaited<ReturnType<SendRemoteSession['swap']>>;
     try {
       result = await remote.swap(request);

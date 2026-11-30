@@ -1,6 +1,7 @@
 import { Amount, sumProofs, type Token } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, SendOperationConflictError } from '@core/models/Error.ts';
+import { getSendOutputKeysetId } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -34,6 +35,7 @@ import type {
   BeginSendExecutionResult,
   CancelPreparedSendInput,
   CancelPreparedSendResult,
+  CancelSendForInactiveOutputKeysetInput,
   ExecuteExactSendInput,
   ExecuteExactSendResult,
   FailSendExecutionInput,
@@ -586,6 +588,46 @@ export const cancelPreparedSend = defineTransition<
     releasedInputSecrets: [...current.inputProofSecrets],
     changed: true,
   };
+});
+
+/**
+ * Cancel a still-prepared swap Send inside one transaction only when its persisted revision has
+ * not moved and its saved output keyset is durably confirmed inactive.
+ */
+export const cancelSendForInactiveOutputKeyset = defineTransition<
+  CancelSendForInactiveOutputKeysetInput,
+  CancelPreparedSendResult
+>(async (tx, input) => {
+  const current = await tx.sendOperations.getById(input.operationId);
+  if (!current) {
+    throw new SendOperationConflictError(input.operationId, 'Send operation not found');
+  }
+  if (current.state !== 'prepared' || (current.revision ?? 0) !== input.expectedRevision) {
+    throw new SendOperationConflictError(
+      input.operationId,
+      `Cannot cancel Send operation in state ${current.state}`,
+    );
+  }
+  if (!current.needsSwap || !current.outputData) {
+    throw new SendOperationConflictError(
+      input.operationId,
+      'Swap cancellation requires a prepared swap request',
+    );
+  }
+  const outputKeysetId = getSendOutputKeysetId(current.outputData);
+  const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
+    current.mintUrl,
+    current.unit,
+    [outputKeysetId],
+  );
+  if (inactiveKeysetId !== input.keysetId) {
+    throw new ProofValidationError('Saved output keyset changed after preflight');
+  }
+  return tx.perform(cancelPreparedSend, {
+    operationId: current.id,
+    updatedAt: input.updatedAt,
+    reason: input.reason,
+  });
 });
 
 export const failSendExecution = defineTransition<FailSendExecutionInput, FailSendExecutionResult>(

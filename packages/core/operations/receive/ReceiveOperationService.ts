@@ -12,13 +12,18 @@ import type { CoreEvents } from '@core/events/types.ts';
 import type { P2pkSigner } from '@core/keypairs/P2pkSigner.ts';
 import type { Logger } from '@core/logging/Logger.ts';
 import {
+  InactiveOutputKeysetError,
   MintOperationError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
   UnknownMintError,
 } from '@core/models/Error.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  checkKeyChainOutputKeysetIds,
+  createKeyChain,
+  getReceiveOutputKeysetId,
+} from '@core/proofs/KeysetSelection.ts';
 import { prepareProofsForReceiving } from '@core/proofs/ProofPreparation.ts';
 import type { MintService } from '@core/services/MintService.ts';
 import type { KeysetRejectionRefresh } from '@core/services/KeysetRejectionRefresh.ts';
@@ -53,6 +58,7 @@ import {
   applyReceiveResult,
   failReceiveExecution,
   cancelReceive,
+  cancelReceiveForInactiveOutputKeyset,
   cleanupReceiveInit,
 } from './ReceiveTransitions.ts';
 import type { ApplyReceiveResult } from './ReceiveTransitionTypes.ts';
@@ -200,7 +206,31 @@ export class ReceiveOperationService {
           `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
         );
       // Metadata loading can fail without turning a never-submitted operation into executing.
-      const remote = await this.openRemote(current);
+      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(current.mintUrl);
+      const outputKeysetId = getReceiveOutputKeysetId(current.outputData);
+      const keysetStatus = checkKeyChainOutputKeysetIds(
+        createKeyChain(current.mintUrl, current.unit, metadata.keysets),
+        current.unit,
+        [outputKeysetId],
+      );
+      if (keysetStatus.status === 'inactive') {
+        const keysetId = keysetStatus.keysetId;
+        const reason = `Saved output keyset ${keysetId} is inactive`;
+        const updatedAt = Date.now();
+        const expectedRevision = current.revision ?? 0;
+        const cancelled = await this.deps.transactionRunner.run((tx) =>
+          tx.perform(cancelReceiveForInactiveOutputKeyset, {
+            operationId: id,
+            expectedRevision,
+            keysetId,
+            updatedAt,
+            reason,
+          }),
+        );
+        this.publishRolledBack(publications, cancelled);
+        throw new InactiveOutputKeysetError('receive', id, current.mintUrl, keysetId);
+      }
+      const remote = this.deps.remote.open(metadata, current.unit, current.outputData);
       const executingInput = {
         operationId: id,
         updatedAt: Date.now(),

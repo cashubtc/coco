@@ -3,7 +3,11 @@ import { unwrapKeysetRejection } from '@core/infra/KeysetRejection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { SendRemote, SendRemoteSession } from '@core/operations/send/SendRemote.ts';
-import { assertOutputKeyset, createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  assertOutputKeyset,
+  createKeyChain,
+  getSendOutputKeysetId,
+} from '@core/proofs/KeysetSelection.ts';
 import { deserializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
@@ -42,8 +46,7 @@ export class CashuSendRemote implements SendRemote {
       createKeyChain(mintUrl, unit, metadata.keysets).cache,
     );
     if (initialOutputs) {
-      const id = getOutputKeysetId([...initialOutputs.keep, ...initialOutputs.send]);
-      assertOutputKeyset(wallet, id);
+      assertOutputKeyset(wallet, getSendOutputKeysetId(initialOutputs));
     }
     return {
       swap: (request) => {

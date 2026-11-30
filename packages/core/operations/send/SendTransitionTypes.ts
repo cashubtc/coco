@@ -124,6 +124,11 @@ export interface CancelPreparedSendInput {
   reason: string;
 }
 
+export interface CancelSendForInactiveOutputKeysetInput extends CancelPreparedSendInput {
+  expectedRevision: number;
+  keysetId: string;
+}
+
 export interface CancelPreparedSendResult {
   operation: RolledBackSendOperation;
   releasedInputSecrets: string[];

@@ -1,6 +1,7 @@
 import { Amount, sumProofs } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, ReceiveOperationConflictError } from '@core/models/Error.ts';
+import { getReceiveOutputKeysetId } from '@core/proofs/KeysetSelection.ts';
 import type {
   ReceiveOperation,
   PreparedOrLaterOperation,
@@ -18,6 +19,7 @@ import type {
   ClaimReceiveRecoveryInput,
   ApplyReceiveResultInput,
   FailReceiveInput,
+  CancelReceiveForInactiveOutputKeysetInput,
   ApplyReceiveResult,
 } from './ReceiveTransitionTypes.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -207,6 +209,44 @@ export const cancelReceive = defineTransition(
       error: input.reason,
     };
     await transitionReceive(tx, current, cancelled);
+    return cancelled;
+  },
+);
+
+/**
+ * Cancel a still-prepared Receive inside one transaction only when its persisted revision has
+ * not moved and its saved output keyset is durably confirmed inactive.
+ */
+export const cancelReceiveForInactiveOutputKeyset = defineTransition(
+  async (
+    tx,
+    input: CancelReceiveForInactiveOutputKeysetInput,
+  ): Promise<RolledBackReceiveOperation> => {
+    const current = await requireReceive(tx, input.operationId);
+    if (current.state !== 'prepared' || (current.revision ?? 0) !== input.expectedRevision) {
+      throw new ReceiveOperationConflictError(
+        current.id,
+        `Cannot cancel Receive in state '${current.state}'`,
+      );
+    }
+    assertRequest(current);
+    const outputKeysetId = getReceiveOutputKeysetId(current.outputData);
+    const inactiveKeysetId = await tx.outputs.assertConfirmedInactiveOutputKeysets(
+      current.mintUrl,
+      current.unit,
+      [outputKeysetId],
+    );
+    if (inactiveKeysetId !== input.keysetId) {
+      throw new ProofValidationError('Saved output keyset changed after preflight');
+    }
+    const cancelled = await tx.perform(cancelReceive, {
+      operationId: current.id,
+      updatedAt: input.updatedAt,
+      reason: input.reason,
+    });
+    if (!cancelled) {
+      throw new ReceiveOperationConflictError(current.id);
+    }
     return cancelled;
   },
 );
