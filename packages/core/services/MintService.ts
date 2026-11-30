@@ -1,9 +1,16 @@
-import { Amount, isBlsKeyset, type AmountLike } from '@cashu/cashu-ts';
+import {
+  Amount,
+  Keyset as CashuKeyset,
+  isBlsKeyset,
+  type AmountLike,
+  type Keys,
+} from '@cashu/cashu-ts';
 import {
   MINT_REFRESH_TTL_S,
   type MintMetadata,
   type MintQueries,
 } from '@core/mints/MintMetadata.ts';
+import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import {
   KeysetSyncError,
@@ -51,6 +58,15 @@ function supportsNut29MintQuoteCheckFromInfo(mintInfo: MintInfo, method: string)
         (entry as { method?: unknown }).method === method,
     )
   );
+}
+
+/** NUT-29 `max_batch_size`, capped at Coco's protocol safety cap of 100; malformed limits are 1. */
+function getNut29BatchSizeLimit(mintInfo: MintInfo): number {
+  const nuts = mintInfo.nuts as unknown as Record<string, unknown>;
+  const maxBatchSize = (nuts['29'] as { max_batch_size?: unknown }).max_batch_size;
+  if (maxBatchSize === undefined) return 100;
+  if (!Number.isSafeInteger(maxBatchSize) || Number(maxBatchSize) < 1) return 1;
+  return Math.min(Number(maxBatchSize), 100);
 }
 
 export interface MethodUnitCapability {
@@ -170,17 +186,7 @@ export class MintService {
     if (exists) {
       // If trusted option was explicitly provided and differs from current state, update it
       if (options?.trusted !== undefined && exists.trusted !== options.trusted) {
-        await this.mintRepo.setMintTrusted(mintUrl, options.trusted);
-        this.logger?.info('Updated mint trust status', { mintUrl, trusted: options.trusted });
-        // Emit trust change events
-        if (options.trusted) {
-          await this.eventBus?.emit('mint:trusted', { mintUrl });
-        } else {
-          await this.eventBus?.emit('mint:untrusted', { mintUrl });
-        }
-        const updated = await this.ensureUpdatedMint(mintUrl);
-        await this.eventBus?.emit('mint:updated', updated);
-        return updated;
+        return this.changeTrust(mintUrl, options.trusted);
       }
       return this.ensureUpdatedMint(mintUrl);
     }
@@ -231,7 +237,7 @@ export class MintService {
    * Older or equal-timestamp observations return the committed snapshot without publishing events.
    * Call only outside a Wallet transaction; runtime nesting rejection is not yet universal.
    */
-  async refreshAndCommitIfStale(mintUrl: string): Promise<MintMetadata> {
+  async refreshAndCommitIfStale(mintUrl: string, defer?: DeferPublication): Promise<MintMetadata> {
     mintUrl = normalizeMintUrl(mintUrl);
     const cached = await this.metadata.queries.getMetadata(mintUrl);
     if (cached && cached.mint.updatedAt >= Math.floor(Date.now() / 1000) - MINT_REFRESH_TTL_S)
@@ -241,8 +247,10 @@ export class MintService {
       tx.mintMetadata.applyObservation(observation),
     );
     if (result.applied) {
-      await this.publishCommittedEvent('mint:metadata-refreshed', { mintUrl });
-      await this.publishCommittedEvent('mint:updated', result.metadata);
+      await publishOrDefer(async () => {
+        await this.publishCommittedEvent('mint:metadata-refreshed', { mintUrl });
+        await this.publishCommittedEvent('mint:updated', result.metadata);
+      }, defer);
     }
     return result.metadata;
   }
@@ -253,14 +261,17 @@ export class MintService {
   ): Promise<void> {
     try {
       await this.eventBus?.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.logger?.error('Failed to publish committed mint metadata event', { event, error });
+    } catch {
+      this.logger?.error('Failed to publish committed mint metadata event', { event });
     }
   }
 
   /** Compatibility wrapper; new internal callers use the explicitly committing action. */
-  async ensureUpdatedMint(mintUrl: string): Promise<{ mint: Mint; keysets: Keyset[] }> {
-    return this.refreshAndCommitIfStale(mintUrl);
+  async ensureUpdatedMint(
+    mintUrl: string,
+    defer?: DeferPublication,
+  ): Promise<{ mint: Mint; keysets: Keyset[] }> {
+    return this.refreshAndCommitIfStale(mintUrl, defer);
   }
 
   async deleteMint(mintUrl: string): Promise<void> {
@@ -273,9 +284,9 @@ export class MintService {
     await this.mintRepo.deleteMint(mintUrl);
   }
 
-  async getMintInfo(mintUrl: string): Promise<MintInfo> {
+  async getMintInfo(mintUrl: string, defer?: DeferPublication): Promise<MintInfo> {
     // ensureUpdatedMint already normalizes, but normalize here for consistency
-    const { mint } = await this.ensureUpdatedMint(normalizeMintUrl(mintUrl));
+    const { mint } = await this.ensureUpdatedMint(normalizeMintUrl(mintUrl), defer);
     return mint.mintInfo;
   }
 
@@ -288,10 +299,14 @@ export class MintService {
    * propagate to the caller. Missing, malformed, or disabled settings return
    * `false` rather than throwing.
    */
-  async supportsNut(mintUrl: string, nut: TopLevelNutCapability): Promise<boolean> {
+  async supportsNut(
+    mintUrl: string,
+    nut: TopLevelNutCapability,
+    defer?: DeferPublication,
+  ): Promise<boolean> {
     this.assertSupportCapabilityNut(nut);
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
-    const mintInfo = await this.getMintInfo(normalizedMintUrl);
+    const mintInfo = await this.getMintInfo(normalizedMintUrl, defer);
     const settings = this.getNutSupportSettings(mintInfo, nut);
     return settings?.supported === true;
   }
@@ -317,12 +332,18 @@ export class MintService {
   async getNut29MintQuoteCheckLimit(mintUrl: string, method: string): Promise<number> {
     const mintInfo = await this.getMintInfo(normalizeMintUrl(mintUrl));
     if (!supportsNut29MintQuoteCheckFromInfo(mintInfo, method)) return 1;
+    return getNut29BatchSizeLimit(mintInfo);
+  }
 
-    const nuts = mintInfo.nuts as unknown as Record<string, unknown>;
-    const maxBatchSize = (nuts['29'] as { max_batch_size?: unknown }).max_batch_size;
-    if (maxBatchSize === undefined) return 100;
-    if (!Number.isSafeInteger(maxBatchSize) || Number(maxBatchSize) < 1) return 1;
-    return Math.min(Number(maxBatchSize), 100);
+  /**
+   * Returns the safety-capped NUT-29 batch mint limit for a payment method, or `0` when the mint
+   * does not advertise NUT-29 for it. NUT-29 shares its method list and `max_batch_size` between
+   * quote checks and batch minting. Malformed limits return `1`, which admits no batch.
+   */
+  async getNut29BatchMintLimit(mintUrl: string, method: string): Promise<number> {
+    const mintInfo = await this.getMintInfo(normalizeMintUrl(mintUrl));
+    if (!supportsNut29MintQuoteCheckFromInfo(mintInfo, method)) return 0;
+    return getNut29BatchSizeLimit(mintInfo);
   }
 
   /**
@@ -335,8 +356,9 @@ export class MintService {
     mintUrl: string,
     nut: TopLevelNutCapability,
     scope?: string,
+    defer?: DeferPublication,
   ): Promise<void> {
-    if (await this.supportsNut(mintUrl, nut)) {
+    if (await this.supportsNut(mintUrl, nut, defer)) {
       return;
     }
 
@@ -369,11 +391,12 @@ export class MintService {
     nut: 4 | 5,
     method: string,
     unit: string,
+    defer?: DeferPublication,
   ): Promise<MethodUnitCapability> {
     this.assertMethodCapabilityNut(nut);
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const normalizedUnit = normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT });
-    const mintInfo = await this.getMintInfo(normalizedMintUrl);
+    const mintInfo = await this.getMintInfo(normalizedMintUrl, defer);
     const settings = this.getNutMethodSettings(mintInfo, nut);
     const nutName = this.formatNut(nut);
 
@@ -477,6 +500,7 @@ export class MintService {
     nut: 4 | 5,
     method: string,
     scope: string | UnitAmount,
+    defer?: DeferPublication,
   ): Promise<void> {
     let unit: string;
     let requestedAmount: Amount | undefined;
@@ -487,7 +511,7 @@ export class MintService {
       unit = intent.unit;
       requestedAmount = intent.amount;
     }
-    const capability = await this.getMintMethodUnitCapability(mintUrl, nut, method, unit);
+    const capability = await this.getMintMethodUnitCapability(mintUrl, nut, method, unit, defer);
     if (!capability.supported) {
       throw new ProofValidationError(
         capability.reason ??
@@ -521,19 +545,38 @@ export class MintService {
   }
 
   async trustMint(mintUrl: string): Promise<void> {
-    mintUrl = normalizeMintUrl(mintUrl);
-    this.logger?.info('Trusting mint', { mintUrl });
-    await this.mintRepo.setMintTrusted(mintUrl, true);
-    await this.eventBus?.emit('mint:trusted', { mintUrl });
-    await this.eventBus?.emit('mint:updated', await this.ensureUpdatedMint(mintUrl));
+    await this.changeTrust(normalizeMintUrl(mintUrl), true);
   }
 
   async untrustMint(mintUrl: string): Promise<void> {
-    mintUrl = normalizeMintUrl(mintUrl);
-    this.logger?.info('Untrusting mint', { mintUrl });
-    await this.mintRepo.setMintTrusted(mintUrl, false);
-    await this.eventBus?.emit('mint:untrusted', { mintUrl });
-    await this.eventBus?.emit('mint:updated', await this.ensureUpdatedMint(mintUrl));
+    await this.changeTrust(normalizeMintUrl(mintUrl), false);
+  }
+
+  /**
+   * Commits a trust decision, then refreshes stale metadata on a best-effort basis.
+   *
+   * Once the trust decision is stored, a failed metadata refresh is logged and the stored
+   * metadata is returned, so a committed change is never reported as a failed command. Without
+   * stored metadata there is no committed Known Mint to report, and the refresh failure propagates.
+   */
+  private async changeTrust(
+    mintUrl: string,
+    trusted: boolean,
+  ): Promise<{ mint: Mint; keysets: Keyset[] }> {
+    this.logger?.info(trusted ? 'Trusting mint' : 'Untrusting mint', { mintUrl });
+    await this.mintRepo.setMintTrusted(mintUrl, trusted);
+    await this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
+    let metadata: { mint: Mint; keysets: Keyset[] };
+    try {
+      metadata = await this.ensureUpdatedMint(mintUrl);
+    } catch (error) {
+      const stored = await this.metadata.queries.getMetadata(mintUrl);
+      if (!stored) throw error;
+      this.logger?.warn('Mint metadata refresh failed after a trust change', { mintUrl, error });
+      metadata = stored;
+    }
+    await this.eventBus?.emit('mint:updated', metadata);
+    return metadata;
   }
 
   private getNutMethodSettings(mintInfo: MintInfo, nut: 4 | 5): NutMethodSettings | undefined {
@@ -614,44 +657,41 @@ export class MintService {
     await Promise.all(
       keysets.map(async (ks) => {
         const existingKeyset = await this.keysetRepo.getKeysetById(mint.mintUrl, ks.id);
-        if (existingKeyset) {
-          const keysetModel: Omit<Keyset, 'keypairs' | 'updatedAt'> = {
+        try {
+          // A v2 keyset id commits to its keys and advertised metadata. Reuse cached keys only
+          // while they still derive the current entry; otherwise fetch and verify the complete
+          // keyset before allowing its unit or fee metadata to change.
+          const keypairs =
+            existingKeyset &&
+            CashuKeyset.verifyKeysetId({ ...ks, keys: existingKeyset.keypairs as Keys })
+              ? existingKeyset.keypairs
+              : await this.mintAdapter.fetchKeysForId(mint.mintUrl, ks);
+          return this.keysetRepo.addKeyset({
             mintUrl: mint.mintUrl,
             id: ks.id,
             unit: ks.unit,
+            keypairs,
             active: ks.active,
             feePpk: ks.input_fee_ppk || 0,
-          };
-          return this.keysetRepo.updateKeyset(keysetModel);
-        } else {
-          try {
-            const keysRes = await this.mintAdapter.fetchKeysForId(mint.mintUrl, ks);
-            return this.keysetRepo.addKeyset({
-              mintUrl: mint.mintUrl,
-              id: ks.id,
-              unit: ks.unit,
-              keypairs: keysRes,
-              active: ks.active,
-              feePpk: ks.input_fee_ppk || 0,
-            });
-          } catch (err) {
-            // Refusing one keyset's keys must not cost the Wallet the keysets that did verify.
-            if (err instanceof KeysetVerificationError) {
-              this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
-                mintUrl: mint.mintUrl,
-                keysetId: ks.id,
-                err,
-              });
-              return;
-            }
-            this.logger?.error('Failed to sync keyset', {
+            finalExpiry: ks.final_expiry,
+          });
+        } catch (err) {
+          // Refusing one keyset's keys must not cost the Wallet the keysets that did verify.
+          if (err instanceof KeysetVerificationError) {
+            this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
               mintUrl: mint.mintUrl,
               keysetId: ks.id,
               err,
             });
-            if (err instanceof KeysetSyncError) throw err;
-            throw new KeysetSyncError(mint.mintUrl, ks.id, undefined, err);
+            return;
           }
+          this.logger?.error('Failed to sync keyset', {
+            mintUrl: mint.mintUrl,
+            keysetId: ks.id,
+            err,
+          });
+          if (err instanceof KeysetSyncError) throw err;
+          throw new KeysetSyncError(mint.mintUrl, ks.id, undefined, err);
         }
       }),
     );

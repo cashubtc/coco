@@ -17,46 +17,32 @@ export class MemoryKeysetRepository implements KeysetRepository {
   }
 
   async getKeysetsByMintUrl(mintUrl: string): Promise<Keyset[]> {
-    return Array.from(this.getMintMap(mintUrl).values());
+    return Array.from(this.getMintMap(mintUrl).values(), (keyset) => cloneMemoryValue(keyset));
   }
 
   async getKeysetById(mintUrl: string, id: string): Promise<Keyset | null> {
-    return this.getMintMap(mintUrl).get(id) ?? null;
+    return cloneMemoryValue(this.getMintMap(mintUrl).get(id) ?? null);
   }
 
-  async updateKeyset(keyset: Omit<Keyset, 'keypairs' | 'updatedAt'>): Promise<void> {
-    const mintMap = this.getMintMap(keyset.mintUrl);
-    const existing = mintMap.get(keyset.id);
-    if (!existing) {
-      // If unknown, create an empty one and then update
-      mintMap.set(keyset.id, {
-        ...keyset,
-        keypairs: {},
-        updatedAt: Math.floor(Date.now() / 1000),
-      });
-      return;
-    }
-    mintMap.set(keyset.id, {
-      ...existing,
-      unit: keyset.unit,
-      active: keyset.active,
-      feePpk: keyset.feePpk,
-      updatedAt: Math.floor(Date.now() / 1000),
-    });
+  updateKeyset(keyset: Omit<Keyset, 'keypairs' | 'updatedAt'>): Promise<void> {
+    return this.addKeyset({ ...keyset, keypairs: {} });
   }
 
   async addKeyset(keyset: Omit<Keyset, 'updatedAt'>): Promise<void> {
     const mintMap = this.getMintMap(keyset.mintUrl);
-    mintMap.set(keyset.id, {
-      ...keyset,
-      keypairs: reconcileKeysetKeypairs(
-        keyset.mintUrl,
-        keyset.id,
-        mintMap.get(keyset.id)?.keypairs,
-        keyset.keypairs,
-      ),
-      updatedAt: Math.floor(Date.now() / 1000),
-    });
+    mintMap.set(
+      keyset.id,
+      cloneMemoryValue({
+        ...keyset,
+        keypairs: reconcileKeysetKeypairs(
+          keyset.mintUrl,
+          keyset.id,
+          mintMap.get(keyset.id)?.keypairs,
+          keyset.keypairs,
+        ),
+        updatedAt: Math.floor(Date.now() / 1000),
+      }),
+    );
   }
 
   async deleteKeyset(mintUrl: string, keysetId: string): Promise<void> {

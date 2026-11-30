@@ -1566,6 +1566,94 @@ const MIGRATIONS: readonly Migration[] = [
         ON coco_cashu_mint_swap_operations(state, nextAttemptAt, createdAt, id);
     `,
   },
+  {
+    id: '043_pending_proofs',
+    sql: `
+      ALTER TABLE coco_cashu_proofs RENAME TO coco_cashu_proofs_before_pending;
+      CREATE TABLE coco_cashu_proofs (
+        mintUrl   TEXT NOT NULL,
+        id        TEXT NOT NULL,
+        unit      TEXT NOT NULL DEFAULT 'sat',
+        amount    TEXT NOT NULL,
+        secret    TEXT NOT NULL,
+        C         TEXT NOT NULL,
+        dleqJson  TEXT,
+        witnessJson   TEXT,
+        state     TEXT NOT NULL CHECK (state IN ('inflight', 'pending', 'ready', 'spent')),
+        createdAt INTEGER NOT NULL,
+        usedByOperationId TEXT,
+        createdByOperationId TEXT,
+        PRIMARY KEY (mintUrl, secret)
+      );
+
+      INSERT INTO coco_cashu_proofs (
+        mintUrl, id, unit, amount, secret, C, dleqJson, witnessJson, state, createdAt,
+        usedByOperationId, createdByOperationId
+      ) SELECT mintUrl, id, unit, amount, secret, C, dleqJson, witnessJson, state, createdAt,
+        usedByOperationId, createdByOperationId FROM coco_cashu_proofs_before_pending;
+      DROP TABLE coco_cashu_proofs_before_pending;
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_state ON coco_cashu_proofs(state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_mint_state ON coco_cashu_proofs(mintUrl, state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_mint_id_state ON coco_cashu_proofs(mintUrl, id, state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_mint_unit_state ON coco_cashu_proofs(mintUrl, unit, state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_mint_unit_id_state ON coco_cashu_proofs(mintUrl, unit, id, state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_unit_state ON coco_cashu_proofs(unit, state);
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_usedByOp ON coco_cashu_proofs(usedByOperationId) WHERE usedByOperationId IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_coco_cashu_proofs_createdByOp ON coco_cashu_proofs(createdByOperationId) WHERE createdByOperationId IS NOT NULL;
+    `,
+  },
+  {
+    id: '044_receive_operation_revision',
+    // Older development builds used another migration id for this column. Retain their data.
+    run: async (db) => {
+      const columns = await db.all<{ name: string }>(
+        'PRAGMA table_info(coco_cashu_receive_operations)',
+      );
+      if (!columns.some((column) => column.name === 'revision')) {
+        await db.exec(
+          'ALTER TABLE coco_cashu_receive_operations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)',
+        );
+      }
+    },
+  },
+  {
+    id: '045_batch_mint_operations',
+    sql: `
+      CREATE TABLE coco_cashu_batch_mint_operations (
+        id TEXT PRIMARY KEY,
+        mintUrl TEXT NOT NULL,
+        method TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('executing', 'finalized', 'failed')),
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        error TEXT,
+        terminalFailureJson TEXT,
+        outputDataJson TEXT NOT NULL
+      );
+      CREATE INDEX idx_coco_cashu_batch_mint_operations_state
+        ON coco_cashu_batch_mint_operations(state);
+
+      CREATE TABLE coco_cashu_batch_mint_members (
+        operationId TEXT NOT NULL
+          REFERENCES coco_cashu_batch_mint_operations(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+        mintUrl TEXT NOT NULL,
+        quoteId TEXT NOT NULL,
+        amount TEXT NOT NULL,
+        request TEXT NOT NULL,
+        pubkey TEXT,
+        PRIMARY KEY (operationId, ordinal),
+        UNIQUE (operationId, mintUrl, quoteId)
+      );
+      CREATE INDEX idx_coco_cashu_batch_mint_members_quote
+        ON coco_cashu_batch_mint_members(mintUrl, quoteId);
+    `,
+  },
+  {
+    id: '046_keyset_final_expiry',
+    sql: `ALTER TABLE coco_cashu_keysets ADD COLUMN finalExpiry INTEGER`,
+  },
 ];
 
 // Export for testing

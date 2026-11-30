@@ -7,7 +7,9 @@ import type { MintRepository, KeysetRepository } from '@core/repositories';
 /** Mint metadata reads and mutations within an existing transaction; never opens or commits one. */
 export interface ScopedMintMetadata {
   assertCanMint(mintUrl: string, method: string, unit: string, amount: Amount): Promise<void>;
+  assertCanMelt(mintUrl: string, method: string, unit: string): Promise<void>;
   assertTrusted(mintUrl: string): Promise<void>;
+  assertSupports(mintUrl: string, nuts: readonly (7 | 9 | 20)[]): Promise<void>;
   applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult>;
 }
 
@@ -40,9 +42,28 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
       throw new ProofValidationError(`Mint amount is outside NUT-04 limits for ${method} ${unit}`);
   }
 
+  async assertCanMelt(mintUrl: string, method: string, unit: string): Promise<void> {
+    await this.assertTrusted(mintUrl);
+    const mint = await this.mints.findMintByUrl(mintUrl);
+    const settings = mint?.mintInfo.nuts['5'];
+    const capability = settings?.methods?.find(
+      (entry) => entry.method === method && normalizeUnit(entry.unit) === normalizeUnit(unit),
+    );
+    if (settings?.disabled || !capability)
+      throw new ProofValidationError(`NUT-05 method ${method} does not support unit ${unit}`);
+  }
+
   async assertTrusted(mintUrl: string): Promise<void> {
     if (!(await this.mints.isTrustedMint(mintUrl)))
       throw new UnknownMintError(`Mint ${mintUrl} is not trusted`);
+  }
+
+  async assertSupports(mintUrl: string, nuts: readonly (7 | 9 | 20)[]): Promise<void> {
+    const mint = await this.mints.findMintByUrl(mintUrl);
+    for (const nut of nuts) {
+      if (!mint?.mintInfo.nuts[nut]?.supported)
+        throw new ProofValidationError(`Mint does not support NUT-${nut}`);
+    }
   }
 
   async applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult> {
@@ -60,12 +81,7 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
       };
     }
     for (const keyset of observation.keysets) {
-      const existing = await this.keysets.getKeysetById(observation.mintUrl, keyset.id);
-      if (existing) {
-        await this.keysets.updateKeyset(keyset);
-      } else {
-        await this.keysets.addKeyset(keyset);
-      }
+      await this.keysets.addKeyset(keyset);
     }
     const mint = {
       ...(current ?? {

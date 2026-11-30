@@ -1,3 +1,4 @@
+import type { MintSwapOpsApi } from './MintSwapOpsApi';
 import type { MintOpsApi } from './MintOpsApi';
 import type { MeltOpsApi } from './MeltOpsApi';
 import type { ReceiveOpsApi } from './ReceiveOpsApi';
@@ -27,4 +28,6 @@ export interface OpsApi {
    * recovering outbound payment flows such as bolt11 melts.
    */
   readonly melt: MeltOpsApi;
+  /** Cross-mint commands and recovery, supplied by Manager's shared-session composition. */
+  readonly mintSwap: MintSwapOpsApi;
 }

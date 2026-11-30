@@ -18,6 +18,8 @@ import {
   runMeltQuoteRepositoryContract,
   createMintSwapFixtures,
   runMintSwapPersistenceContract,
+  runBatchMintPersistenceContract,
+  runBatchMintHistoryContract,
 } from '@cashu/coco-adapter-tests';
 import { MintSwapIdentityConflictError } from '@cashu/coco-core/adapter';
 import { IndexedDbRepositories } from '../index.ts';
@@ -33,16 +35,6 @@ async function createRepositories() {
     dispose: async () => {
       repositories.db.close();
     },
-  };
-}
-
-async function createMintSwapRepositories() {
-  const dbName = `coco_cashu_mint_swap_contract_${Date.now()}_${dbCounter++}`;
-  const repositories = new IndexedDbRepositories({ name: dbName, mintSwap: true });
-  await repositories.init();
-  return {
-    repositories,
-    dispose: async () => repositories.db.close(),
   };
 }
 
@@ -89,18 +81,20 @@ runKeypairAllocationContract(
   { describe, it, expect },
 );
 
+runBatchMintPersistenceContract({ createRepositories }, { describe, it, expect });
+runBatchMintHistoryContract({ createRepositories }, { describe, it, expect });
+
 runMintSwapPersistenceContract(
   {
-    createRepositories: createMintSwapRepositories,
-    createDisabledRepositories: createRepositories,
+    createRepositories,
   },
   { describe, it, expect },
 );
 
 describe('Mint Swap create error classification', () => {
   it('does not relabel a non-constraint Dexie failure when an identity already exists', async () => {
-    const { repositories, dispose } = await createMintSwapRepositories();
-    const repository = repositories.mintSwap!.operationRepository;
+    const { repositories, dispose } = await createRepositories();
+    const repository = repositories.mintSwap.operationRepository;
     const table = repositories.db.table('coco_cashu_mint_swap_operations');
     const operation = createMintSwapFixtures('idb-create-failure').preparing;
     const failCreate = () => {
@@ -129,7 +123,10 @@ describe('Mint Swap create error classification', () => {
 runAuthSessionRepositoryContract({ createRepositories }, { describe, it, expect });
 
 runProofRepositoryContract({ createRepositories }, { describe, it, expect });
-runKeysetRepositoryContract({ createRepositories }, { describe, it, expect });
+runKeysetRepositoryContract(
+  { createRepositories, createSharedRepositories },
+  { describe, it, expect },
+);
 
 runMintOperationRepositoryContract({ createRepositories }, { describe, it, expect });
 
@@ -389,6 +386,56 @@ describe('indexeddb quote storage constraints', () => {
       });
     } finally {
       reopened.db.close();
+      await Dexie.delete(dbName);
+    }
+  });
+
+  it('adds indexed Batch Mint stores to a version-35 Wallet and keeps Mint Operations', async () => {
+    const dbName = `coco_cashu_batch_mint_migration_${Date.now()}_${dbCounter++}`;
+    const legacy = new Dexie(dbName);
+    legacy.version(35).stores({
+      coco_cashu_mint_operations:
+        '&id, state, mintUrl, createdAt, [mintUrl+quoteId], [mintUrl+method+quoteId]',
+    });
+    await legacy.open();
+    await legacy.table('coco_cashu_mint_operations').add({
+      id: 'existing-mint-op',
+      mintUrl: 'https://mint.test',
+      quoteId: 'existing-quote',
+      state: 'finalized',
+      createdAt: 1,
+      updatedAt: 1,
+      method: 'bolt11',
+      methodDataJson: '{}',
+      amount: '10',
+      unit: 'sat',
+      request: 'lnbc-existing',
+      outputDataJson: JSON.stringify({ keep: [], send: [] }),
+    });
+    legacy.close();
+
+    const repositories = new IndexedDbRepositories({ name: dbName });
+    await repositories.init();
+    try {
+      expect((await repositories.mintOperationRepository.getById('existing-mint-op'))?.state).toBe(
+        'finalized',
+      );
+      const memberIndexes = repositories.db.table('coco_cashu_batch_mint_members').schema.indexes;
+      expect(memberIndexes.some((index) => index.name === '[mintUrl+quoteId]')).toBe(true);
+      expect(
+        memberIndexes.some(
+          (index) => index.name === '[operationId+mintUrl+quoteId]' && index.unique,
+        ),
+      ).toBe(true);
+      expect(await repositories.batchMint.operationRepository.listInFlight()).toEqual([]);
+      expect(
+        await repositories.batchMint.operationRepository.listByQuote({
+          mintUrl: 'https://mint.test',
+          quoteId: 'existing-quote',
+        }),
+      ).toEqual([]);
+    } finally {
+      repositories.db.close();
       await Dexie.delete(dbName);
     }
   });

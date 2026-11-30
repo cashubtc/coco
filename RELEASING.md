@@ -11,6 +11,11 @@ in CI.
 
 ## Prerequisites
 
+- Use the Bun version configured in the publish workflow. Changesets runs under
+  Node even when invoked with `bunx`; Node 24 matches publishing CI. Changesets
+  supports Node `^22.11 || ^24 || >=26` and npm `>=10.9.0`; npm trusted publishing
+  requires npm `>=11.5.1` and Node `>=22.14.0`. Check `node --version` and
+  `npm --version` on release machines.
 - Make sure all intended changes are merged into the release branch.
 - Make sure package-impacting changes have changesets in `.changeset/`.
 - Make sure the worktree is clean before generating release files:
@@ -18,6 +23,85 @@ in CI.
 ```bash
 git status --short
 ```
+
+### Changesets v3 and existing RC branches
+
+Upgrade the release toolchain before starting an RC cycle. If an existing v2 RC
+branch must migrate, run `bunx changeset status` after upgrading, review and commit
+the moved changesets and updated `.changeset/pre.json`, then qualify a new RC.
+`status` can modify v2 prerelease state. Keep a selected RC cutoff's toolchain
+through stable finalization; a dependency upgrade is outside that metadata-only
+commit.
+
+V3 moves changesets consumed by RCs into `.changeset/pre/`. Commit that directory
+along with `pre.json`; its entries become the stable changelog. The top-level
+`.changeset/*.md` files represent pending work for the next RC. Before exiting
+prerelease mode, review the historical entries for the stable release. The final
+`changeset version` consumes them and removes `pre.json`.
+
+Keep private-package versioning enabled in `.changeset/config.json`: SQL storage
+is private but shares changesets with public packages. Keep `cocod` ignored.
+Peer dependency updates now propagate patch bumps; explicitly mark incompatible
+changes as major. The public packages still release together as a fixed group.
+
+## Nightly packages from master
+
+Every push to `master` starts nightly publishing in `.github/workflows/publish.yml`.
+This relies on changes reaching `master` through PRs that pass the required CI checks;
+it does not rerun or wait for the full test suite. The publishing job checks dependency
+release age, installs the frozen lockfile, prepares and validates snapshot versions,
+and builds the packages before publishing. Changes to nightly tooling are tested,
+built and typechecked as snapshots on PRs by `.github/workflows/nightly-validation.yml`
+("Validate nightly packages"). The publishing workflow does not run on PRs.
+
+The public packages keep one shared version:
+
+```text
+0.0.0-nightly-YYYYMMDDHHMMSS-abcdef0
+```
+
+The timestamp is the source commit's committer time in UTC, and the suffix is its
+seven-character SHA. Retrying a run therefore reuses its versions. The `nightly`
+npm dist-tag points to the published snapshot; `latest` and `rc` retain their
+existing release flows. Install matching channels for core and any adapters or
+React bindings, for example:
+
+```bash
+npm install @cashu/coco-core@nightly @cashu/coco-indexeddb@nightly
+```
+
+Rerun that command to update; a lockfile keeps an already installed snapshot pinned.
+For a reproducible bug report, record or explicitly install the full version.
+
+Dependencies are installed with the committed frozen lockfile before snapshot
+versioning. `bun scripts/prepare-nightly.ts prepare` adds a temporary changeset,
+runs Changesets snapshot versioning, and checks that every public package belongs
+to the fixed group, has the expected version, and references other public packages
+at that exact version. This also works when no release changesets are pending.
+`bun scripts/prepare-nightly.ts check` repeats validation without modifying files.
+
+**Run snapshot preparation only in a disposable checkout.** Its package versions,
+consumed changesets and changelog edits are never committed or pushed. The eventual
+stable or RC release still consumes the original changesets from the source branch.
+Nightlies do not create Git tags or GitHub Releases and reject existing RC state.
+
+The publishing job remains in `publish.yml`, using the existing npm trusted
+publisher identity and Node 24. Each public package's npm settings must authorize
+direct publishing from `cashubtc/coco`'s `publish.yml`; no additional workflow or
+dist-tag management permission is needed. Registry-side configuration and OIDC
+can only be confirmed by an actual Actions publish.
+
+Nightly publishes are serialized and are not automatically cancelled mid-publish.
+Immediately before publishing, the job verifies its commit is still the current
+`master` head. Superseded commits are skipped, so an older run or rerun cannot move
+the channel backward. A push arriving during a publish waits for that publish to
+finish before its own publication. Failed preparation or builds leave the last published
+nightly in place; there is no guarantee of an artifact for every intermediate commit.
+
+npm publication is not atomic across packages. If a run partially publishes, rerun
+the failed publishing job while that commit is still `master`; Changesets skips
+versions already published and attempts the remaining packages. If `master` has
+advanced, let its successfully validated run publish a new matching package set.
 
 ## Stable Releases
 
@@ -161,8 +245,11 @@ bunx changeset version
 ```
 
 For follow-up RCs in the same cycle, add or merge the new changesets, then run
-`bunx changeset version` again. Changesets increments the prerelease number from
-the committed `.changeset/pre.json` state.
+`bunx changeset version` again. Changesets derives the next prerelease number from
+the committed package versions. An RC run with only historical entries in
+`.changeset/pre/` does not advance the version; add the intended new changesets
+before cutting another RC. Outside prerelease mode, `version` fails when there
+are no unreleased changesets.
 
 4. Review the generated release files:
 
@@ -181,7 +268,8 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-6. Commit the generated release files, including `.changeset/pre.json`:
+6. Commit the generated release files, including `.changeset/pre.json` and
+   `.changeset/pre/`:
 
 ```bash
 git add .

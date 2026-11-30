@@ -133,6 +133,7 @@ export interface KeysetRow {
   keypairs: string; // JSON string
   active: number; // 0/1
   feePpk: number;
+  finalExpiry?: number;
   updatedAt: number;
 }
 
@@ -151,7 +152,7 @@ export interface ProofRow {
   C: string;
   dleqJson?: string | null;
   witness?: string | null;
-  state: 'inflight' | 'ready' | 'spent';
+  state: 'inflight' | 'pending' | 'ready' | 'spent';
   createdAt: number;
   usedByOperationId?: string | null;
   createdByOperationId?: string | null;
@@ -229,6 +230,7 @@ export interface SendOperationRow {
 }
 
 export interface ReceiveOperationRow {
+  revision?: number;
   id: string;
   mintUrl: string;
   unit?: string | null;
@@ -341,6 +343,29 @@ export interface MintOperationRow {
   lastObservedRemoteStateAt?: number | null;
   terminalFailureJson?: string | null;
   outputDataJson?: string | null;
+}
+
+export interface BatchMintOperationRow {
+  id: string;
+  mintUrl: string;
+  method: string;
+  unit: string;
+  state: 'executing' | 'finalized' | 'failed';
+  createdAt: number;
+  updatedAt: number;
+  error: string | null;
+  terminalFailureJson: string | null;
+  outputDataJson: string;
+}
+
+export interface BatchMintMemberRow {
+  operationId: string;
+  ordinal: number;
+  mintUrl: string;
+  quoteId: string;
+  amount: string;
+  request: string;
+  pubkey: string | null;
 }
 
 export interface MintSwapOperationRow {

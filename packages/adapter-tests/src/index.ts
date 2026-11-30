@@ -1,5 +1,5 @@
 import { Amount } from '@cashu/cashu-ts';
-import { Manager } from '@cashu/coco-core';
+import { initializeCoco } from '@cashu/coco-core';
 import {
   type Mint,
   type Keyset,
@@ -86,29 +86,62 @@ function derivedKeypair(derivationIndex: number, purpose: KeypairPurpose) {
   } as const;
 }
 
-/** Exercise the real key-management gateway on an initialized adapter without starting watchers. */
+export interface KeypairAllocatorForTest {
+  allocate(purpose: KeypairPurpose): Promise<Keypair>;
+  dispose(): Promise<void>;
+}
+
+/**
+ * Open a Coco Session without background owners and expose real keypair allocation on an
+ * initialized adapter. Open it before holding storage locks: session startup also uses storage.
+ */
+export async function openKeypairAllocatorForTest(
+  repositories: Repositories,
+): Promise<KeypairAllocatorForTest> {
+  let allocate: KeypairAllocatorForTest['allocate'] | undefined;
+  const manager = await initializeCoco({
+    repo: repositories,
+    seedGetter: async () => new Uint8Array(64),
+    plugins: [
+      {
+        name: 'keypair-allocation-contract',
+        required: ['keyRingService'],
+        onInit: ({ services: { keyRingService } }) => {
+          allocate = (purpose) =>
+            purpose === 'p2pk'
+              ? keyRingService.generateNewKeyPair({ dumpSecretKey: true })
+              : keyRingService.generateMintQuoteKeyPair();
+        },
+      },
+    ],
+    watchers: {
+      mintOperationWatcher: { disabled: true },
+      meltQuoteWatcher: { disabled: true },
+      proofStateWatcher: { disabled: true },
+    },
+    processors: {
+      mintOperationProcessor: { disabled: true },
+      meltSettlementProcessor: { disabled: true },
+      mintSwapOperationProcessor: { disabled: true },
+    },
+  });
+  if (!allocate) {
+    await manager.dispose();
+    throw new Error('Keypair allocation contract was not initialized');
+  }
+  return { allocate, dispose: () => manager.dispose() };
+}
+
+/** Allocate one keypair through a short-lived {@link openKeypairAllocatorForTest} session. */
 export async function allocateKeypairForTest(
   repositories: Repositories,
   purpose: KeypairPurpose,
 ): Promise<Keypair> {
-  const manager = new Manager(repositories, async () => new Uint8Array(64));
-  let allocate: (() => Promise<Keypair>) | undefined;
-  manager.use({
-    name: 'keypair-allocation-contract',
-    required: ['keyRingService'],
-    onInit: ({ services: { keyRingService } }) => {
-      allocate = () =>
-        purpose === 'p2pk'
-          ? keyRingService.generateNewKeyPair({ dumpSecretKey: true })
-          : keyRingService.generateMintQuoteKeyPair();
-    },
-  });
+  const allocator = await openKeypairAllocatorForTest(repositories);
   try {
-    await manager.initPlugins();
-    if (!allocate) throw new Error('Keypair allocation contract was not initialized');
-    return await allocate();
+    return await allocator.allocate(purpose);
   } finally {
-    await manager.dispose();
+    await allocator.dispose();
   }
 }
 
@@ -226,10 +259,13 @@ export function runKeypairAllocationContract(
     if (options.createSharedRepositories) {
       it('coordinates independent roots sharing one physical store', async () => {
         const { first, second, dispose } = await options.createSharedRepositories!();
+        // One session per root keeps startup out of the contention under test.
+        const firstAllocator = await openKeypairAllocatorForTest(first);
+        const secondAllocator = await openKeypairAllocatorForTest(second);
         try {
           const indexes = await Promise.all([
-            ...Array.from({ length: 50 }, () => allocateKeypairForTest(first, 'nut20_mint_quote')),
-            ...Array.from({ length: 50 }, () => allocateKeypairForTest(second, 'nut20_mint_quote')),
+            ...Array.from({ length: 50 }, () => firstAllocator.allocate('nut20_mint_quote')),
+            ...Array.from({ length: 50 }, () => secondAllocator.allocate('nut20_mint_quote')),
           ]);
           expectExactIndexRange(
             indexes.map((key) => key.derivationIndex!),
@@ -239,8 +275,8 @@ export function runKeypairAllocationContract(
           );
 
           const p2pk = await Promise.all([
-            allocateKeypairForTest(first, 'p2pk'),
-            allocateKeypairForTest(second, 'p2pk'),
+            firstAllocator.allocate('p2pk'),
+            secondAllocator.allocate('p2pk'),
           ]);
           expectExactIndexRange(
             p2pk.map((key) => key.derivationIndex!),
@@ -249,7 +285,11 @@ export function runKeypairAllocationContract(
             expect,
           );
         } finally {
-          await dispose();
+          try {
+            await Promise.all([firstAllocator.dispose(), secondAllocator.dispose()]);
+          } finally {
+            await dispose();
+          }
         }
       });
     }
@@ -263,6 +303,186 @@ export async function runKeysetRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('keyset repository contract', () => {
+    for (const empty of [false, true]) {
+      for (const shared of [false, true]) {
+        if (shared && !options.createSharedRepositories) continue;
+        it(`preserves keys across concurrent metadata and key writes (empty: ${empty}, shared: ${shared})`, async () => {
+          const { first, second, dispose } = shared
+            ? await options.createSharedRepositories!()
+            : await options.createRepositories().then(({ repositories, dispose }) => ({
+                first: repositories,
+                second: repositories,
+                dispose,
+              }));
+          try {
+            const keyset = { ...createDummyKeyset(), keypairs: { '1': '02aa' }, active: false };
+            if (empty) await first.keysetRepository.updateKeyset(keyset);
+            const writes = [
+              () => first.keysetRepository.updateKeyset(keyset),
+              () => second.keysetRepository.addKeyset(keyset),
+            ];
+            const results = await Promise.allSettled(writes.map((write) => write()));
+            expect(results.some((result) => result.status === 'fulfilled')).toBe(true);
+            for (const [index, result] of results.entries()) {
+              if (result.status === 'rejected') {
+                // Independent SQL writers may reject contention; retry only after both settle.
+                expect(shared).toBe(true);
+                expect(result.reason?.name).toBe(RepositoryTransactionConflictError.name);
+                await writes[index]!();
+              }
+            }
+            const stored = await first.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id);
+            expect(stored?.keypairs['1']).toBe(keyset.keypairs['1']);
+            expect(stored?.active).toBe(false);
+            await expectThrowsNamed(
+              () => second.keysetRepository.addKeyset({ ...keyset, keypairs: { '1': '02ff' } }),
+              KeysetKeysConflictError.name,
+              expect,
+            );
+          } finally {
+            await dispose();
+          }
+        });
+      }
+    }
+
+    for (const empty of [false, true]) {
+      for (const transactional of [false, true]) {
+        for (const shared of [false, true]) {
+          if (shared && !options.createSharedRepositories) continue;
+          it(`rejects conflicting concurrent keysets (empty: ${empty}, transaction: ${transactional}, shared: ${shared})`, async () => {
+            const fixture = shared
+              ? await options.createSharedRepositories!()
+              : await options.createRepositories().then(({ repositories, dispose }) => ({
+                  first: repositories,
+                  second: repositories,
+                  dispose,
+                }));
+            const { first, second, dispose } = fixture;
+            try {
+              const keyset = createDummyKeyset();
+              if (empty) await first.keysetRepository.updateKeyset(keyset);
+              const candidates = [
+                { ...keyset, keypairs: { '1': '02aa' }, active: true, feePpk: 1 },
+                { ...keyset, keypairs: { '1': '02ff' }, active: false, feePpk: 2 },
+              ];
+              const results = await Promise.allSettled(
+                [first, second].map((repositories, index) =>
+                  transactional
+                    ? repositories.withTransaction((scope) =>
+                        scope.keysetRepository.addKeyset(candidates[index]!),
+                      )
+                    : repositories.keysetRepository.addKeyset(candidates[index]!),
+                ),
+              );
+              expect(results.filter((result) => result.status === 'fulfilled').length).toBe(1);
+              expect(results.filter((result) => result.status === 'rejected').length).toBe(1);
+              const rejected = results.find((result) => result.status === 'rejected');
+              expect(
+                rejected?.status === 'rejected' &&
+                  [KeysetKeysConflictError.name, RepositoryTransactionConflictError.name].includes(
+                    rejected.reason?.name,
+                  ),
+              ).toBe(true);
+              const winner =
+                candidates[results.findIndex((result) => result.status === 'fulfilled')]!;
+              const stored = await first.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id);
+              expect(stored?.keypairs['1']).toBe(winner.keypairs['1']);
+              expect(stored?.active).toBe(winner.active);
+              expect(stored?.feePpk).toBe(winner.feePpk);
+              await second.keysetRepository.addKeyset(winner);
+            } finally {
+              await dispose();
+            }
+          });
+        }
+      }
+    }
+
+    it('allows concurrent identical keys and preserves keys on a metadata-only write', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const keyset = { ...createDummyKeyset(), keypairs: { '1': '02aa' } };
+        await Promise.all([
+          repositories.keysetRepository.addKeyset(keyset),
+          repositories.keysetRepository.addKeyset(keyset),
+        ]);
+        await repositories.withTransaction(async (scope) => {
+          await scope.keysetRepository.addKeyset({ ...keyset, keypairs: {}, active: false });
+          await scope.keysetRepository.addKeyset({ ...keyset, active: false });
+        });
+        const stored = await repositories.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id);
+        expect(stored?.keypairs['1']).toBe('02aa');
+        expect(stored?.active).toBe(false);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('rolls back the full transaction when a keyset write conflicts', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const keyset = createDummyKeyset();
+        await expectThrowsNamed(
+          () =>
+            repositories.withTransaction(async (scope) => {
+              await scope.mintRepository.addOrUpdateMint(createDummyMint());
+              await scope.keysetRepository.addKeyset({ ...keyset, keypairs: { '1': '02aa' } });
+              await scope.keysetRepository.addKeyset({ ...keyset, keypairs: { '1': '02ff' } });
+            }),
+          KeysetKeysConflictError.name,
+          expect,
+        );
+        expect(await repositories.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id)).toBe(
+          null,
+        );
+        expect((await repositories.mintRepository.getAllMints()).length).toBe(0);
+      } finally {
+        await dispose();
+      }
+    });
+
+    for (const transactional of [false, true]) {
+      it(`retains final expiry through metadata creation, backfill and updates (transaction: ${transactional})`, async () => {
+        const { repositories, dispose } = await options.createRepositories();
+        const keyset = {
+          ...createDummyKeyset(),
+          keypairs: { '1': '02aa' },
+          finalExpiry: 2059210353,
+        };
+        try {
+          const write = (work: (keysets: Repositories['keysetRepository']) => Promise<void>) =>
+            transactional
+              ? repositories.withTransaction((scope) => work(scope.keysetRepository))
+              : work(repositories.keysetRepository);
+          const expiryOf = async (id: string) =>
+            (await repositories.keysetRepository.getKeysetById(keyset.mintUrl, id))?.finalExpiry;
+          // A keyset first stored with its keys keeps the expiry it arrived with.
+          const created = { ...keyset, id: `${keyset.id}-created` };
+          await write((keysets) => keysets.addKeyset(created));
+          expect(await expiryOf(created.id)).toBe(keyset.finalExpiry);
+          // A row recorded without one gains it when the keyset is next written.
+          await write((keysets) => keysets.updateKeyset({ ...keyset, finalExpiry: undefined }));
+          expect(await expiryOf(keyset.id)).toBe(undefined);
+          await write((keysets) => keysets.addKeyset(keyset));
+          expect(await expiryOf(keyset.id)).toBe(keyset.finalExpiry);
+          await write((keysets) => keysets.updateKeyset({ ...keyset, active: false }));
+          const stored = await repositories.keysetRepository.getKeysetById(
+            keyset.mintUrl,
+            keyset.id,
+          );
+          expect(stored?.finalExpiry).toBe(keyset.finalExpiry);
+          expect(stored?.keypairs['1']).toBe(keyset.keypairs['1']);
+          expect(stored?.active).toBe(false);
+          // The incoming value replaces the stored one, so a mint that withdraws it is followed.
+          await write((keysets) => keysets.updateKeyset({ ...keyset, finalExpiry: undefined }));
+          expect(await expiryOf(keyset.id)).toBe(undefined);
+        } finally {
+          await dispose();
+        }
+      });
+    }
+
     it('keeps stored keys when a keyset is written again', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
@@ -322,6 +542,58 @@ export async function runKeysetRepositoryContract(
         await dispose();
       }
     });
+
+    it('does not let concurrent writers replace the winning keyset keys', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const keyset = createDummyKeyset();
+        const results = await Promise.all([
+          settle(
+            repositories.keysetRepository.addKeyset({
+              ...keyset,
+              keypairs: { '1': '02aa' },
+            }),
+          ),
+          settle(
+            repositories.keysetRepository.addKeyset({
+              ...keyset,
+              keypairs: { '1': '02ff' },
+            }),
+          ),
+        ]);
+
+        expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+        const rejected = results.find((result) => result.status === 'rejected');
+        expect(
+          rejected?.status === 'rejected' && rejected.reason instanceof Error
+            ? rejected.reason.name
+            : undefined,
+        ).toBe(KeysetKeysConflictError.name);
+        const stored = await repositories.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id);
+        expect(stored?.keypairs['1'] === '02aa' || stored?.keypairs['1'] === '02ff').toBe(true);
+      } finally {
+        await dispose();
+      }
+    });
+
+    if (options.createSharedRepositories) {
+      it('reconciles keyset keys across independent roots sharing one store', async () => {
+        const { first, second, dispose } = await options.createSharedRepositories!();
+        try {
+          const keyset = createDummyKeyset();
+          const results = await Promise.all([
+            settle(first.keysetRepository.addKeyset({ ...keyset, keypairs: { '1': '02aa' } })),
+            settle(second.keysetRepository.addKeyset({ ...keyset, keypairs: { '1': '02ff' } })),
+          ]);
+
+          expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+          const stored = await first.keysetRepository.getKeysetById(keyset.mintUrl, keyset.id);
+          expect(stored?.keypairs['1'] === '02aa' || stored?.keypairs['1'] === '02ff').toBe(true);
+        } finally {
+          await dispose();
+        }
+      });
+    }
   });
 }
 
@@ -1877,6 +2149,163 @@ export async function runReceiveOperationRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('ReceiveOperationRepository contract', () => {
+    it('conditionally advances Receive state with monotonic revisions and unchanged request data', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const operation = {
+          ...createDummyReceiveOperation(),
+          state: 'prepared' as const,
+          fee: Amount.from(1),
+          outputData: { keep: [], send: [] },
+        };
+        const repository = repositories.receiveOperationRepository;
+        await repository.create(operation);
+        expect((await repository.getById(operation.id))?.revision).toBe(0);
+        const executing = {
+          ...operation,
+          state: 'executing' as const,
+          revision: 99,
+          updatedAt: 2000,
+        };
+        expect(
+          await repository.transition({
+            operationId: operation.id,
+            expectedState: 'prepared',
+            expectedRevision: 1,
+            next: executing,
+          }),
+        ).toBe(false);
+        expect(
+          await repository.transition({
+            operationId: operation.id,
+            expectedState: 'prepared',
+            expectedRevision: 0,
+            next: executing,
+          }),
+        ).toBe(true);
+        expect(
+          await repository.transition({
+            operationId: operation.id,
+            expectedState: 'prepared',
+            expectedRevision: 0,
+            next: executing,
+          }),
+        ).toBe(false);
+        const stored = await repository.getById(operation.id);
+        expect(stored?.revision).toBe(1);
+        expect(JSON.stringify(stored?.inputProofs)).toBe(JSON.stringify(operation.inputProofs));
+        expect(stored?.state).toBe('executing');
+        await expectThrows(
+          () =>
+            repository.transition({
+              operationId: operation.id,
+              expectedState: 'executing',
+              expectedRevision: 1,
+              next: { ...executing, id: 'different' },
+            }),
+          expect,
+        );
+        expect((await repository.getById(operation.id))?.revision).toBe(1);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('isolates nested Receive request data on every write and read', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const operation = {
+          ...createDummyReceiveOperation(),
+          state: 'prepared' as const,
+          fee: Amount.from(1),
+          outputData: { keep: [], send: [] },
+          source: {
+            type: 'payment-request' as const,
+            requestOperationId: 'parent',
+            attemptId: 'attempt',
+            transport: 'inband' as const,
+          },
+        };
+        operation.inputProofs[0]!.dleq = { e: 'e', s: 's', r: 'r' };
+        const repository = repositories.receiveOperationRepository;
+        await repository.create(operation);
+        operation.inputProofs[0]!.secret = 'changed';
+        operation.inputProofs[0]!.dleq!.e = 'changed';
+        operation.source.requestOperationId = 'changed';
+        const reads = [
+          (await repository.getById(operation.id))!,
+          (await repository.getByState('prepared'))[0]!,
+          (await repository.getByMintUrl(operation.mintUrl))[0]!,
+          (await repository.getByPaymentRequestAttemptId('attempt'))!,
+        ];
+        for (const snapshot of reads) {
+          expect(snapshot.inputProofs[0]!.secret).toBe('receive-secret-1');
+          expect(snapshot.inputProofs[0]!.dleq!.e).toBe('e');
+          snapshot.inputProofs[0]!.dleq!.e = 'changed again';
+        }
+        expect((await repository.getById(operation.id))!.inputProofs[0]!.dleq!.e).toBe('e');
+        const next = {
+          ...reads[0]!,
+          state: 'executing' as const,
+          fee: Amount.from(1),
+          outputData: { keep: [], send: [] },
+        };
+        await repository.transition({
+          operationId: operation.id,
+          expectedState: 'prepared',
+          expectedRevision: 0,
+          next,
+        });
+        next.inputProofs[0]!.secret = 'changed after transition';
+        const pending = (await repository.getPending())[0]!;
+        expect(pending.inputProofs[0]!.secret).toBe('receive-secret-1');
+        pending.inputProofs[0]!.secret = 'changed pending snapshot';
+        expect((await repository.getById(operation.id))!.inputProofs[0]!.secret).toBe(
+          'receive-secret-1',
+        );
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('rolls back a Receive transition with its counter allocation', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const operation = createDummyReceiveOperation();
+        await repositories.receiveOperationRepository.create(operation);
+        await expectThrows(
+          () =>
+            repositories.withTransaction(async (scope) => {
+              await scope.counterRepository.setCounter(operation.mintUrl, 'receive-keyset', 3);
+              await scope.receiveOperationRepository.transition({
+                operationId: operation.id,
+                expectedState: 'init',
+                expectedRevision: 0,
+                next: {
+                  ...operation,
+                  state: 'prepared',
+                  fee: Amount.from(1),
+                  outputData: { keep: [], send: [] },
+                },
+              });
+              throw new Error('abort Receive transaction');
+            }),
+          expect,
+        );
+        expect((await repositories.receiveOperationRepository.getById(operation.id))?.state).toBe(
+          'init',
+        );
+        expect(
+          (await repositories.receiveOperationRepository.getById(operation.id))?.revision,
+        ).toBe(0);
+        expect(
+          await repositories.counterRepository.getCounter(operation.mintUrl, 'receive-keyset'),
+        ).toBe(null);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('rehydrates persisted input proof amounts', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
@@ -2292,6 +2721,22 @@ export async function runMeltOperationRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('MeltOperationRepository contract', () => {
+    it('preserves the coordinator timestamp when updating melt operations', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const operation = createDummyMeltOperation({ createdAt: 1000, updatedAt: 1000 });
+        await repositories.meltOperationRepository.create(operation);
+        await repositories.withTransaction(async ({ meltOperationRepository }) => {
+          await meltOperationRepository.update({ ...operation, updatedAt: 2000 });
+        });
+        expect((await repositories.meltOperationRepository.getById(operation.id))?.updatedAt).toBe(
+          2000,
+        );
+      } finally {
+        await dispose();
+      }
+    });
+
     it('round-trips custom-unit init melt operations', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
@@ -2474,6 +2919,35 @@ export async function runProofRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('ProofRepository contract', () => {
+    it('persists pending proofs across units and excludes them from available and inflight proofs', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const proof = createDummyProof({ secret: 'pending', state: 'pending' });
+        const other = createDummyProof({ secret: 'other', state: 'pending', unit: 'usd' });
+        await repositories.proofRepository.saveProofs(proof.mintUrl, [proof, other]);
+        for (const expected of [proof, other]) {
+          const stored = await repositories.proofRepository.getProofBySecret(
+            expected.mintUrl,
+            expected.secret,
+          );
+          expect(stored?.state).toBe('pending');
+          expect(stored?.unit).toBe(expected.unit);
+          expect(stored?.amount.equals(expected.amount)).toBe(true);
+        }
+        expect(await repositories.proofRepository.getAvailableProofs(proof.mintUrl)).toHaveLength(
+          0,
+        );
+        expect(await repositories.proofRepository.getInflightProofs()).toHaveLength(0);
+        await repositories.proofRepository.setProofState(proof.mintUrl, [proof.secret], 'ready');
+        const available = await repositories.proofRepository.getAvailableProofs(proof.mintUrl);
+        expect(available).toHaveLength(1);
+        expect(available[0]!.secret).toBe(proof.secret);
+        expect(available[0]!.state).toBe('ready');
+      } finally {
+        await dispose();
+      }
+    });
+
     it('preserves request material across metadata mutations and caller-owned snapshots', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
@@ -2684,3 +3158,9 @@ export {
   runMintSwapPersistenceContract,
   type MintSwapContractOptions,
 } from './mintSwap.ts';
+export {
+  createBatchMintFixtures,
+  runBatchMintPersistenceContract,
+  runBatchMintHistoryContract,
+  type BatchMintContractOptions,
+} from './batchMint.ts';

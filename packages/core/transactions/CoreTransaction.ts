@@ -4,8 +4,13 @@ import {
   type Repositories,
   type RepositoryTransactionScope,
   type SendOperationRepository,
+  type ReceiveOperationRepository,
+  type PaymentRequestReceiveOperationRepository,
+  type PaymentRequestReceiveAttemptRepository,
   type MintOperationRepository,
   type MintQuoteRepository,
+  type MeltOperationRepository,
+  type MeltQuoteRepository,
 } from '@core/repositories';
 import {
   RepositoryScopedMintMetadata,
@@ -14,8 +19,14 @@ import {
 import { RepositoryScopedProofs, type ScopedProofs } from './proofs/ScopedProofs.ts';
 import { RepositoryScopedOutputs, type ScopedOutputs } from './outputs/ScopedOutputs.ts';
 import { RepositoryScopedKeypairs, type ScopedKeypairs } from './keypairs/ScopedKeypairs.ts';
+import {
+  RepositoryScopedMintQuoteClaims,
+  type ScopedMintQuoteClaims,
+} from './mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import { TransactionLifetime } from './TransactionLifetime.ts';
 import { getTransitionBody, type Transition } from './Transition.ts';
+import type { MintSwapOperationRepository } from '../operations/mintSwap/MintSwapOperationRepository.ts';
+import type { BatchMintOperationRepository } from '../operations/batchMint/BatchMintOperationRepository.ts';
 
 /**
  * Scoped capabilities sharing one adapter transaction attempt. Await mutations sequentially unless
@@ -28,18 +39,48 @@ export interface CoreTransaction {
   readonly keypairs: ScopedKeypairs;
   readonly proofs: ScopedProofs;
   readonly outputs: ScopedOutputs;
+  readonly mintQuoteClaims: ScopedMintQuoteClaims;
+  readonly mintSwapOperations: Pick<
+    MintSwapOperationRepository,
+    'getById' | 'getByChild' | 'getByQuote' | 'create' | 'transition'
+  >;
+  readonly batchMintOperations: Pick<
+    BatchMintOperationRepository,
+    'getById' | 'listByQuote' | 'create' | 'update'
+  >;
   readonly mintOperations: Pick<
     MintOperationRepository,
     'getById' | 'getByQuoteId' | 'create' | 'update' | 'delete'
   >;
-  readonly mintQuotes: Pick<MintQuoteRepository, 'getMintQuote'>;
+  readonly mintQuotes: Pick<MintQuoteRepository, 'getMintQuote' | 'getMintQuoteById'>;
+  readonly meltOperations: Pick<
+    MeltOperationRepository,
+    'getById' | 'getByQuoteId' | 'create' | 'update' | 'delete'
+  >;
+  readonly meltQuotes: Pick<MeltQuoteRepository, 'getMeltQuote' | 'getMeltQuoteById'>;
+  readonly receiveOperations: Pick<
+    ReceiveOperationRepository,
+    'getById' | 'create' | 'transition' | 'delete'
+  >;
+  readonly paymentRequestReceiveOperations: Pick<
+    PaymentRequestReceiveOperationRepository,
+    'getById' | 'getActiveByRequestId' | 'create' | 'update'
+  >;
+  readonly paymentRequestReceiveAttempts: Pick<
+    PaymentRequestReceiveAttemptRepository,
+    'getByRequestOperationId'
+  >;
   readonly sendOperations: Pick<
     SendOperationRepository,
     'getById' | 'getByMintUrl' | 'create' | 'transition' | 'delete'
   >;
 }
 
-/** Injected into coordinators; each invocation resolves only after its local work commits. */
+/**
+ * Injected into coordinators; each invocation resolves only after its local work commits, and a
+ * rejection means the attempt did not commit. Every `run()` opens its own adapter transaction per
+ * attempt: sharing the runner does not share a transaction, and nesting is unsupported.
+ */
 export interface CoreTransactionRunner {
   run<T>(work: (tx: CoreTransaction) => Promise<T>): Promise<T>;
 }
@@ -98,10 +139,21 @@ export class RepositoryCoreTransactionRunner implements CoreTransactionRunner {
         getTransitionBody(transition)(scoped, input as I),
       mintOperations: repositories.mintOperationRepository,
       mintQuotes: repositories.mintQuoteRepository,
+      meltOperations: repositories.meltOperationRepository,
+      meltQuotes: repositories.meltQuoteRepository,
+      mintSwapOperations: repositories.mintSwap.operationRepository,
+      batchMintOperations: repositories.batchMint.operationRepository,
       mintMetadata,
       keypairs: new RepositoryScopedKeypairs(repositories.keyRingRepository),
       proofs,
       outputs,
+      mintQuoteClaims: new RepositoryScopedMintQuoteClaims(
+        repositories.mintOperationRepository,
+        repositories.batchMint.operationRepository,
+      ),
+      receiveOperations: repositories.receiveOperationRepository,
+      paymentRequestReceiveOperations: repositories.paymentRequestReceiveOperationRepository,
+      paymentRequestReceiveAttempts: repositories.paymentRequestReceiveAttemptRepository,
       sendOperations: repositories.sendOperationRepository,
     });
     return scoped;

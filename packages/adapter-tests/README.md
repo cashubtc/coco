@@ -3,6 +3,10 @@
 This package exports reusable test helpers that verify whether a storage adapter
 conforms to the `Repositories` contract from `@cashu/coco-core`.
 
+Use matching releases of core and this package, and run the relevant suites against your actual
+backend before expanding your adapter's supported Coco version range. See the
+[repository compatibility policy](../core/README.md#repository-compatibility) for upgrade guarantees.
+
 ## Install
 
 ```bash
@@ -78,12 +82,18 @@ Transaction contract options:
 
 - `runRepositoryTransactionContract()` verifies transactional behavior across the
   repository set, including grouped keypair and high-water-mark writes.
-- `runKeypairAllocationContract()` exercises the real key-management gateway for purpose isolation, concurrency,
+- `runKeypairAllocationContract()` exercises real keypair allocation for purpose isolation, concurrency,
   transactional rollback, committed-key deletion behavior, exhaustion, and—when
   `createSharedRepositories` is supplied—coordination between independent roots sharing one
   physical store.
 - `allocateKeypairForTest(repositories, purpose)` generates a deterministic key through key management
   on an initialized adapter. It creates and disposes its Coco Session without starting background
   watchers; allocation logic remains in core's scoped command.
+- `openKeypairAllocatorForTest(repositories)` keeps that Coco Session open and returns `allocate` and
+  `dispose`. Open it before a test holds storage locks, because session startup also uses storage.
 - `runAuthSessionRepositoryContract()` verifies the NUT-21/22 auth session
   persistence contract.
+- `runKeysetRepositoryContract()` verifies immutable key storage, empty-key backfilling,
+  metadata replacement including `finalExpiry`, concurrent metadata/key writes, and transaction
+  rollback. Supply
+  `createSharedRepositories` to exercise independent roots sharing one physical store.

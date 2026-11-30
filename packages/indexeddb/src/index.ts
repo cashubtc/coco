@@ -17,11 +17,12 @@ import type {
   ReceiveOperationRepository,
   RepositoryTransactionScope,
   MintSwapPersistence,
+  BatchMintPersistence,
 } from '@cashu/coco-core/adapter';
 import { IdbDb, type IdbDbOptions } from './lib/db.ts';
 import { ensureSchema } from './lib/schema.ts';
 import { IdbMintRepository } from './repositories/MintRepository.ts';
-import { IdbKeysetRepository } from './repositories/KeysetRepository.ts';
+import { IdbKeysetRepository, ScopedIdbKeysetRepository } from './repositories/KeysetRepository.ts';
 import { IdbKeyRingRepository } from './repositories/KeyRingRepository.ts';
 import { IdbCounterRepository } from './repositories/CounterRepository.ts';
 import { IdbProofRepository } from './repositories/ProofRepository.ts';
@@ -39,10 +40,9 @@ import {
   IdbPaymentRequestReceiveOperationRepository,
 } from './repositories/PaymentRequestReceiveRepository.ts';
 import { IdbMintSwapOperationRepository } from './repositories/MintSwapOperationRepository.ts';
+import { IdbBatchMintOperationRepository } from './repositories/BatchMintOperationRepository.ts';
 
-export interface IndexedDbRepositoriesOptions extends IdbDbOptions {
-  mintSwap?: boolean;
-}
+export type IndexedDbRepositoriesOptions = IdbDbOptions;
 
 export class IndexedDbRepositories implements Repositories {
   readonly mintRepository: MintRepository;
@@ -61,14 +61,13 @@ export class IndexedDbRepositories implements Repositories {
   readonly receiveOperationRepository: ReceiveOperationRepository;
   readonly paymentRequestReceiveOperationRepository: PaymentRequestReceiveOperationRepository;
   readonly paymentRequestReceiveAttemptRepository: PaymentRequestReceiveAttemptRepository;
-  readonly mintSwap?: MintSwapPersistence;
+  readonly mintSwap: MintSwapPersistence;
+  readonly batchMint: BatchMintPersistence;
   readonly db: IdbDb;
-  private readonly mintSwapEnabled: boolean;
   private initialized = false;
 
   constructor(options: IndexedDbRepositoriesOptions) {
     this.db = new IdbDb(options);
-    this.mintSwapEnabled = options.mintSwap ?? false;
     this.mintRepository = new IdbMintRepository(this.db);
     this.keyRingRepository = new IdbKeyRingRepository(this.db);
     this.counterRepository = new IdbCounterRepository(this.db);
@@ -89,9 +88,8 @@ export class IndexedDbRepositories implements Repositories {
     this.paymentRequestReceiveAttemptRepository = new IdbPaymentRequestReceiveAttemptRepository(
       this.db,
     );
-    this.mintSwap = this.mintSwapEnabled
-      ? { operationRepository: new IdbMintSwapOperationRepository(this.db) }
-      : undefined;
+    this.mintSwap = { operationRepository: new IdbMintSwapOperationRepository(this.db) };
+    this.batchMint = { operationRepository: new IdbBatchMintOperationRepository(this.db) };
   }
 
   async init(): Promise<void> {
@@ -116,7 +114,7 @@ export class IndexedDbRepositories implements Repositories {
         mintRepository: new IdbMintRepository(scopedDb),
         keyRingRepository: new IdbKeyRingRepository(scopedDb),
         counterRepository: new IdbCounterRepository(scopedDb),
-        keysetRepository: new IdbKeysetRepository(scopedDb),
+        keysetRepository: new ScopedIdbKeysetRepository(scopedDb),
         proofRepository: new IdbProofRepository(scopedDb),
         meltQuoteRepository: new IdbMeltQuoteRepository(scopedDb),
         mintQuoteRepository: new IdbMintQuoteRepository(scopedDb),
@@ -133,9 +131,8 @@ export class IndexedDbRepositories implements Repositories {
         paymentRequestReceiveAttemptRepository: new IdbPaymentRequestReceiveAttemptRepository(
           scopedDb,
         ),
-        ...(this.mintSwapEnabled
-          ? { mintSwap: { operationRepository: new IdbMintSwapOperationRepository(scopedDb) } }
-          : {}),
+        mintSwap: { operationRepository: new IdbMintSwapOperationRepository(scopedDb) },
+        batchMint: { operationRepository: new IdbBatchMintOperationRepository(scopedDb) },
       };
       return fn(scopedRepositories);
     });
@@ -162,4 +159,5 @@ export {
   IdbPaymentRequestReceiveOperationRepository,
   IdbPaymentRequestReceiveAttemptRepository,
   IdbMintSwapOperationRepository,
+  IdbBatchMintOperationRepository,
 };
