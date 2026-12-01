@@ -44,9 +44,6 @@ export interface CocoConfig {
     mintOperationProcessor?: {
       disabled?: boolean;
       processIntervalMs?: number;
-      maxRetries?: number;
-      baseRetryDelayMs?: number;
-      initialEnqueueDelayMs?: number;
       autoClaimMintQuotes?: boolean;
       batchMintQuotes?: boolean;
     };

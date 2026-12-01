@@ -29,8 +29,9 @@ and still runs even with every owner omitted. Mint Swap automatic recovery retai
 
 For app-controlled mint claims, use `processors.mintOperationProcessor.autoClaimMintQuotes: false`
 and follow [Reusable quote claims](quote-operations.md#reusable-quote-claims). That reference owns
-the session-wide policy and required explicit reconciliation; disabling the processor entirely
-also removes its processing of explicitly requeued work.
+the session-wide policy and required explicit reconciliation. Disabling the processor omits
+automatic claims for the session; `ops.mint.refresh(id)` still reconciles a pending Mint Operation
+and can contact the mint.
 
 Startup scan options control whether a service discovers existing records when it starts:
 
@@ -45,10 +46,13 @@ and reconciliation path through quote/operation list and refresh/recovery APIs.
 
 For transport cadence, `subscriptions.slowPollingIntervalMs` controls backup polling while
 WebSocket is connected; `fastPollingIntervalMs` controls fallback polling after WebSocket failure.
-These are observation intervals, not payment deadlines. Mint processor options
-`processIntervalMs`, `initialEnqueueDelayMs`, `maxRetries`, and `baseRetryDelayMs` govern its queue
-and bounded network-error retries. They do not configure every service's retry policy. The melt
-settlement processor relies on later notifications or explicit refresh after transient failures.
+These are observation intervals, not payment deadlines. The Mint processor's `processIntervalMs`
+sets the window for collecting automatic claims into a batch. The Mint and Melt settlement
+processors have no retry queue: after a transient failure they rely on a later processing trigger
+or explicit refresh. A failed automatic Mint claim whose paid observation is unchanged stays pending
+until a later quote change, the next Session's startup discovery or `ops.mint.refresh(id)`.
+`requeuePaidMintQuotes()`, `mint-op:requeue` and the options `initialEnqueueDelayMs`, `maxRetries`
+and `baseRetryDelayMs` are removed.
 
 Use the installed `CocoConfig` declarations for supported options and the
 [Watchers and Processors guide](https://cashubtc.github.io/coco/pages/watchers-processors) and
@@ -69,8 +73,8 @@ It does not rerun startup discovery or operation recovery. Normal observations m
 canonical state and trigger enabled processors; already-started polling commits may finish.
 
 The old pause/resume APIs and events are removed. Migration loses coordinated background quieting:
-removing a background pause leaves enabled polling and work running. Keep app-owned foreground plugin sync, paid-quote
-requeueing and catch-up explicit; networking repair does not perform them. Teardown uses `dispose()`. If the app depended on resume's
+removing a background pause leaves enabled polling and work running. Keep app-owned foreground plugin sync and
+catch-up explicit; networking repair does not perform them. Teardown uses `dispose()`. If the app depended on resume's
 standalone Mint and Batch Mint recovery, call `ops.mint.recovery.run()` and
 `ops.mint.batch.recovery.run()` explicitly when needed. Final shutdown cannot be repaired or resumed.
 
