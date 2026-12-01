@@ -95,7 +95,6 @@ export interface CoreEvents {
     quoteId: string;
     quote: MeltQuote;
   };
-  'mint-op:requeue': { mintUrl: string; operationId: string; operation: MintOperation };
   'mint-op:executing': { mintUrl: string; operationId: string; operation: MintOperation };
   'mint-op:finalized': { mintUrl: string; operationId: string; operation: FinalizedMintOperation };
   'mint-op:failed': { mintUrl: string; operationId: string; operation: FailedMintOperation };

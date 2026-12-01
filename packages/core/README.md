@@ -342,7 +342,7 @@ This replaces the removed `pauseSubscriptions()` / `resumeSubscriptions()` APIs 
 There is no equivalent coordinated background quieting API: removing a background pause leaves
 enabled polling and work running. Owner configuration is fixed at initialization; `dispose()` is final shutdown. Import preparation
 and temporary background suspension require separate decisions. App-owned plugin synchronization,
-paid-quote requeueing and catch-up must remain explicit. Standalone Mint
+and catch-up must remain explicit. Standalone Mint
 and Batch Mint recovery formerly run by resume are now independent explicit calls to
 `ops.mint.recovery.run()` and `ops.mint.batch.recovery.run()` when needed. See the
 [foreground and transport migration guide](../docs/starting/subscriptions.md).
@@ -532,7 +532,6 @@ include:
 - `mint-quote:updated` → `{ mintUrl, method, quoteId, quote }`
 - `melt-quote:updated` → `{ mintUrl, method, quoteId, quote }`
 - `mint-op:pending` → `{ mintUrl, operationId, operation }`
-- `mint-op:requeue` → `{ mintUrl, operationId, operation }`
 - `mint-op:executing` → `{ mintUrl, operationId, operation }`
 - `mint-op:finalized` → `{ mintUrl, operationId, operation }`
 - `mint-op:failed` → `{ mintUrl, operationId, operation }`

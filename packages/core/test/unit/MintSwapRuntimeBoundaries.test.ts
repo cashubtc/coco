@@ -675,7 +675,7 @@ describe('Mint Swap real runtime boundaries', () => {
       destinationResponse,
     } = await setup({
       processors: {
-        mintOperationProcessor: { initialEnqueueDelayMs: 0 },
+        mintOperationProcessor: {},
         meltSettlementProcessor: {},
       },
     });
@@ -753,7 +753,7 @@ describe('Mint Swap real runtime boundaries', () => {
     const { manager, runtime, repo, setDestinationState, issuance, destinationResponse } =
       await setup({
         processors: {
-          mintOperationProcessor: { initialEnqueueDelayMs: 0, processIntervalMs: 20 },
+          mintOperationProcessor: { processIntervalMs: 20 },
         },
       });
     setDestinationState('UNPAID');
@@ -791,7 +791,7 @@ describe('Mint Swap real runtime boundaries', () => {
     const { manager, runtime, repo, setDestinationState, issuance, destinationResponse } =
       await setup({
         processors: {
-          mintOperationProcessor: { initialEnqueueDelayMs: 0, processIntervalMs: 20 },
+          mintOperationProcessor: { processIntervalMs: 20 },
         },
       });
     setDestinationState('UNPAID');
