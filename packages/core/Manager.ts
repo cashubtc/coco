@@ -73,7 +73,7 @@ import {
   HistoryApi,
   KeyRingApi,
   AuthApi,
-  OpsApi,
+  type OpsApi,
   SendOpsApi,
   ReceiveOpsApi,
   MeltOpsApi,
@@ -1173,7 +1173,7 @@ export class Manager {
       this.eventBus,
       this.mintSwapDisposal.signal,
     );
-    const ops = new OpsApi(send, receive, mintOps, melt, mintSwap);
+    const ops: OpsApi = { send, receive, mint: mintOps, melt, mintSwap };
     const quotes = new QuoteApi(this.quoteLifecycle);
     const auth = new AuthApi(this.authService);
     const paymentRequests = new PaymentRequestsApi(

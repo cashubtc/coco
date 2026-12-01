@@ -11,5 +11,5 @@ export * from './MintOpsApi.ts';
 export * from './BatchMintOpsApi.ts';
 export * from './MintSwapOpsApi.ts';
 export * from './QuoteApi.ts';
-export * from './OpsApi.ts';
+export type { OpsApi } from './OpsApi.ts';
 export * from './PaymentRequestsApi.ts';
