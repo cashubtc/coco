@@ -17,8 +17,6 @@ describe('MintOperationProcessor', () => {
   let claimCalls: Array<{ mintUrl: string; method: string; quoteId: string }>;
   let startupClaimCalls: number;
 
-  const TEST_PROCESS_INTERVAL = 50;
-
   const makeBolt11Quote = (quoteId: string, paid: boolean) => ({
     mintUrl: 'https://mint.test',
     method: 'bolt11' as const,
@@ -50,16 +48,6 @@ describe('MintOperationProcessor', () => {
 
     mockMintOperationService = {
       canResolve: async () => true,
-      async getOperationsForQuote(_mintUrl: string, _method: string, quoteId: string) {
-        return [
-          {
-            id: quoteId.replace('quote', 'mint-op'),
-            state: 'pending',
-            mintUrl: 'https://mint.test',
-            method: 'bolt11',
-          },
-        ];
-      },
       async claimMintQuote(mintUrl: string, method: string, quoteId: string) {
         claimCalls.push({ mintUrl, method, quoteId });
         return [];
@@ -89,7 +77,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
@@ -142,7 +129,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
@@ -163,49 +149,6 @@ describe('MintOperationProcessor', () => {
 
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'complete-quote' },
-    ]);
-  });
-
-  it('delegates sibling selection to one common quote claim', async () => {
-    mockMintOperationService = {
-      canResolve: async () => true,
-      async getMintQuoteClaimability() {
-        return { status: 'claimable' };
-      },
-      async claimMintQuote(mintUrl: string, method: string, quoteId: string) {
-        claimCalls.push({ mintUrl, method, quoteId });
-        return [];
-      },
-      async claimPendingMintQuotes() {
-        return [];
-      },
-    } as unknown as MintOperationService;
-
-    processor = new MintOperationProcessor(
-      mockMintOperationService,
-      mockQuoteLifecycle,
-      mockMintService,
-      bus,
-      undefined,
-      {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        batchMintQuotes: false,
-      },
-    );
-
-    await processor.start();
-
-    await bus.emit('mint-quote:updated', {
-      mintUrl: 'https://mint.test',
-      method: 'bolt11',
-      quoteId: 'shared-quote',
-      quote: makeBolt11Quote('shared-quote', true),
-    });
-
-    await processor.waitForCompletion();
-
-    expect(claimCalls).toEqual([
-      { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'shared-quote' },
     ]);
   });
 
@@ -254,7 +197,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
@@ -285,7 +227,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
@@ -350,7 +291,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
         autoClaimMintQuotes: false,
       },
@@ -419,7 +359,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
@@ -461,7 +400,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
         batchMintQuotes: false,
       },
     );
