@@ -4,44 +4,62 @@ description: Turn a Coco design conversation into a GitHub issue proposal for te
 disable-model-invocation: true
 ---
 
-# Coco spec proposals
+## Process
 
-Synthesize the design already discussed with the contributor. A grilling session is one possible
-input. Carry unresolved design choices into the proposal as questions for the team.
+1. Synthesize the current conversation into a proposal for teammates who missed it. Check the
+   current behavior in the repo and follow [Coco's domain routing](../../../docs/agents/domain.md)
+   for glossary terms and relevant ADRs. Carry unresolved design choices into the reviewer questions.
+2. Sketch how the proposed behavior could be tested. Prefer the highest existing public interface
+   that exposes the outcome. If a new test boundary is needed, explain the gap it fills.
+3. Draft the title and issue body using the template below. Show both to the contributor for
+   [review](../../../CONTRIBUTING.md#ai-assisted-contributions), including the proposed testing
+   decisions. A draft-only request ends here. Once the contributor approves publication, create
+   the issue in `cashubtc/coco` with `needs-triage` and return its URL. Follow the
+   [issue tracker conventions](../../../docs/agents/issue-tracker.md) and
+   [triage labels](../../../docs/agents/triage-labels.md).
 
-## Draft the issue
+<spec-template>
 
-Follow [Coco's domain routing](../../../docs/agents/domain.md) for the affected area. Check claims
-about current behavior against the code. Cite relevant ADRs and call out any decision the proposal
-would reopen.
+## Problem Statement
 
-Write a descriptive title and a body that someone who missed the conversation can review. Use these
-sections where they add information:
+The problem that the user is facing, from the user's perspective.
 
-- **Problem.** Who encounters it, what happens today, and why is a change worthwhile?
-- **Proposed design.** Describe the recommended behavior and its rationale. Include alternatives
-  actually discussed, their trade-offs, and any agreed scope boundaries. Identify suggestions
-  that still need team agreement, including proposed glossary terms or ADR changes.
-- **User stories.** Keep the stories or concrete scenarios that demonstrate distinct user needs.
-  Include an edge case when it helps reviewers distinguish between design choices.
-- **Acceptance and testing.** State observable outcomes. Mention an existing public interface or
-  test when it helps reviewers judge feasibility.
-- **Questions for reviewers.** Ask specific questions whose answers could change the design. Give
-  the current preference and reasoning when the conversation established one.
+## Solution
 
-## Publish for discussion
+Describe the proposed solution from the user's perspective and why the contributor recommends it.
 
-Show the complete title and body to the contributor for review under the
-[AI-assisted contribution policy](../../../CONTRIBUTING.md#ai-assisted-contributions). For a
-draft-only request, finish with the draft. Once the contributor approves publication of the
-reviewed text, follow the [issue tracker conventions](../../../docs/agents/issue-tracker.md).
-Create the issue in `cashubtc/coco` with the `needs-triage`
-[label](../../../docs/agents/triage-labels.md) and return its URL. Pass the approved Markdown to
-`gh issue create` via `--body-file` to preserve its formatting.
+## User Stories
 
-## Incorporate team feedback
+Include the stories or concrete scenarios that show distinct user needs. For each, identify
+who needs the behavior, what they want to do, and why it matters.
 
-When asked to revise a published proposal, read the issue and its comments. Update the same issue
-body with the accepted design, a brief account of what changed and why, and any remaining open
-questions. Show the proposed edit for review before publishing it. Apply `ready-for-agent` only
-when a maintainer confirms the design is settled and the work is fully specified for an agent.
+## Implementation Decisions
+
+Identify the proposed decisions that affect a contract, interface, schema, or interaction.
+Explain alternatives discussed and their trade-offs. Distinguish existing constraints from
+recommendations awaiting team agreement. If a prototype captured a decision more precisely than
+prose, include just that part and identify its origin.
+
+## Testing Decisions
+
+Name the observable outcomes, where they can be tested, and any relevant existing tests that
+demonstrate the approach.
+
+## Out of Scope
+
+Record the boundaries agreed during grooming.
+
+## Questions for Reviewers
+
+Ask about open choices whose answers could change the design. Include the current preference and
+reasoning when the discussion established one. Omit this section when the discussion left no open
+questions.
+
+</spec-template>
+
+## Revising a published proposal
+
+When asked to incorporate feedback, read the issue and its comments. Draft an update to the same
+body that records what the team accepted, what changed and why, and which questions remain open.
+Publish the edit after contributor review and approval. Apply `ready-for-agent` only when a
+maintainer confirms the design is settled and the work is fully specified for an agent.
