@@ -52,8 +52,11 @@ const manager = await initializeCocoWithRestore(
 ```
 
 Pass an `AbortSignal` to cancel between keysets. Restore commits each keyset independently; if
-initialization fails, `CocoRestoreInitializationError.restoreReports` contains completed and failed
-keyset outcomes, and completed work remains persisted. Restore's discovery gap limit still applies,
+initialization fails or is cancelled, `CocoRestoreInitializationError.restoreReports` contains
+completed and failed keyset outcomes, including those of the mint in progress, and completed work
+remains persisted. An already-aborted signal adds no mint. Plugins are registered only after
+Restore succeeds, so a failed or cancelled Restore never runs their lifecycle hooks.
+`onKeysetProgress` receives a copy of each result. Restore's discovery gap limit still applies,
 so success does not prove that every historical output or every previously used mint was found.
 Ordinary `initializeCoco` startup behavior is unchanged.
 

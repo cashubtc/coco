@@ -45,11 +45,31 @@ export interface WalletRestoreSignal {
   readonly reason?: unknown;
 }
 
-function throwIfRestoreAborted(signal?: WalletRestoreSignal): void {
+/**
+ * Thrown when a restore signal is aborted. `report` holds the keysets this mint finished before
+ * cancellation; their commits remain persisted. It is empty if cancellation preceded the mint.
+ */
+export class WalletRestoreAbortedError extends Error {
+  constructor(
+    readonly report: WalletRestoreReport,
+    reason?: unknown,
+  ) {
+    super('Restore was aborted', { cause: reason });
+    this.name = 'AbortError';
+  }
+}
+
+function throwIfRestoreAborted(report: WalletRestoreReport, signal?: WalletRestoreSignal): void {
   if (!signal?.aborted) return;
-  const error = new Error('Restore was aborted', { cause: signal.reason });
-  error.name = 'AbortError';
-  throw error;
+  throw new WalletRestoreAbortedError(copyRestoreReport(report), signal.reason);
+}
+
+function copyKeysetResult(result: WalletRestoreKeysetResult): WalletRestoreKeysetResult {
+  return { ...result };
+}
+
+function copyRestoreReport(report: WalletRestoreReport): WalletRestoreReport {
+  return { mintUrl: report.mintUrl, keysets: report.keysets.map(copyKeysetResult) };
 }
 
 export interface WalletSweepOptions {
@@ -108,15 +128,21 @@ export class WalletApi {
 
   /**
    * Restore a mint and retain each independently committed keyset outcome.
-   * Cancellation is checked between keysets; completed keysets remain committed.
+   * Cancellation is checked before the mint is added and between keysets; completed keysets
+   * remain committed.
+   * @throws {WalletRestoreAbortedError} When `signal` is aborted; carries the partial report.
    */
   async restoreWithReport(
     mintUrl: string,
     options?: WalletRestoreOptions & {
       signal?: WalletRestoreSignal;
+      /** Receives a copy of each keyset result; changing it does not affect the report. */
       onKeysetProgress?: (result: WalletRestoreKeysetResult) => void;
     },
   ): Promise<WalletRestoreReport> {
+    const report: WalletRestoreReport = { mintUrl, keysets: [] };
+    // Do not add or trust the mint for a cancelled restore.
+    throwIfRestoreAborted(report, options?.signal);
     this.logger?.info('Starting restore', { mintUrl });
     const mint = await this.mintService.addMintByUrl(mintUrl, { trusted: true });
     this.logger?.debug('Mint fetched for restore', {
@@ -124,9 +150,8 @@ export class WalletApi {
       keysetCount: mint.keysets.length,
     });
     const unitFilter = this.getUnitFilter(options?.units);
-    const report: WalletRestoreReport = { mintUrl, keysets: [] };
     for (const { keyset, unit } of this.getUnitScopedKeysets(mint.keysets, unitFilter)) {
-      throwIfRestoreAborted(options?.signal);
+      throwIfRestoreAborted(report, options?.signal);
       let result: WalletRestoreKeysetResult;
       try {
         const wallet = await this.walletService.getWallet(mintUrl, unit);
@@ -138,7 +163,7 @@ export class WalletApi {
           status: 'restored',
         };
       } catch (error) {
-        if (options?.signal?.aborted) throwIfRestoreAborted(options.signal);
+        throwIfRestoreAborted(report, options?.signal);
         result = {
           mintUrl,
           keysetId: keyset.id,
@@ -155,9 +180,13 @@ export class WalletApi {
       }
       report.keysets.push(result);
       try {
-        options?.onKeysetProgress?.(result);
+        options?.onKeysetProgress?.(copyKeysetResult(result));
       } catch (error) {
-        this.logger?.warn('Restore progress callback failed', { mintUrl, keysetId: keyset.id, error });
+        this.logger?.warn('Restore progress callback failed', {
+          mintUrl,
+          keysetId: keyset.id,
+          error,
+        });
       }
     }
     if (report.keysets.some(({ status }) => status === 'failed')) {

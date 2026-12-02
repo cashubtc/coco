@@ -85,13 +85,15 @@ import {
 } from './api';
 import { PluginHost } from './plugins/PluginHost.ts';
 import type { MintMethodQuoteSnapshot } from './operations/mint';
-import type {
-  WalletRestoreKeysetResult,
-  WalletRestoreOptions,
-  WalletRestoreReport,
-  WalletRestoreSignal,
+import {
+  WalletRestoreAbortedError,
+  type WalletRestoreKeysetResult,
+  type WalletRestoreOptions,
+  type WalletRestoreReport,
+  type WalletRestoreSignal,
 } from './api/WalletApi.ts';
 import type { Plugin, PluginExtensions, ServiceMap } from './plugin.ts';
+import { DuplicatePluginRegistrationError } from './plugins/types.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
 import {
   getMintQuoteAmount,
@@ -244,6 +246,14 @@ function throwIfRestoreAborted(signal?: WalletRestoreSignal): void {
   throw error;
 }
 
+function assertUniquePlugins(plugins: Plugin[] | undefined): void {
+  const seen = new Set<Plugin>();
+  for (const plugin of plugins ?? []) {
+    if (seen.has(plugin)) throw new DuplicatePluginRegistrationError(plugin.name);
+    seen.add(plugin);
+  }
+}
+
 /**
  * Reports a failed Coco initialization call and whether its partially initialized Manager was
  * disposed successfully.
@@ -372,7 +382,8 @@ export class Manager {
       onKeysetProgress?: (result: WalletRestoreKeysetResult) => void;
     },
   ): Promise<Manager> {
-    if (!options.mints.length) throw new TypeError('At least one mint must be selected for restore');
+    if (!options.mints.length)
+      throw new TypeError('At least one mint must be selected for restore');
     return Manager.createSession(config, options);
   }
 
@@ -385,24 +396,35 @@ export class Manager {
     },
   ): Promise<Manager> {
     validateMintSwapProcessorConfiguration(config.processors?.mintSwapOperationProcessor);
+    if (restoreOptions) assertUniquePlugins(config.plugins);
     await config.repo.init();
-    const coco = new Manager(config);
+    // Restore-first startup registers plugins only after Restore succeeds, so a failed or
+    // cancelled Restore never disposes a plugin that was not initialized.
+    const coco = new Manager(restoreOptions ? { ...config, plugins: undefined } : config);
     const restoreReports: WalletRestoreReport[] = [];
     try {
       if (restoreOptions) {
         for (const selection of restoreOptions.mints) {
           throwIfRestoreAborted(restoreOptions.signal);
-          const report = await coco.wallet.restoreWithReport(selection.mintUrl, {
-            units: selection.units,
-            signal: restoreOptions.signal,
-            onKeysetProgress: restoreOptions.onKeysetProgress,
-          });
+          let report: WalletRestoreReport;
+          try {
+            report = await coco.wallet.restoreWithReport(selection.mintUrl, {
+              units: selection.units,
+              signal: restoreOptions.signal,
+              onKeysetProgress: restoreOptions.onKeysetProgress,
+            });
+          } catch (error) {
+            // Keep the keysets this mint committed before cancellation.
+            if (error instanceof WalletRestoreAbortedError) restoreReports.push(error.report);
+            throw error;
+          }
           restoreReports.push(report);
           if (report.keysets.some(({ status }) => status === 'failed')) {
             throw new Error(`Restore failed for mint ${selection.mintUrl}`);
           }
         }
         throwIfRestoreAborted(restoreOptions.signal);
+        for (const plugin of config.plugins ?? []) coco.use(plugin);
       }
       await coco.initialize();
       return coco;
