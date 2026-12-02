@@ -1,75 +1,47 @@
 ---
-name: to-spec
-description: "Turn the current conversation into a spec and publish it to the project issue tracker: no interview, just synthesis of what you've already discussed."
+name: coco-to-spec
+description: Turn a Coco design conversation into a GitHub issue proposal for team review.
 disable-model-invocation: true
 ---
 
-This skill takes the current conversation context and codebase understanding and produces a spec. Do NOT interview the user; just synthesize what you already know.
+# Coco spec proposals
 
-The issue tracker and triage label vocabulary should have been provided to you. If not, tell the user to run `/setup-matt-pocock-skills`.
+Synthesize the design already discussed with the contributor. A grilling session is one possible
+input. Carry unresolved design choices into the proposal as questions for the team.
 
-## Process
+## Draft the issue
 
-1. Explore the repo to understand the current state of the codebase, if you haven't already. Use the project's domain glossary vocabulary throughout the spec, and respect any ADRs in the area you're touching.
+Follow [Coco's domain routing](../../../docs/agents/domain.md) for the affected area. Check claims
+about current behavior against the code. Cite relevant ADRs and call out any decision the proposal
+would reopen.
 
-2. Sketch out the seams at which you're going to test the feature. Existing seams should be preferred to new ones. Use the highest seam possible. If new seams are needed, propose them at the highest point you can. The fewer seams across the codebase, the better - the ideal number is one.
+Write a descriptive title and a body that someone who missed the conversation can review. Use these
+sections where they add information:
 
-Check with the user that these seams match their expectations.
+- **Problem.** Who encounters it, what happens today, and why is a change worthwhile?
+- **Proposed design.** Describe the recommended behavior and its rationale. Include alternatives
+  actually discussed, their trade-offs, and any agreed scope boundaries. Identify suggestions
+  that still need team agreement, including proposed glossary terms or ADR changes.
+- **User stories.** Keep the stories or concrete scenarios that demonstrate distinct user needs.
+  Include an edge case when it helps reviewers distinguish between design choices.
+- **Acceptance and testing.** State observable outcomes. Mention an existing public interface or
+  test when it helps reviewers judge feasibility.
+- **Questions for reviewers.** Ask specific questions whose answers could change the design. Give
+  the current preference and reasoning when the conversation established one.
 
-3. Write the spec using the template below, then publish it to the project issue tracker. Apply the `ready-for-agent` triage label - no need for additional triage.
+## Publish for discussion
 
-<spec-template>
+Show the complete title and body to the contributor for review under the
+[AI-assisted contribution policy](../../../CONTRIBUTING.md#ai-assisted-contributions). For a
+draft-only request, finish with the draft. Once the contributor approves publication of the
+reviewed text, follow the [issue tracker conventions](../../../docs/agents/issue-tracker.md).
+Create the issue in `cashubtc/coco` with the `needs-triage`
+[label](../../../docs/agents/triage-labels.md) and return its URL. Pass the approved Markdown to
+`gh issue create` via `--body-file` to preserve its formatting.
 
-## Problem Statement
+## Incorporate team feedback
 
-The problem that the user is facing, from the user's perspective.
-
-## Solution
-
-The solution to the problem, from the user's perspective.
-
-## User Stories
-
-A LONG, numbered list of user stories. Each user story should be in the format of:
-
-1. As an <actor>, I want a <feature>, so that <benefit>
-
-<user-story-example>
-1. As a mobile bank customer, I want to see balance on my accounts, so that I can make better informed decisions about my spending
-</user-story-example>
-
-This list of user stories should be extremely extensive and cover all aspects of the feature.
-
-## Implementation Decisions
-
-A list of implementation decisions that were made. This can include:
-
-- The modules that will be built/modified
-- The interfaces of those modules that will be modified
-- Technical clarifications from the developer
-- Architectural decisions
-- Schema changes
-- API contracts
-- Specific interactions
-
-Do NOT include specific file paths or code snippets. They may end up being outdated very quickly.
-
-Exception: if a prototype produced a snippet that encodes a decision more precisely than prose can (state machine, reducer, schema, type shape), inline it within the relevant decision and note briefly that it came from a prototype. Trim to the decision-rich parts, not a working demo, just the important bits.
-
-## Testing Decisions
-
-A list of testing decisions that were made. Include:
-
-- A description of what makes a good test (only test external behavior, not implementation details)
-- Which modules will be tested
-- Prior art for the tests (i.e. similar types of tests in the codebase)
-
-## Out of Scope
-
-A description of the things that are out of scope for this spec.
-
-## Further Notes
-
-Any further notes about the feature.
-
-</spec-template>
+When asked to revise a published proposal, read the issue and its comments. Update the same issue
+body with the accepted design, a brief account of what changed and why, and any remaining open
+questions. Show the proposed edit for review before publishing it. Apply `ready-for-agent` only
+when a maintainer confirms the design is settled and the work is fully specified for an agent.
