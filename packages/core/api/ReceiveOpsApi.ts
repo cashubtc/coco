@@ -5,6 +5,7 @@ import type {
   ReceiveOperation,
 } from '../operations/receive/ReceiveOperation';
 import type { ReceiveOperationService } from '../operations/receive/ReceiveOperationService';
+import { assertPreparedForExecute } from '../operations/ExecuteCommand.ts';
 import { OperationNotFoundError, OperationStateError } from '../models/Error.ts';
 
 export interface PrepareReceiveInput {
@@ -66,17 +67,7 @@ export class ReceiveOpsApi {
    */
   async execute(operationOrId: ReceiveOperation | string): Promise<FinalizedReceiveOperation> {
     const operation = await this.resolveOperation(operationOrId);
-    if (operation.state !== 'prepared') {
-      throw new OperationStateError(
-        {
-          operationType: 'receive',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot execute operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
+    assertPreparedForExecute('receive', operation);
 
     return this.receiveOperationService.execute(operation);
   }

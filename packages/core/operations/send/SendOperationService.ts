@@ -81,6 +81,18 @@ import type { SendOperationQueries } from './SendOperationQueries.ts';
 import type { SendRemote, SendRemoteSession } from './SendRemote.ts';
 import { canCompleteWithInput } from './SendValidation.ts';
 
+function sendExecuteStateError(operation: SendOperation): OperationStateError {
+  return new OperationStateError(
+    {
+      operationType: 'send',
+      operationId: operation.id,
+      state: operation.state,
+      expectedStates: ['prepared'],
+    },
+    `Cannot execute Send operation in state ${operation.state}`,
+  );
+}
+
 /** Informational observation target; applying evidence always rechecks the persisted Send. */
 export interface SendProofObservationTarget {
   operationId: string;
@@ -345,15 +357,7 @@ export class SendOperationService {
       );
     }
     if (current.state !== 'prepared' && !(current.state === 'pending' && !current.needsSwap)) {
-      throw new OperationStateError(
-        {
-          operationType: 'send',
-          operationId: operation.id,
-          state: current.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot execute Send operation in state ${current.state}`,
-      );
+      throw sendExecuteStateError(current);
     }
     return current.needsSwap
       ? this.executePreparedSwap(current.id, options)
@@ -372,15 +376,7 @@ export class SendOperationService {
         throw new OperationNotFoundError('send', operationId);
       }
       if (current.state !== 'prepared') {
-        throw new OperationStateError(
-          {
-            operationType: 'send',
-            operationId,
-            state: current.state,
-            expectedStates: ['prepared'],
-          },
-          `Cannot execute Send operation in state ${current.state}`,
-        );
+        throw sendExecuteStateError(current);
       }
 
       outcome = await this.executeSwap(current, options);

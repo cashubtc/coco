@@ -58,6 +58,18 @@ export interface ClaimMintQuoteOptions {
 
 const mintExecuteAndFinalizeStates = ['pending', 'executing', 'finalized', 'failed'] as const;
 
+function mintExecuteStateError(operation: MintOperation): OperationStateError {
+  return new OperationStateError(
+    {
+      operationType: 'mint',
+      operationId: operation.id,
+      state: operation.state,
+      expectedStates: mintExecuteAndFinalizeStates,
+    },
+    `Cannot execute operation ${operation.id}: expected state 'pending' but found '${operation.state}'`,
+  );
+}
+
 /**
  * MintOperationService orchestrates mint quote redemption as a crash-safe saga.
  */
@@ -244,15 +256,7 @@ export class MintOperationService {
       }
 
       if (operation.state !== 'pending') {
-        throw new OperationStateError(
-          {
-            operationType: 'mint',
-            operationId,
-            state: operation.state,
-            expectedStates: mintExecuteAndFinalizeStates,
-          },
-          `Cannot execute operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
-        );
+        throw mintExecuteStateError(operation);
       }
 
       const quote = await this.dependencies.quoteLifecycle.getMintQuote(
@@ -279,15 +283,7 @@ export class MintOperationService {
         throw new OperationNotFoundError('mint', operationId);
       }
       if (operation.state !== 'pending') {
-        throw new OperationStateError(
-          {
-            operationType: 'mint',
-            operationId,
-            state: operation.state,
-            expectedStates: mintExecuteAndFinalizeStates,
-          },
-          `Cannot execute operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
-        );
+        throw mintExecuteStateError(operation);
       }
       if (!(await this.dependencies.mintService.isTrustedMint(operation.mintUrl))) {
         throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);

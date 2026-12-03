@@ -6,7 +6,8 @@ import type {
 } from '@core/operations/melt';
 import type { MeltMethod, MeltOperationService } from '@core/operations/melt';
 import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
-import { OperationNotFoundError, OperationStateError } from '../models/Error.ts';
+import { assertPreparedForExecute } from '../operations/ExecuteCommand.ts';
+import { OperationNotFoundError } from '../models/Error.ts';
 import type { MeltQuoteRef, QuoteIdentity } from '../models/QuoteIdentity.ts';
 
 /** Melt methods supported by the default `Manager` wiring. */
@@ -82,17 +83,7 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
     operationOrId: MeltOperation | string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const operation = await this.resolveOperation(operationOrId);
-    if (operation.state !== 'prepared') {
-      throw new OperationStateError(
-        {
-          operationType: 'melt',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot execute operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
+    assertPreparedForExecute('melt', operation);
 
     return this.meltOperationService.execute(operation.id);
   }

@@ -14,7 +14,6 @@ import type { Logger } from '@core/logging/Logger.ts';
 import {
   MintOperationError,
   OperationNotFoundError,
-  OperationStateError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
@@ -31,6 +30,7 @@ import {
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '@core/utils.ts';
+import { assertPreparedForExecute } from '../ExecuteCommand.ts';
 import { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import {
@@ -190,16 +190,7 @@ export class ReceiveOperationService {
     return this.locked(id, async (publications) => {
       const current = await this.require(id);
       if (current.state === 'finalized') return current;
-      if (current.state !== 'prepared')
-        throw new OperationStateError(
-          {
-            operationType: 'receive',
-            operationId: id,
-            state: current.state,
-            expectedStates: ['prepared'],
-          },
-          `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
-        );
+      assertPreparedForExecute('receive', current);
       // Metadata loading can fail without turning a never-submitted operation into executing.
       const remote = await this.openRemote(current);
       const executingInput = {

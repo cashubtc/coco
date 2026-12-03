@@ -13,7 +13,8 @@ import type {
 } from '../operations/send/SendOperationService';
 import { parseUnitAmount, type UnitAmountLike } from '../amounts.ts';
 import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
-import { OperationNotFoundError, OperationStateError } from '../models/Error.ts';
+import { assertPreparedForExecute } from '../operations/ExecuteCommand.ts';
+import { OperationNotFoundError } from '../models/Error.ts';
 
 type NonDefaultSendMethod = Exclude<SendMethod, 'default'>;
 
@@ -99,17 +100,7 @@ export class SendOpsApi {
     options?: ExecuteSendOptions,
   ): Promise<{ operation: PendingSendOperation; token: Token }> {
     const operation = await this.resolveOperation(operationOrId);
-    if (operation.state !== 'prepared') {
-      throw new OperationStateError(
-        {
-          operationType: 'send',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot execute operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
+    assertPreparedForExecute('send', operation);
 
     return this.sendOperationService.execute(operation, options);
   }

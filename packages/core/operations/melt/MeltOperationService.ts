@@ -59,6 +59,8 @@ import {
 import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
+const meltFinalizeStates = ['pending', 'executing', 'finalized'] as const;
+
 type MeltOperationQueries = Pick<
   MeltOperationRepository,
   'getById' | 'getByQuoteId' | 'getByMintUrl' | 'getByState' | 'getPending'
@@ -361,7 +363,7 @@ export class MeltOperationService {
             operationType: 'melt',
             operationId,
             state: current.state,
-            expectedStates: ['pending', 'executing', 'finalized'],
+            expectedStates: meltFinalizeStates,
           },
           `Cannot finalize operation in state ${current.state}`,
         );
@@ -380,7 +382,7 @@ export class MeltOperationService {
             operationType: 'melt',
             operationId,
             state: current.state,
-            expectedStates: ['pending', 'executing', 'finalized'],
+            expectedStates: meltFinalizeStates,
             quoteState: quote.state,
           },
           `Cannot finalize operation from quote state ${quote.state}`,
