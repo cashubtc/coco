@@ -1,3 +1,4 @@
+import type { SendMethod } from '../operations/send/SendMethodHandler.ts';
 import type { KeypairPurpose } from './Keypair.ts';
 
 export { HttpResponseError, MintOperationError, NetworkError } from '@cashu/cashu-ts';
@@ -163,6 +164,8 @@ export interface OperationStateErrorDetails {
   expectedStates: readonly string[];
   /** Set when the Melt Quote's state, not the Operation's own state, blocks the command. */
   quoteState?: string;
+  /** Set when a pending Send cannot be reclaimed because its method does not support reclaim. */
+  unsupportedSendMethod?: SendMethod;
 }
 
 /**
@@ -178,6 +181,7 @@ export class OperationStateError extends Error {
   readonly state: string;
   readonly expectedStates: readonly string[];
   readonly quoteState?: string;
+  readonly unsupportedSendMethod?: SendMethod;
 
   constructor(details: OperationStateErrorDetails, message: string) {
     super(message);
@@ -187,6 +191,7 @@ export class OperationStateError extends Error {
     this.state = details.state;
     this.expectedStates = [...details.expectedStates];
     this.quoteState = details.quoteState;
+    this.unsupportedSendMethod = details.unsupportedSendMethod;
   }
 }
 

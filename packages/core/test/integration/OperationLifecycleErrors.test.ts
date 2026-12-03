@@ -7,7 +7,9 @@ import {
   OperationStateError,
   PaymentRequestError,
   type Manager,
+  type OperationStateErrorDetails,
 } from '../../index.ts';
+import type { Plugin, ServiceMap } from '../../plugin.ts';
 import { testMintInfo, testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
 
 const mintUrl = process.env.MINT_URL ?? 'http://localhost:3338';
@@ -15,11 +17,12 @@ const unit = process.env.CUSTOM_UNIT ?? 'sat';
 const sessions: Manager[] = [];
 const originalFetch = globalThis.fetch;
 
-async function session() {
+async function session(plugins: Plugin[] = []) {
   const repo = new MemoryRepositories();
   const seed = crypto.getRandomValues(new Uint8Array(64));
   const coco = await initializeCoco({
     repo,
+    plugins,
     seedGetter: async () => seed,
     watchers: {
       mintOperationWatcher: { disabled: true },
@@ -146,13 +149,7 @@ function answerMeltQuoteChecks(
 /** Asserts a typed state rejection that names what was observed and what the command accepts. */
 async function expectStateRejection(
   command: Promise<unknown>,
-  details: {
-    operationType: 'mint' | 'melt' | 'send' | 'receive';
-    operationId: string;
-    state: string;
-    expectedStates: string[];
-    quoteState?: string;
-  },
+  details: OperationStateErrorDetails,
 ) {
   await expect(command).rejects.toBeInstanceOf(OperationStateError);
   await expect(command).rejects.toMatchObject(details);
@@ -278,7 +275,8 @@ describe('Operation lifecycle errors', () => {
       operationType: 'send',
       operationId: locked.id,
       state: 'pending',
-      expectedStates: ['prepared'],
+      expectedStates: ['pending'],
+      unsupportedSendMethod: 'p2pk',
     });
     expect((await payer.ops.send.get(locked.id))?.state).toBe('pending');
   }, 30000);
@@ -360,6 +358,43 @@ describe('Operation lifecycle errors', () => {
     expect((await coco.ops.mint.get(operationId))?.state).toBe('init');
   });
 
+  it('distinguishes a missing quote ID from a wrong state when preparing a legacy Melt', async () => {
+    let melt!: ServiceMap['meltOperationService'];
+    const { repo } = await session([
+      {
+        name: 'legacy-melt-prepare',
+        required: ['meltOperationService'],
+        onReady: ({ services }) => {
+          melt = services.meltOperationService;
+        },
+      },
+    ]);
+    const id = 'unbound-melt';
+    const now = Date.now();
+    await repo.meltOperationRepository.create({
+      id,
+      mintUrl,
+      unit,
+      state: 'init',
+      method: 'bolt11',
+      methodData: { invoice: 'invoice' },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await expect(melt.prepare(id)).rejects.toMatchObject({
+      name: 'Error',
+      message: `Cannot prepare Melt Operation ${id}: missing quote ID`,
+    });
+
+    const { operationId } = await storePendingMelt(repo);
+    await expectStateRejection(melt.prepare(operationId), {
+      operationType: 'melt',
+      operationId,
+      state: 'pending',
+      expectedStates: ['init'],
+    });
+  });
+
   it.each(['PENDING', 'PAID'] as const)(
     'reports quoteState and retains Melt-owned proofs when reclaim observes %s',
     async (quoteState) => {
@@ -371,7 +406,7 @@ describe('Operation lifecycle errors', () => {
         operationType: 'melt',
         operationId: melt.operationId,
         state: 'pending',
-        expectedStates: ['prepared', 'pending'],
+        expectedStates: ['pending'],
         quoteState,
       });
       expect((await coco.ops.melt.get(melt.operationId))?.state).toBe('pending');

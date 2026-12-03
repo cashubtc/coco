@@ -645,12 +645,14 @@ export class SendOperationService {
     if (!operation) throw new OperationNotFoundError('send', operationId);
     const handler = this.handlerProvider.get(operation.method);
     if (operation.state !== 'prepared' && !handler.canReclaim) {
+      const blockedByMethod = operation.state === 'pending';
       throw new OperationStateError(
         {
           operationType: 'send',
           operationId,
           state: operation.state,
-          expectedStates: ['prepared'],
+          expectedStates: blockedByMethod ? ['pending'] : ['prepared'],
+          unsupportedSendMethod: blockedByMethod ? operation.method : undefined,
         },
         `P2PK Send Operation in ${operation.state} state can not be rolled back.`,
       );

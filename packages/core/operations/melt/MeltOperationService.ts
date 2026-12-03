@@ -160,7 +160,7 @@ export class MeltOperationService {
   async prepare(operationId: string): Promise<PreparedMeltOperation> {
     await this.assertCanPay(operationId);
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'init' || !operation.quoteId) {
+    if (operation.state !== 'init') {
       throw new OperationStateError(
         {
           operationType: 'melt',
@@ -168,8 +168,11 @@ export class MeltOperationService {
           state: operation.state,
           expectedStates: ['init'],
         },
-        `Cannot prepare operation ${operationId}: expected quote-bound state 'init' but found '${operation.state}'`,
+        `Cannot prepare operation ${operationId}: expected state 'init' but found '${operation.state}'`,
       );
+    }
+    if (!operation.quoteId) {
+      throw new Error(`Cannot prepare Melt Operation ${operationId}: missing quote ID`);
     }
     const quote = await this.dependencies.quoteLifecycle.requireMeltQuoteRefForPrepare({
       mintUrl: operation.mintUrl,
@@ -411,7 +414,7 @@ export class MeltOperationService {
             operationType: 'melt',
             operationId,
             state: operation.state,
-            expectedStates: ['prepared', 'pending'],
+            expectedStates: ['pending'],
             quoteState: quote.state,
           },
           `Cannot rollback pending operation: quote state is ${quote.state}`,

@@ -389,9 +389,10 @@ Use `manager.ops` directly when working with a Coco Session.
 Send, Receive, Mint, and Melt lifecycle commands that target a missing Operation reject with
 `OperationNotFoundError`. A command that is unavailable in the Operation's current state rejects
 with `OperationStateError`, which carries `operationType`, `operationId`, the observed `state`, and
-the accepted `expectedStates`. Batch Mint and Mint Swap Operations do not use these errors. When a
-Melt Quote's state rather than the Operation's own state blocks the
-command, such as reclaiming a Melt whose quote is `PAID`, it also carries `quoteState`. Re-read the
+the states accepted by the command in `expectedStates`. Batch Mint and Mint Swap Operations do not
+use these errors. When a Melt Quote blocks the command, such as reclaiming a Melt whose quote is
+`PAID`, the error also carries `quoteState`. When the Send method prevents reclaiming a pending
+Send, `unsupportedSendMethod` identifies that method (for example, `p2pk`). Re-read the
 Operation before choosing another command. Send and Receive transitions that detect a concurrent
 change under their operation lock still reject with `SendOperationConflictError` and
 `ReceiveOperationConflictError`. Preparing an on-chain Melt with a missing or unknown fee option

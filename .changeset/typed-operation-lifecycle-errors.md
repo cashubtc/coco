@@ -4,10 +4,11 @@
 
 Reject Mint, Melt, Send, and Receive lifecycle commands for a missing Operation with
 `OperationNotFoundError`, and commands unavailable in the Operation's current state with
-`OperationStateError`. Both extend `Error` and keep their previous messages, except that a Mint or
-Melt Operation found missing under its lock now reports `Operation <id> not found`. The state error
-also carries the Operation type, ID, observed state, and accepted states, plus the quote state when
-a Melt Quote blocks the command, so callers no longer need to match messages.
+`OperationStateError`. Both extend `Error`. A Mint or Melt Operation found missing under its lock now reports
+`Operation <id> not found`. The state error carries the Operation type, ID, observed state, and
+states accepted by the command. It also reports `quoteState` when a Melt Quote blocks the
+command and `unsupportedSendMethod` when the method prevents reclaiming a pending Send. Preparing
+a legacy Melt in `init` without a quote ID raises an error identifying the missing quote ID.
 
 Malformed encoded payment requests reject with `PaymentRequestError`, and a missing or unknown
 on-chain fee option rejects with `MeltQuoteValidationError`.
