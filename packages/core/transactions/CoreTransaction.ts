@@ -5,6 +5,8 @@ import {
   type RepositoryTransactionScope,
   type SendOperationRepository,
   type ReceiveOperationRepository,
+  type PaymentRequestReceiveOperationRepository,
+  type PaymentRequestReceiveAttemptRepository,
   type MintOperationRepository,
   type MintQuoteRepository,
   type MeltOperationRepository,
@@ -60,13 +62,25 @@ export interface CoreTransaction {
     ReceiveOperationRepository,
     'getById' | 'create' | 'transition' | 'delete'
   >;
+  readonly paymentRequestReceiveOperations: Pick<
+    PaymentRequestReceiveOperationRepository,
+    'getById' | 'getActiveByRequestId' | 'create' | 'update'
+  >;
+  readonly paymentRequestReceiveAttempts: Pick<
+    PaymentRequestReceiveAttemptRepository,
+    'getByRequestOperationId'
+  >;
   readonly sendOperations: Pick<
     SendOperationRepository,
     'getById' | 'getByMintUrl' | 'create' | 'transition' | 'delete'
   >;
 }
 
-/** Injected into coordinators; each invocation resolves only after its local work commits. */
+/**
+ * Injected into coordinators; each invocation resolves only after its local work commits, and a
+ * rejection means the attempt did not commit. Every `run()` opens its own adapter transaction per
+ * attempt: sharing the runner does not share a transaction, and nesting is unsupported.
+ */
 export interface CoreTransactionRunner {
   run<T>(work: (tx: CoreTransaction) => Promise<T>): Promise<T>;
 }
@@ -138,6 +152,8 @@ export class RepositoryCoreTransactionRunner implements CoreTransactionRunner {
         repositories.batchMint.operationRepository,
       ),
       receiveOperations: repositories.receiveOperationRepository,
+      paymentRequestReceiveOperations: repositories.paymentRequestReceiveOperationRepository,
+      paymentRequestReceiveAttempts: repositories.paymentRequestReceiveAttemptRepository,
       sendOperations: repositories.sendOperationRepository,
     });
     return scoped;

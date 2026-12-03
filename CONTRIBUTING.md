@@ -248,7 +248,7 @@ like `chore: update release workflow` is fine.
 ## Coding standards
 
 Before implementing or reviewing changes, use [CODING_STANDARDS.md](CODING_STANDARDS.md) for coding
-conventions, package boundaries, transaction design and behavioral guarantees.
+conventions, package boundaries, transaction rules and behavioral guarantees.
 
 ## Testing expectations
 
@@ -278,6 +278,10 @@ CI=1 bun run --filter='@cashu/coco-indexeddb' test:browser
 Published packages are versioned with Changesets. If your PR changes runtime
 behavior, public types, package exports, or documentation for a published package,
 you should usually include a changeset unless a maintainer tells you otherwise.
+
+The Changesets v3 CLI needs Node `^22.11 || ^24 || >=26`, including when invoked
+with `bunx`. See [release prerequisites](RELEASING.md#prerequisites) for publishing
+requirements and migration of existing RC branches.
 
 For repository contract changes, choose the changeset bump using the
 [compatibility policy](packages/core/README.md#repository-compatibility). Put required adapter migration

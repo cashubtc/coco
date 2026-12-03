@@ -457,6 +457,26 @@ describe('Automatic Batch Mint claiming', () => {
       expect(mintCalls()).toEqual([{ batch: ['a', 'b'] }, { batch: ['c', 'd'] }]);
     });
 
+    it('resolves a wait for a collected claim when disposal discards it', async () => {
+      await openSession({ processIntervalMs: 60_000 });
+      await h.coco.waitForMintOperationProcessor();
+
+      await unpaid('a');
+      await payAndRefresh('a');
+      let waited = false;
+      const wait = h.coco.waitForMintOperationProcessor().then(() => {
+        waited = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      // The claim is collected for a batch window that has not ended.
+      expect(waited).toBe(false);
+
+      await h.coco.dispose();
+      await wait;
+
+      expect(mintCalls()).toEqual([]);
+    });
+
     it('discards collected claims for a mint that is untrusted, even if trusted again', async () => {
       for (const quote of ['a', 'b']) await unpaid(quote);
       await openSession({ processIntervalMs: PROCESS_INTERVAL_MS });

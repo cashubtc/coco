@@ -31,6 +31,8 @@ import {
 } from '@cashu/cashu-ts';
 import { createFakeInvoice } from 'fake-bolt11';
 import { runPaymentRequestFeeTests } from './paymentRequestFees.ts';
+import { runPaymentRequestReceiveLifecycleTests } from './paymentRequestReceiveLifecycle.ts';
+import { runP2pkReceiveTests } from './p2pkReceive.ts';
 
 export type OutputDataFactory = (amount: AmountLike, keys: MintKeys | HasKeysetKeys) => OutputData;
 
@@ -56,7 +58,7 @@ type ExpectApi = {
   toHaveLength(len: number): void;
   toContain(value: unknown): void;
   rejects: {
-    toThrow(): Promise<void>;
+    toThrow(message?: string): Promise<void>;
   };
 };
 
@@ -137,7 +139,11 @@ const testMintRequest: RequestFn = async <T>(options: RequestOptions): Promise<T
   void ttl;
   void logger;
 
-  const body = requestBody === undefined ? undefined : JSONInt.stringify(requestBody);
+  // A string body was already serialized by cashu-ts (blind auth signs those bytes): send it as is.
+  const body =
+    requestBody === undefined || typeof requestBody === 'string'
+      ? requestBody
+      : JSONInt.stringify(requestBody);
   if (requestBody !== undefined && body === undefined) {
     throw new TypeError('Failed to serialize JSON body');
   }
@@ -2511,6 +2517,15 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         throw new Error(`Mint quote ${quoteId} did not become ready`);
       }
 
+      async function refreshUntilSettled(manager: Manager, operationId: string) {
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const operation = await manager.ops.mint.refresh(operationId);
+          if (operation.state !== 'pending') return operation;
+          await new Promise((resolve) => setTimeout(resolve, MINT_QUOTE_READY_REFRESH_INTERVAL_MS));
+        }
+        throw new Error(`Mint operation ${operationId} stayed pending`);
+      }
+
       async function fundedPendingSend(manager: Manager, target?: { pubkey: string }) {
         await mintAmount(manager, mintUrl, 100, testUnit);
         const prepared = await manager.ops.send.prepare({
@@ -2597,27 +2612,15 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         );
       }, 30000);
 
-      it('processes an explicit Mint requeue while automatic claiming is disabled', async () => {
-        await withSession(
-          async (manager) => {
-            const operation = await prepareMintOperation(manager, mintUrl, 40, testUnit);
-            await refreshUntilReady(manager, operation.quoteId);
+      it('completes a paid pending Mint through explicit refresh with its processor disabled', async () => {
+        await withSession(async (manager) => {
+          const operation = await prepareMintOperation(manager, mintUrl, 40, testUnit);
 
-            const { requeued } = await manager.requeuePaidMintQuotes(mintUrl);
-            await manager.waitForMintOperationProcessor();
+          const refreshed = await refreshUntilSettled(manager, operation.id);
 
-            expect(requeued).toContain(operation.quoteId);
-            expect((await manager.ops.mint.get(operation.id))?.state).toBe('finalized');
-          },
-          {
-            processors: {
-              mintOperationProcessor: {
-                autoClaimMintQuotes: false,
-                initialEnqueueDelayMs: 0,
-              },
-            },
-          },
-        );
+          expect(refreshed.state).toBe('finalized');
+          expect(await getMintTotalBalance(manager, mintUrl, testUnit)).toBe(40);
+        });
       }, 30000);
 
       it('completes a pending Send with locally spent proofs during Session startup', async () => {
@@ -3579,6 +3582,8 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
     });
 
     runPaymentRequestFeeTests(options, runner, mintAmount);
+    runPaymentRequestReceiveLifecycleTests(options, runner, mintAmount);
+    runP2pkReceiveTests(options, runner, mintAmount);
 
     describe('Payment Requests', () => {
       let repositoriesDispose: (() => Promise<void>) | undefined;

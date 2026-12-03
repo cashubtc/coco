@@ -1,7 +1,9 @@
 // The CI integration runner selects this entry file explicitly.
 import './RequestRateLimitIntegration.test.ts';
+import './MintTrustRefresh.test.ts';
 import './SweepIntegration.test.ts';
 import './PaymentRequestPlanning.test.ts';
+import './PaymentRequestIntendedAmount.test.ts';
 import './SendProofObservations.test.ts';
 import './MintSwapIntegration.test.ts';
 import './OperationLifecycleErrors.test.ts';
