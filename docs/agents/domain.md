@@ -1,9 +1,18 @@
 # Domain docs
 
-Before exploring, follow the [glossary map](../../GLOSSARY-MAP.md) to each context the work
-affects, including the contexts it depends on. Use the terms in each routed glossary. Flag a
-missing term for `/domain-modeling` if the work needs it.
+Coco uses the multi-context layout. The [glossary map](../../GLOSSARY-MAP.md) routes work to
+package glossaries. Cocod work requires both the Cocod Host and Coco Cashu contexts.
 
-Read the relevant decisions in each context's `docs/adr/` and any cross-context decisions in the
-repository's `docs/adr/`. Skip paths that do not exist. If a proposal conflicts with an ADR,
-identify the decision and explain why it merits reconsideration.
+## Before exploring
+
+Read each relevant package's `GLOSSARY.md` and the decisions that apply in its `docs/adr/`.
+Check the root `docs/adr/` for cross-context decisions. Silently skip missing files or
+directories. `/domain-modeling` creates them when a term or decision is settled.
+
+## Using the domain docs
+
+Use the glossary's terms in code, tests, issues and proposals. If a term is missing, check
+whether an existing term fits before flagging a gap for `/domain-modeling`.
+
+If your work conflicts with an ADR, name the decision and explain the conflict. If you propose
+changing it, give the reason.
