@@ -1,3 +1,8 @@
+import type { MeltMethodRemoteState } from '../operations/melt/MeltMethodHandler.ts';
+import type { MeltOperationState } from '../operations/melt/MeltOperation.ts';
+import type { MintOperationState } from '../operations/mint/MintOperation.ts';
+import type { ReceiveOperationState } from '../operations/receive/ReceiveOperation.ts';
+import type { SendOperationState } from '../operations/send/SendOperation.ts';
 import type { SendMethod } from '../operations/send/SendMethodHandler.ts';
 import type { KeypairPurpose } from './Keypair.ts';
 
@@ -145,13 +150,20 @@ export class OperationInProgressError extends Error {
 /** Operation families whose lifecycle commands report typed lookup and state failures. */
 export type LifecycleOperationType = 'mint' | 'melt' | 'send' | 'receive';
 
+type LifecycleOperationState =
+  | MintOperationState
+  | MeltOperationState
+  | SendOperationState
+  | ReceiveOperationState;
+
 /** Raised when a lifecycle command targets an Operation ID that does not exist. */
 export class OperationNotFoundError extends Error {
   constructor(
     readonly operationType: LifecycleOperationType,
     readonly operationId: string,
+    message = `Operation ${operationId} not found`,
   ) {
-    super(`Operation ${operationId} not found`);
+    super(message);
     this.name = 'OperationNotFoundError';
   }
 }
@@ -160,10 +172,10 @@ export class OperationNotFoundError extends Error {
 export interface OperationStateErrorDetails {
   operationType: LifecycleOperationType;
   operationId: string;
-  state: string;
-  expectedStates: readonly string[];
+  state: LifecycleOperationState;
+  expectedStates: readonly LifecycleOperationState[];
   /** Set when the Melt Quote's state, not the Operation's own state, blocks the command. */
-  quoteState?: string;
+  quoteState?: MeltMethodRemoteState;
   /** Set when a pending Send cannot be reclaimed because its method does not support reclaim. */
   unsupportedSendMethod?: SendMethod;
 }
@@ -178,9 +190,9 @@ export interface OperationStateErrorDetails {
 export class OperationStateError extends Error {
   readonly operationType: LifecycleOperationType;
   readonly operationId: string;
-  readonly state: string;
-  readonly expectedStates: readonly string[];
-  readonly quoteState?: string;
+  readonly state: LifecycleOperationState;
+  readonly expectedStates: readonly LifecycleOperationState[];
+  readonly quoteState?: MeltMethodRemoteState;
   readonly unsupportedSendMethod?: SendMethod;
 
   constructor(details: OperationStateErrorDetails, message: string) {

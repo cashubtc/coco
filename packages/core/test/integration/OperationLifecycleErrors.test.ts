@@ -1,5 +1,8 @@
+import { Database } from 'bun:sqlite';
 import { Amount } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it } from 'bun:test';
+import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
+import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import {
   initializeCoco,
   MemoryRepositories,
@@ -9,16 +12,17 @@ import {
   type Manager,
   type OperationStateErrorDetails,
 } from '../../index.ts';
+import type { Repositories } from '../../repositories/index.ts';
 import type { Plugin, ServiceMap } from '../../plugin.ts';
 import { testMintInfo, testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
 
 const mintUrl = process.env.MINT_URL ?? 'http://localhost:3338';
 const unit = process.env.CUSTOM_UNIT ?? 'sat';
 const sessions: Manager[] = [];
+let database: Database | undefined;
 const originalFetch = globalThis.fetch;
 
-async function session(plugins: Plugin[] = []) {
-  const repo = new MemoryRepositories();
+async function session(plugins: Plugin[] = [], repo: Repositories = new MemoryRepositories()) {
   const seed = crypto.getRandomValues(new Uint8Array(64));
   const coco = await initializeCoco({
     repo,
@@ -38,6 +42,20 @@ async function session(plugins: Plugin[] = []) {
   });
   sessions.push(coco);
   return { coco, repo };
+}
+
+// Return a real snapshot to the facade after a second caller has changed the stored operation.
+function afterNextRead<T>(
+  repository: { getById(id: string): Promise<T> },
+  action: () => Promise<unknown>,
+) {
+  const read = repository.getById.bind(repository);
+  repository.getById = async (id) => {
+    repository.getById = read;
+    const snapshot = await read(id);
+    await action();
+    return snapshot;
+  };
 }
 
 /** Trusts the real mint and mints `amount` through a paid bolt11 Quote. Returns the Mint Operation ID. */
@@ -63,7 +81,7 @@ async function fund(coco: Manager, amount: number): Promise<string> {
 }
 
 /** Stores a pending Melt whose Quote the mint still holds, with the proof the Melt owns. */
-async function storePendingMelt(repo: MemoryRepositories) {
+async function storePendingMelt(repo: Repositories) {
   const now = Math.floor(Date.now() / 1000);
   const quoteId = 'pending-quote';
   const operationId = 'pending-melt';
@@ -158,6 +176,8 @@ async function expectStateRejection(
 afterEach(async () => {
   globalThis.fetch = originalFetch;
   for (const coco of sessions.splice(0)) await coco.dispose();
+  database?.close();
+  database = undefined;
 });
 
 // Core-only public error/parse contract coverage: no adapter schema or repository contract changes.
@@ -232,7 +252,7 @@ describe('Operation lifecycle errors', () => {
       operationType: 'send',
       operationId: prepared.id,
       state: 'prepared',
-      expectedStates: ['pending'],
+      expectedStates: ['pending', 'finalized', 'rolling_back', 'rolled_back'],
     });
 
     const { token } = await payer.ops.send.execute(prepared.id);
@@ -309,7 +329,7 @@ describe('Operation lifecycle errors', () => {
       operationType: 'melt',
       operationId: melt.id,
       state: 'prepared',
-      expectedStates: ['pending', 'executing'],
+      expectedStates: ['pending', 'executing', 'finalized'],
     });
 
     await coco.ops.melt.cancel(melt.id);
@@ -325,6 +345,97 @@ describe('Operation lifecycle errors', () => {
       });
     }
   }, 30000);
+
+  describe('after a concurrent update in SQLite', () => {
+    async function sqliteSession() {
+      database = new Database(':memory:');
+      return session([], new SqlStorageRepositories({ database: new SqliteDb({ database }) }));
+    }
+
+    it('rejects cancel when the prepared Send has since executed', async () => {
+      const { coco, repo } = await sqliteSession();
+      await fund(coco, 32);
+      const send = await coco.ops.send.prepare({ mintUrl, amount: { amount: 8, unit } });
+      afterNextRead(repo.sendOperationRepository, () => coco.ops.send.execute(send.id));
+      await expectStateRejection(coco.ops.send.cancel(send.id), {
+        operationType: 'send',
+        operationId: send.id,
+        state: 'pending',
+        expectedStates: ['prepared'],
+      });
+      expect((await coco.ops.send.get(send.id))?.state).toBe('pending');
+    });
+
+    it('reports the quote blocking Melt execution and preserves cancel intent across a reload', async () => {
+      const { coco, repo } = await sqliteSession();
+      await fund(coco, 32);
+      const invoice = await coco.quotes.mint.create({
+        mintUrl,
+        method: 'bolt11',
+        amount: { amount: 8, unit },
+      });
+      const quote = await coco.quotes.melt.create({
+        mintUrl,
+        method: 'bolt11',
+        methodData: { invoice: invoice.request },
+        unit,
+      });
+      const melt = await coco.ops.melt.prepare({ quote });
+      for (const quoteState of ['PENDING', 'PAID'] as const) {
+        await repo.meltQuoteRepository.upsertMeltQuote({ ...quote, state: quoteState });
+        await expectStateRejection(coco.ops.melt.execute(melt.id), {
+          operationType: 'melt',
+          operationId: melt.id,
+          state: 'prepared',
+          expectedStates: ['prepared'],
+          quoteState,
+        });
+        expect((await coco.ops.melt.get(melt.id))?.state).toBe('prepared');
+        const inputs = await repo.proofRepository.getProofsBySecrets(
+          mintUrl,
+          melt.inputProofSecrets,
+        );
+        expect(inputs.length).toBe(melt.inputProofSecrets.length);
+        for (const proof of inputs)
+          expect(proof).toMatchObject({ state: 'ready', usedByOperationId: melt.id });
+      }
+      afterNextRead(repo.meltOperationRepository, () => coco.ops.melt.cancel(melt.id));
+      await expectStateRejection(coco.ops.melt.cancel(melt.id), {
+        operationType: 'melt',
+        operationId: melt.id,
+        state: 'rolled_back',
+        expectedStates: ['prepared'],
+      });
+    });
+
+    it('reports a missing Send or Receive when its service reload finds no row', async () => {
+      const { coco, repo } = await sqliteSession();
+      await fund(coco, 32);
+      const outgoing = await coco.ops.send.prepare({ mintUrl, amount: { amount: 4, unit } });
+      const { token } = await coco.ops.send.execute(outgoing.id);
+      const receive = await coco.ops.receive.prepare({ token });
+      const send = await coco.ops.send.prepare({ mintUrl, amount: { amount: 8, unit } });
+
+      afterNextRead(repo.sendOperationRepository, () =>
+        repo.sendOperationRepository.delete(send.id),
+      );
+      const missingSend = coco.ops.send.execute(send.id);
+      await expect(missingSend).rejects.toBeInstanceOf(OperationNotFoundError);
+      await expect(missingSend).rejects.toMatchObject({
+        operationType: 'send',
+        operationId: send.id,
+      });
+      afterNextRead(repo.receiveOperationRepository, () =>
+        repo.receiveOperationRepository.delete(receive.id),
+      );
+      const missingReceive = coco.ops.receive.execute(receive.id);
+      await expect(missingReceive).rejects.toBeInstanceOf(OperationNotFoundError);
+      await expect(missingReceive).rejects.toMatchObject({
+        operationType: 'receive',
+        operationId: receive.id,
+      });
+    });
+  });
 
   it('reports the stored state of a Mint Operation that an interrupted prepare left in init', async () => {
     const { coco, repo } = await session();
@@ -344,9 +455,9 @@ describe('Operation lifecycle errors', () => {
     });
 
     for (const [command, expectedStates] of [
-      [() => coco.ops.mint.execute(operationId), ['pending']],
+      [() => coco.ops.mint.execute(operationId), ['pending', 'executing', 'finalized', 'failed']],
       [() => coco.ops.mint.checkPayment(operationId), ['pending']],
-      [() => coco.ops.mint.finalize(operationId), ['pending', 'executing']],
+      [() => coco.ops.mint.finalize(operationId), ['pending', 'executing', 'finalized', 'failed']],
     ] as const) {
       await expectStateRejection(command(), {
         operationType: 'mint',
@@ -387,7 +498,11 @@ describe('Operation lifecycle errors', () => {
     });
 
     const { operationId } = await storePendingMelt(repo);
-    await expectStateRejection(melt.prepare(operationId), {
+    const wrongState = melt.prepare(operationId);
+    await expect(wrongState).rejects.toThrow(
+      `Cannot prepare operation ${operationId}: expected quote-bound state 'init' but found 'pending'`,
+    );
+    await expectStateRejection(wrongState, {
       operationType: 'melt',
       operationId,
       state: 'pending',
@@ -428,7 +543,7 @@ describe('Operation lifecycle errors', () => {
       operationType: 'melt',
       operationId: melt.operationId,
       state: 'pending',
-      expectedStates: ['pending', 'executing'],
+      expectedStates: ['pending', 'executing', 'finalized'],
       quoteState: 'PENDING',
     });
     expect((await coco.ops.melt.get(melt.operationId))?.state).toBe('pending');

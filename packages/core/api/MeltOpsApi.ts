@@ -5,6 +5,7 @@ import type {
   PreparedMeltOperation,
 } from '@core/operations/melt';
 import type { MeltMethod, MeltOperationService } from '@core/operations/melt';
+import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
 import { OperationNotFoundError, OperationStateError } from '../models/Error.ts';
 import type { MeltQuoteRef, QuoteIdentity } from '../models/QuoteIdentity.ts';
 
@@ -149,19 +150,8 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    */
   async cancel(operationId: string, reason?: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'prepared') {
-      throw new OperationStateError(
-        {
-          operationType: 'melt',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot cancel operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
-
-    await this.meltOperationService.rollback(operation.id, reason);
+    assertRollbackCommandState('melt', operation, 'cancel');
+    await this.meltOperationService.rollback(operation.id, reason, 'cancel');
   }
 
   /**
@@ -172,19 +162,8 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    */
   async reclaim(operationId: string, reason?: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'pending') {
-      throw new OperationStateError(
-        {
-          operationType: 'melt',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['pending'],
-        },
-        `Cannot reclaim operation in state '${operation.state}'. Expected 'pending'.`,
-      );
-    }
-
-    await this.meltOperationService.rollback(operation.id, reason);
+    assertRollbackCommandState('melt', operation, 'reclaim');
+    await this.meltOperationService.rollback(operation.id, reason, 'reclaim');
   }
 
   /**

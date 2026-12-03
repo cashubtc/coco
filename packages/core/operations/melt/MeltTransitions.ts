@@ -171,7 +171,7 @@ export const beginMeltExecution = defineTransition<
   await tx.mintMetadata.assertCanMelt(current.mintUrl, current.method, current.unit);
   const quote = await requireQuote(tx, current);
   if (quote.state !== 'UNPAID') {
-    throw new Error(`Cannot execute melt operation: quote is ${quote.state}`);
+    return { operation: current, inputProofs: [], changed: false, blockingQuoteState: quote.state };
   }
   const inputProofs = await tx.proofs.getOwned({
     mintUrl: current.mintUrl,

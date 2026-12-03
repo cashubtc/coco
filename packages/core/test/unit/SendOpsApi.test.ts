@@ -202,7 +202,11 @@ describe('SendOpsApi', () => {
 
   it('cancel only allows prepared operations', async () => {
     await api.cancel(preparedOperation.id);
-    expect(sendOperationService.rollback).toHaveBeenCalledWith(preparedOperation.id);
+    expect(sendOperationService.rollback).toHaveBeenCalledWith(
+      preparedOperation.id,
+      undefined,
+      'cancel',
+    );
 
     (sendOperationService.getOperation as unknown as ReturnType<typeof mock>).mockResolvedValueOnce(
       pendingOperation as SendOperation,
@@ -217,7 +221,11 @@ describe('SendOpsApi', () => {
     );
 
     await api.reclaim(pendingOperation.id);
-    expect(sendOperationService.rollback).toHaveBeenCalledWith(pendingOperation.id);
+    expect(sendOperationService.rollback).toHaveBeenCalledWith(
+      pendingOperation.id,
+      undefined,
+      'reclaim',
+    );
   });
 
   it('finalize delegates directly to the service', async () => {

@@ -70,11 +70,11 @@ import {
   UnknownMintError,
   ProofValidationError,
   OperationInProgressError,
-  SendOperationConflictError,
   OperationNotFoundError,
   OperationStateError,
 } from '../../models/Error';
 import { MintScopedLock } from '../MintScopedLock';
+import { assertRollbackCommandState, type RollbackCommand } from '../RollbackCommand.ts';
 import { OperationIdLock } from '../OperationIdLock';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 import type { SendOperationQueries } from './SendOperationQueries.ts';
@@ -338,14 +338,20 @@ export class SendOperationService {
   ): Promise<{ operation: PendingSendOperation; token: Token }> {
     const current = await this.operationQueries.getById(operation.id);
     if (!current) {
-      throw new SendOperationConflictError(
+      throw new OperationNotFoundError(
+        'send',
         operation.id,
         `Send operation ${operation.id} not found`,
       );
     }
     if (current.state !== 'prepared' && !(current.state === 'pending' && !current.needsSwap)) {
-      throw new SendOperationConflictError(
-        operation.id,
+      throw new OperationStateError(
+        {
+          operationType: 'send',
+          operationId: operation.id,
+          state: current.state,
+          expectedStates: ['prepared'],
+        },
         `Cannot execute Send operation in state ${current.state}`,
       );
     }
@@ -366,8 +372,13 @@ export class SendOperationService {
         throw new OperationNotFoundError('send', operationId);
       }
       if (current.state !== 'prepared') {
-        throw new SendOperationConflictError(
-          operationId,
+        throw new OperationStateError(
+          {
+            operationType: 'send',
+            operationId,
+            state: current.state,
+            expectedStates: ['prepared'],
+          },
           `Cannot execute Send operation in state ${current.state}`,
         );
       }
@@ -585,7 +596,7 @@ export class SendOperationService {
             operationType: 'send',
             operationId,
             state: operation.state,
-            expectedStates: ['pending'],
+            expectedStates: ['pending', 'finalized', 'rolling_back', 'rolled_back'],
           },
           `Cannot finalize operation in state ${operation.state}`,
         );
@@ -640,27 +651,11 @@ export class SendOperationService {
    * A reclaim whose mint call fails makes one attempt to settle from mint evidence before rejecting.
    * Throws if the operation is already in progress.
    */
-  async rollback(operationId: string, reason = 'Rolled back by user action'): Promise<void> {
-    const operation = await this.operationQueries.getById(operationId);
-    if (!operation) throw new OperationNotFoundError('send', operationId);
-    const handler = this.handlerProvider.get(operation.method);
-    if (operation.state !== 'prepared' && !handler.canReclaim) {
-      const blockedByMethod = operation.state === 'pending';
-      throw new OperationStateError(
-        {
-          operationType: 'send',
-          operationId,
-          state: operation.state,
-          expectedStates: blockedByMethod ? ['pending'] : ['prepared'],
-          unsupportedSendMethod: blockedByMethod ? operation.method : undefined,
-        },
-        `P2PK Send Operation in ${operation.state} state can not be rolled back.`,
-      );
-    }
-    return this.rollbackPersistedSend(operationId, reason);
-  }
-
-  private async rollbackPersistedSend(operationId: string, reason: string): Promise<void> {
+  async rollback(
+    operationId: string,
+    reason = 'Rolled back by user action',
+    command?: RollbackCommand,
+  ): Promise<void> {
     const releaseLock = await this.acquireOperationLock(operationId);
     let cancelled: CancelPreparedSendResult | undefined;
     let reclaimed: CompleteSendReclaimResult | undefined;
@@ -670,6 +665,21 @@ export class SendOperationService {
       const operation = await this.operationQueries.getById(operationId);
       if (!operation) {
         throw new OperationNotFoundError('send', operationId);
+      }
+      if (command) assertRollbackCommandState('send', operation, command);
+      const handler = this.handlerProvider.get(operation.method);
+      if (operation.state !== 'prepared' && !handler.canReclaim) {
+        const blockedByMethod = operation.state === 'pending';
+        throw new OperationStateError(
+          {
+            operationType: 'send',
+            operationId,
+            state: operation.state,
+            expectedStates: blockedByMethod ? ['pending'] : ['prepared'],
+            unsupportedSendMethod: blockedByMethod ? operation.method : undefined,
+          },
+          `P2PK Send Operation in ${operation.state} state can not be rolled back.`,
+        );
       }
       if (operation.state === 'prepared') {
         const updatedAt = Date.now();

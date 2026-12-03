@@ -13,6 +13,8 @@ import type { P2pkSigner } from '@core/keypairs/P2pkSigner.ts';
 import type { Logger } from '@core/logging/Logger.ts';
 import {
   MintOperationError,
+  OperationNotFoundError,
+  OperationStateError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
@@ -189,8 +191,13 @@ export class ReceiveOperationService {
       const current = await this.require(id);
       if (current.state === 'finalized') return current;
       if (current.state !== 'prepared')
-        throw new ReceiveOperationConflictError(
-          id,
+        throw new OperationStateError(
+          {
+            operationType: 'receive',
+            operationId: id,
+            state: current.state,
+            expectedStates: ['prepared'],
+          },
           `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
         );
       // Metadata loading can fail without turning a never-submitted operation into executing.
@@ -450,7 +457,7 @@ export class ReceiveOperationService {
 
   private async require(id: string) {
     const operation = await this.deps.operations.getById(id);
-    if (!operation) throw new ReceiveOperationConflictError(id, `Operation ${id} not found`);
+    if (!operation) throw new OperationNotFoundError('receive', id);
     return operation;
   }
 

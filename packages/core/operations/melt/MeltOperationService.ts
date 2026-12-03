@@ -39,6 +39,7 @@ import {
 import type { MintAdapter } from '@core/infra';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt';
 import { MintScopedLock } from '../MintScopedLock';
+import { assertRollbackCommandState, type RollbackCommand } from '../RollbackCommand.ts';
 import { OperationIdLock } from '../OperationIdLock';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
 import { resolveOnchainMeltFeeOption, type MeltQuote } from '../../models/MeltQuote.ts';
@@ -168,7 +169,7 @@ export class MeltOperationService {
           state: operation.state,
           expectedStates: ['init'],
         },
-        `Cannot prepare operation ${operationId}: expected state 'init' but found '${operation.state}'`,
+        `Cannot prepare operation ${operationId}: expected quote-bound state 'init' but found '${operation.state}'`,
       );
     }
     if (!operation.quoteId) {
@@ -278,7 +279,19 @@ export class MeltOperationService {
         'effect',
       );
       if (!authorization.changed || authorization.operation.state !== 'executing') {
-        throw new Error(`Melt operation ${operationId} could not be authorized`);
+        const quoteState = authorization.blockingQuoteState;
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: authorization.operation.state,
+            expectedStates: ['prepared'],
+            quoteState,
+          },
+          quoteState
+            ? `Cannot execute melt operation: quote is ${quoteState}`
+            : `Melt operation ${operationId} could not be authorized`,
+        );
       }
       const executing = authorization.operation;
       await this.publishProofState(
@@ -348,7 +361,7 @@ export class MeltOperationService {
             operationType: 'melt',
             operationId,
             state: current.state,
-            expectedStates: ['pending', 'executing'],
+            expectedStates: ['pending', 'executing', 'finalized'],
           },
           `Cannot finalize operation in state ${current.state}`,
         );
@@ -367,7 +380,7 @@ export class MeltOperationService {
             operationType: 'melt',
             operationId,
             state: current.state,
-            expectedStates: ['pending', 'executing'],
+            expectedStates: ['pending', 'executing', 'finalized'],
             quoteState: quote.state,
           },
           `Cannot finalize operation from quote state ${quote.state}`,
@@ -379,11 +392,16 @@ export class MeltOperationService {
     }
   }
 
-  async rollback(operationId: string, reason = 'Rolled back'): Promise<void> {
+  async rollback(
+    operationId: string,
+    reason = 'Rolled back',
+    command?: RollbackCommand,
+  ): Promise<void> {
     await this.assertCanResolve(operationId);
     const releaseLock = await this.operationIdLock.acquire(operationId);
     try {
       const operation = await this.requireOperation(operationId);
+      if (command) assertRollbackCommandState('melt', operation, command);
       if (operation.state === 'prepared') {
         const now = Date.now();
         const result = await this.runChecked(operationId, (tx) =>

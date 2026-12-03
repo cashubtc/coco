@@ -12,6 +12,7 @@ import type {
   SendOperationService,
 } from '../operations/send/SendOperationService';
 import { parseUnitAmount, type UnitAmountLike } from '../amounts.ts';
+import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
 import { OperationNotFoundError, OperationStateError } from '../models/Error.ts';
 
 type NonDefaultSendMethod = Exclude<SendMethod, 'default'>;
@@ -149,19 +150,8 @@ export class SendOpsApi {
    */
   async cancel(operationId: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'prepared') {
-      throw new OperationStateError(
-        {
-          operationType: 'send',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['prepared'],
-        },
-        `Cannot cancel operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
-
-    await this.sendOperationService.rollback(operation.id);
+    assertRollbackCommandState('send', operation, 'cancel');
+    await this.sendOperationService.rollback(operation.id, undefined, 'cancel');
   }
 
   /**
@@ -177,19 +167,8 @@ export class SendOpsApi {
    */
   async reclaim(operationId: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'pending') {
-      throw new OperationStateError(
-        {
-          operationType: 'send',
-          operationId: operation.id,
-          state: operation.state,
-          expectedStates: ['pending'],
-        },
-        `Cannot reclaim operation in state '${operation.state}'. Expected 'pending'.`,
-      );
-    }
-
-    await this.sendOperationService.rollback(operation.id);
+    assertRollbackCommandState('send', operation, 'reclaim');
+    await this.sendOperationService.rollback(operation.id, undefined, 'reclaim');
   }
 
   /**

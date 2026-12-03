@@ -343,6 +343,8 @@ export const beginMintSwapSource = defineTransition<
     throw new ProofValidationError('Mint Swap output keysets changed before payment');
   await requireBounds(tx, parent, source);
   const started = await tx.perform(beginMeltExecution, { operationId: source.id, now });
+  if (started.blockingQuoteState)
+    throw new Error(`Cannot execute melt operation: quote is ${started.blockingQuoteState}`);
   if (!started.changed || started.operation.state !== 'executing')
     return { operation: parent, inputProofs: [], changed: false };
   const operation = await save(

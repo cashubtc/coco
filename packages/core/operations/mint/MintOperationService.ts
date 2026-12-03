@@ -56,6 +56,8 @@ export interface ClaimMintQuoteOptions {
   autoClaimRemaining?: boolean;
 }
 
+const mintExecuteAndFinalizeStates = ['pending', 'executing', 'finalized', 'failed'] as const;
+
 /**
  * MintOperationService orchestrates mint quote redemption as a crash-safe saga.
  */
@@ -247,7 +249,7 @@ export class MintOperationService {
             operationType: 'mint',
             operationId,
             state: operation.state,
-            expectedStates: ['pending'],
+            expectedStates: mintExecuteAndFinalizeStates,
           },
           `Cannot execute operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
         );
@@ -282,7 +284,7 @@ export class MintOperationService {
             operationType: 'mint',
             operationId,
             state: operation.state,
-            expectedStates: ['pending'],
+            expectedStates: mintExecuteAndFinalizeStates,
           },
           `Cannot execute operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
         );
@@ -379,7 +381,7 @@ export class MintOperationService {
         operationType: 'mint',
         operationId,
         state: operation.state,
-        expectedStates: ['pending', 'executing'],
+        expectedStates: mintExecuteAndFinalizeStates,
       },
       `Cannot finalize operation ${operationId} in state '${operation.state}'. Expected 'pending' or 'executing'.`,
     );
