@@ -273,7 +273,11 @@ describe('MeltOpsApi', () => {
 
   it('cancel and reclaim validate operation state', async () => {
     await api.cancel(preparedOperation.id);
-    expect(meltOperationService.rollback).toHaveBeenCalledWith(preparedOperation.id, undefined);
+    expect(meltOperationService.rollback).toHaveBeenCalledWith(
+      preparedOperation.id,
+      undefined,
+      'cancel',
+    );
 
     (meltOperationService.getOperation as unknown as ReturnType<typeof mock>).mockResolvedValueOnce(
       pendingOperation as MeltOperation,
@@ -283,6 +287,7 @@ describe('MeltOpsApi', () => {
     expect(meltOperationService.rollback).toHaveBeenCalledWith(
       pendingOperation.id,
       'user requested',
+      'reclaim',
     );
   });
 });

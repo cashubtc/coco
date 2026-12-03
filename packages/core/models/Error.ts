@@ -1,3 +1,9 @@
+import type { MeltMethodRemoteState } from '../operations/melt/MeltMethodHandler.ts';
+import type { MeltOperationState } from '../operations/melt/MeltOperation.ts';
+import type { MintOperationState } from '../operations/mint/MintOperation.ts';
+import type { ReceiveOperationState } from '../operations/receive/ReceiveOperation.ts';
+import type { SendOperationState } from '../operations/send/SendOperation.ts';
+import type { SendMethod } from '../operations/send/SendMethodHandler.ts';
 import type { KeypairPurpose } from './Keypair.ts';
 
 export { HttpResponseError, MintOperationError, NetworkError } from '@cashu/cashu-ts';
@@ -52,6 +58,14 @@ export class MintQuoteValidationError extends Error {
     super(message);
     this.name = 'MintQuoteValidationError';
     (this as unknown as { cause?: unknown }).cause = cause;
+  }
+}
+
+/** Raised when a Melt Quote cannot back the requested Melt, such as an unknown fee option. */
+export class MeltQuoteValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MeltQuoteValidationError';
   }
 }
 
@@ -130,6 +144,66 @@ export class OperationInProgressError extends Error {
     super(`Operation ${operationId} is already in progress`);
     this.name = 'OperationInProgressError';
     this.operationId = operationId;
+  }
+}
+
+/** Operation families whose lifecycle commands report typed lookup and state failures. */
+export type LifecycleOperationType = 'mint' | 'melt' | 'send' | 'receive';
+
+type LifecycleOperationState =
+  | MintOperationState
+  | MeltOperationState
+  | SendOperationState
+  | ReceiveOperationState;
+
+/** Raised when a lifecycle command targets an Operation ID that does not exist. */
+export class OperationNotFoundError extends Error {
+  constructor(
+    readonly operationType: LifecycleOperationType,
+    readonly operationId: string,
+    message = `Operation ${operationId} not found`,
+  ) {
+    super(message);
+    this.name = 'OperationNotFoundError';
+  }
+}
+
+/** Current and accepted states of an Operation whose lifecycle command was rejected. */
+export interface OperationStateErrorDetails {
+  operationType: LifecycleOperationType;
+  operationId: string;
+  state: LifecycleOperationState;
+  expectedStates: readonly LifecycleOperationState[];
+  /** Set when the Melt Quote's state, not the Operation's own state, blocks the command. */
+  quoteState?: MeltMethodRemoteState;
+  /** Set when a pending Send cannot be reclaimed because its method does not support reclaim. */
+  unsupportedSendMethod?: SendMethod;
+}
+
+/**
+ * Raised when a lifecycle command is unavailable in the Operation's current state.
+ *
+ * The state is the one observed when the command was rejected, so callers should re-read the
+ * Operation before choosing another command. `quoteState` is set when the Operation's own state
+ * accepts the command but its Melt Quote's state does not.
+ */
+export class OperationStateError extends Error {
+  readonly operationType: LifecycleOperationType;
+  readonly operationId: string;
+  readonly state: LifecycleOperationState;
+  readonly expectedStates: readonly LifecycleOperationState[];
+  readonly quoteState?: MeltMethodRemoteState;
+  readonly unsupportedSendMethod?: SendMethod;
+
+  constructor(details: OperationStateErrorDetails, message: string) {
+    super(message);
+    this.name = 'OperationStateError';
+    this.operationType = details.operationType;
+    this.operationId = details.operationId;
+    this.state = details.state;
+    this.expectedStates = [...details.expectedStates];
+    this.quoteState = details.quoteState;
+    this.unsupportedSendMethod = details.unsupportedSendMethod;
   }
 }
 
