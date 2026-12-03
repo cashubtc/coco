@@ -1,34 +1,26 @@
 # Issue tracker: GitHub
 
-Issues and PRDs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Issues and PRDs live in GitHub Issues. Run `gh` from the clone so it uses the repository remote.
 
 ## Conventions
 
 - **Create an issue**: `gh issue create --title "..." --body "..."`.
-- **Read an issue**: `gh issue view <number> --comments`.
-- **List issues**: `gh issue list --state open --json number,title,body,labels,comments`.
+- **Read an issue** with `gh issue view <number> --json title,body,labels,comments`.
+- **List open issues** with `gh issue list --state open` (30 by default). For the full triage queue,
+  fetch every page and filter out pull requests:
+
+  ```bash
+  gh api --paginate 'repos/{owner}/{repo}/issues?state=open&per_page=100' \
+    --jq '.[] | select(.pull_request == null) | [.number, .title] | @tsv'
+  ```
+
 - **Comment on an issue**: `gh issue comment <number> --body "..."`
 - **Apply/remove labels**: read [triage-labels.md](triage-labels.md) before applying triage labels.
   Use `gh issue edit <number> --add-label "..."` or `--remove-label "..."`.
 - **Close an issue**: `gh issue close <number> --comment "..."`.
 
-Infer the repository from `git remote -v`; `gh` does this automatically inside the clone.
-
-## Pull requests as a triage surface
-
-**PRs as a request surface: no.**
-
-External pull requests do not enter the `/triage` issue queue. GitHub shares one number
-space across issues and pull requests, so resolve ambiguous references with
-`gh pr view <number>` and fall back to `gh issue view <number>`.
-
-## When a skill says "publish to the issue tracker"
-
-Create a GitHub issue.
-
-## When a skill says "fetch the relevant ticket"
-
-Run `gh issue view <number> --comments`.
+Issues and pull requests share a number space. For an ambiguous reference, check
+`gh pr view <number>` first. Only issues enter the `/triage` queue.
 
 ## Wayfinding operations
 
@@ -49,7 +41,7 @@ Used by `/wayfinder`. A map is one issue whose tickets are native GitHub sub-iss
   Verify the relationship with:
 
   ```bash
-  gh api repos/<owner>/<repo>/issues/<map>/sub_issues \
+  gh api --paginate repos/<owner>/<repo>/issues/<map>/sub_issues \
     --jq '.[] | [.number, .title] | @tsv'
   ```
 
@@ -68,7 +60,7 @@ Used by `/wayfinder`. A map is one issue whose tickets are native GitHub sub-iss
   Verify it with:
 
   ```bash
-  gh api repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by \
+  gh api --paginate repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by \
     --jq '.[] | [.number, .title] | @tsv'
   ```
 
