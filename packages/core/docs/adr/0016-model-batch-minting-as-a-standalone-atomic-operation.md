@@ -6,7 +6,7 @@ status: accepted
 
 Coco represents one NUT-29 issuance as a standalone Batch Mint Operation. It is neither a parent of
 Mint Operations nor a transparent re-batching of prepared ones. A batch owns one
-denomination-optimised output set for its combined amount, so a group of quotes produces fewer
+denomination-optimised output set for its combined amount, so a group of quotes can produce fewer
 proofs than separate splits would. Those outputs cannot be attributed to individual members, and
 replacing a prepared Mint Operation's outputs would break its exact-request recovery. Admission,
 Output Allocation and Mint Quote Reservation commit together as `executing`. Coco submits only those

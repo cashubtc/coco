@@ -10,9 +10,10 @@ restart machinery. Startup configuration can omit an owner for the entire sessio
 let owners be replaced independently, which required dependency rebinding, transfer of observation
 interests, and coordination between draining owners and replacement owners.
 
-Owner disable flags omit the selected Background Watcher or Background Processor. They do not
-suppress the initializer's one-time Operation Recovery runs, so disabling every owner does not
-promise an initialization free of automatic mint requests or operation advancement.
+Even with all owners disabled, the initializer runs one-time Operation Recovery, which can contact
+mints and advance operations. Automatic recovery of Mint Swap parents belongs to the Mint Swap
+processor. Disabling it skips both its startup pass and its timers. Callers can still request
+parent recovery explicitly.
 
 This decision assumes Wallet Import preparation can precede automatic work; the API discussed in
 [issue #604](https://github.com/cashubtc/coco/issues/604) remains undecided. Networking-only
