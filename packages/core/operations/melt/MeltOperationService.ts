@@ -1,5 +1,6 @@
 import { Amount, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { unblindMeltChange } from './MeltChange.ts';
+import { MeltNonPaymentContradictedError } from './MeltNonPaymentContradictedError.ts';
 import { allowsOrdinaryWork, type OrdinaryChildAuthority } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { MeltOperationRepository, ProofRepository } from '../../repositories';
@@ -9,6 +10,7 @@ import type {
   InitMeltOperation,
   MeltMethodFinalizedData,
   MeltOperation,
+  MeltOperationState,
   PendingMeltOperation,
   PreparedMeltOperation,
   RollingBackMeltOperation,
@@ -17,6 +19,7 @@ import { hasPreparedData } from './MeltOperation';
 import type {
   MeltMethod,
   MeltMethodData,
+  MeltMethodRemoteState,
   MeltRemoteResult,
   PendingCheckResult,
 } from './MeltMethodHandler';
@@ -60,6 +63,17 @@ import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 const meltFinalizeStates = ['pending', 'executing', 'finalized'] as const;
+
+function reclaimQuoteStateError(
+  operationId: string,
+  state: MeltOperationState,
+  quoteState: Exclude<MeltMethodRemoteState, 'UNPAID'>,
+): OperationStateError {
+  return new OperationStateError(
+    { operationType: 'melt', operationId, state, expectedStates: ['pending'], quoteState },
+    `Cannot rollback pending operation: quote state is ${quoteState}`,
+  );
+}
 
 type MeltOperationQueries = Pick<
   MeltOperationRepository,
@@ -429,18 +443,14 @@ export class MeltOperationService {
         operation.quoteId,
       );
       if (quote.state !== 'UNPAID') {
-        throw new OperationStateError(
-          {
-            operationType: 'melt',
-            operationId,
-            state: operation.state,
-            expectedStates: ['pending'],
-            quoteState: quote.state,
-          },
-          `Cannot rollback pending operation: quote state is ${quote.state}`,
-        );
+        throw reclaimQuoteStateError(operationId, operation.state, quote.state);
       }
       await this.releaseAfterNonPayment(operation, quote, reason);
+    } catch (error) {
+      if (error instanceof MeltNonPaymentContradictedError) {
+        throw reclaimQuoteStateError(operationId, error.operationState, error.quoteState);
+      }
+      throw error;
     } finally {
       releaseLock();
     }
