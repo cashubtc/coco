@@ -4,11 +4,8 @@ import { MintOperationProcessor } from '../../services/watchers/MintOperationPro
 import { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { MintOperationService } from '../../operations/mint/MintOperationService';
-import { MintOperationError, NetworkError } from '../../models/Error';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
 import type { MintService } from '../../services/MintService';
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('MintOperationProcessor', () => {
   let bus: EventBus<CoreEvents>;
@@ -17,13 +14,8 @@ describe('MintOperationProcessor', () => {
   let mockQuoteLifecycle: QuoteLifecycle;
   let mockMintService: Pick<MintService, 'isTrustedMint'>;
   let untrustedMints: Set<string>;
-  let finalizeCalls: string[];
   let claimCalls: Array<{ mintUrl: string; method: string; quoteId: string }>;
   let startupClaimCalls: number;
-
-  const TEST_PROCESS_INTERVAL = 50;
-  const TEST_RETRY_DELAY = 100;
-  const TEST_INITIAL_DELAY = 10;
 
   const makeBolt11Quote = (quoteId: string, paid: boolean) => ({
     mintUrl: 'https://mint.test',
@@ -47,7 +39,6 @@ describe('MintOperationProcessor', () => {
 
   beforeEach(() => {
     bus = new EventBus<CoreEvents>();
-    finalizeCalls = [];
     claimCalls = [];
     startupClaimCalls = 0;
     untrustedMints = new Set();
@@ -57,19 +48,6 @@ describe('MintOperationProcessor', () => {
 
     mockMintOperationService = {
       canResolve: async () => true,
-      async getOperationsForQuote(_mintUrl: string, _method: string, quoteId: string) {
-        return [
-          {
-            id: quoteId.replace('quote', 'mint-op'),
-            state: 'pending',
-            mintUrl: 'https://mint.test',
-            method: 'bolt11',
-          },
-        ];
-      },
-      async finalize(operationId: string) {
-        finalizeCalls.push(operationId);
-      },
       async claimMintQuote(mintUrl: string, method: string, quoteId: string) {
         claimCalls.push({ mintUrl, method, quoteId });
         return [];
@@ -99,10 +77,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -139,7 +113,6 @@ describe('MintOperationProcessor', () => {
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'quote-1' },
     ]);
-    expect(finalizeCalls).toEqual([]);
   });
 
   it('advances complete BOLT11 quotes from mint-quote:updated', async () => {
@@ -156,10 +129,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -180,52 +149,6 @@ describe('MintOperationProcessor', () => {
 
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'complete-quote' },
-    ]);
-  });
-
-  it('delegates sibling selection to one common quote claim', async () => {
-    mockMintOperationService = {
-      canResolve: async () => true,
-      async getMintQuoteClaimability() {
-        return { status: 'claimable' };
-      },
-      async claimMintQuote(mintUrl: string, method: string, quoteId: string) {
-        claimCalls.push({ mintUrl, method, quoteId });
-        return [];
-      },
-      async claimPendingMintQuotes() {
-        return [];
-      },
-    } as unknown as MintOperationService;
-
-    processor = new MintOperationProcessor(
-      mockMintOperationService,
-      mockQuoteLifecycle,
-      mockMintService,
-      bus,
-      undefined,
-      {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
-        batchMintQuotes: false,
-      },
-    );
-
-    await processor.start();
-
-    await bus.emit('mint-quote:updated', {
-      mintUrl: 'https://mint.test',
-      method: 'bolt11',
-      quoteId: 'shared-quote',
-      quote: makeBolt11Quote('shared-quote', true),
-    });
-
-    await processor.waitForCompletion();
-
-    expect(claimCalls).toEqual([
-      { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'shared-quote' },
     ]);
   });
 
@@ -258,7 +181,6 @@ describe('MintOperationProcessor', () => {
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'onchain', quoteId: 'onchain-quote-1' },
     ]);
-    expect(finalizeCalls).toEqual([]);
   });
 
   it('skips onchain balance quotes with no locally claimable value', async () => {
@@ -275,10 +197,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -309,10 +227,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -377,10 +291,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
         autoClaimMintQuotes: false,
       },
@@ -433,29 +343,7 @@ describe('MintOperationProcessor', () => {
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'quote-2' },
     ]);
-    expect(finalizeCalls).toEqual([]);
   });
-
-  it.each(['bolt11', 'bolt12', 'onchain'] as const)(
-    'processes explicit %s mint-op:requeue events through the default handler',
-    async (method) => {
-      await processor.start();
-
-      await bus.emit('mint-op:requeue', {
-        mintUrl: 'https://mint.test',
-        operationId: `mint-op-${method}`,
-        operation: {
-          id: `mint-op-${method}`,
-          mintUrl: 'https://mint.test',
-          method,
-        } as any,
-      });
-
-      await sleep(TEST_PROCESS_INTERVAL + 20);
-
-      expect(finalizeCalls).toEqual([`mint-op-${method}`]);
-    },
-  );
 
   it('skips quote updates with no locally claimable value', async () => {
     mockMintOperationService = {
@@ -471,10 +359,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -490,7 +374,6 @@ describe('MintOperationProcessor', () => {
     await processor.waitForCompletion();
 
     expect(claimCalls).toEqual([]);
-    expect(finalizeCalls).toEqual([]);
   });
 
   it('coalesces quote updates during an active assessment into one follow-up claim', async () => {
@@ -517,10 +400,6 @@ describe('MintOperationProcessor', () => {
       bus,
       undefined,
       {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
         batchMintQuotes: false,
       },
     );
@@ -542,115 +421,5 @@ describe('MintOperationProcessor', () => {
     expect(claimCalls).toEqual([
       { mintUrl: 'https://mint.test', method: 'bolt11', quoteId: 'quote-5' },
     ]);
-    expect(finalizeCalls).toEqual([]);
-  });
-
-  it('retries network errors with exponential backoff', async () => {
-    let attemptCount = 0;
-    const attemptTimes: number[] = [];
-
-    mockMintOperationService = {
-      canResolve: async () => true,
-      async finalize(operationId: string) {
-        attemptCount++;
-        attemptTimes.push(Date.now());
-        if (attemptCount <= 2) {
-          throw new NetworkError(`network failure for ${operationId}`);
-        }
-        finalizeCalls.push(operationId);
-      },
-    } as unknown as MintOperationService;
-
-    processor = new MintOperationProcessor(
-      mockMintOperationService,
-      mockQuoteLifecycle,
-      mockMintService,
-      bus,
-      undefined,
-      {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
-        batchMintQuotes: false,
-      },
-    );
-
-    await processor.start();
-
-    await bus.emit('mint-op:requeue', {
-      mintUrl: 'https://mint.test',
-      operationId: 'mint-op-network',
-      operation: {
-        id: 'mint-op-network',
-        mintUrl: 'https://mint.test',
-        method: 'bolt11',
-      } as any,
-    });
-
-    await sleep(TEST_PROCESS_INTERVAL + 20);
-    expect(attemptCount).toBe(1);
-
-    await sleep(TEST_RETRY_DELAY + 50);
-    expect(attemptCount).toBe(2);
-
-    await sleep(TEST_RETRY_DELAY * 2 + 50);
-    expect(attemptCount).toBe(3);
-    expect(finalizeCalls).toEqual(['mint-op-network']);
-
-    if (attemptTimes.length >= 2) {
-      const firstRetryDelay = attemptTimes[1]! - attemptTimes[0]!;
-      expect(firstRetryDelay).toBeGreaterThan(TEST_RETRY_DELAY - 20);
-      expect(firstRetryDelay).toBeLessThan(TEST_RETRY_DELAY + 100);
-    }
-
-    if (attemptTimes.length >= 3) {
-      const secondRetryDelay = attemptTimes[2]! - attemptTimes[1]!;
-      expect(secondRetryDelay).toBeGreaterThan(TEST_RETRY_DELAY * 2 - 20);
-      expect(secondRetryDelay).toBeLessThan(TEST_RETRY_DELAY * 2 + 100);
-    }
-  });
-
-  it('does not retry mint operation errors', async () => {
-    let attemptCount = 0;
-
-    mockMintOperationService = {
-      canResolve: async () => true,
-      async finalize() {
-        attemptCount++;
-        throw new MintOperationError(10000, 'operation failed');
-      },
-    } as unknown as MintOperationService;
-
-    processor = new MintOperationProcessor(
-      mockMintOperationService,
-      mockQuoteLifecycle,
-      mockMintService,
-      bus,
-      undefined,
-      {
-        processIntervalMs: TEST_PROCESS_INTERVAL,
-        baseRetryDelayMs: TEST_RETRY_DELAY,
-        maxRetries: 3,
-        initialEnqueueDelayMs: TEST_INITIAL_DELAY,
-        batchMintQuotes: false,
-      },
-    );
-
-    await processor.start();
-
-    await bus.emit('mint-op:requeue', {
-      mintUrl: 'https://mint.test',
-      operationId: 'mint-op-error',
-      operation: {
-        id: 'mint-op-error',
-        mintUrl: 'https://mint.test',
-        method: 'bolt11',
-      } as any,
-    });
-
-    await sleep(TEST_PROCESS_INTERVAL + 20);
-
-    expect(attemptCount).toBe(1);
   });
 });

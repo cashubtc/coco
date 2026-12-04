@@ -39,10 +39,18 @@ const retiredControls = [
   'disableMeltSettlementProcessor',
   'enableMintSwapOperationProcessor',
   'disableMintSwapOperationProcessor',
+  'requeuePaidMintQuotes',
 ] as const;
 type AssertNever<T extends never> = T;
 type NoPublicOwnerControls = AssertNever<Extract<keyof Manager, (typeof retiredControls)[number]>>;
 type NoManualActivation = AssertNever<Extract<keyof Manager, 'initPlugins'>>;
+type NoMintRequeueEvent = AssertNever<Extract<keyof CoreEvents, 'mint-op:requeue'>>;
+type NoMintRequeueOptions = AssertNever<
+  Extract<
+    keyof NonNullable<NonNullable<CocoConfig['processors']>['mintOperationProcessor']>,
+    'maxRetries' | 'baseRetryDelayMs' | 'initialEnqueueDelayMs'
+  >
+>;
 
 describe('initializeCoco', () => {
   let repositories: MemoryRepositories;
@@ -64,7 +72,7 @@ describe('initializeCoco', () => {
 
   beforeEach(() => {
     repositories = new MemoryRepositories();
-    seedGetter = async () => new Uint8Array(32);
+    seedGetter = async () => new Uint8Array(64);
     baseConfig = {
       repo: repositories,
       seedGetter,
@@ -1260,46 +1268,6 @@ describe('initializeCoco', () => {
       expect(closeMint).toHaveBeenCalledWith('https://mint.test');
       expect(clearCache).toHaveBeenCalledTimes(2);
       expect(clearCache).toHaveBeenCalledWith('https://mint.test');
-    });
-
-    it('requeues pending mint operations from canonical accounting', async () => {
-      const manager = await createManager({
-        ...baseConfig,
-        watchers: {
-          mintOperationWatcher: { disabled: true },
-          proofStateWatcher: { disabled: true },
-          meltQuoteWatcher: { disabled: true },
-        },
-        processors: {
-          mintOperationProcessor: { disabled: true },
-          meltSettlementProcessor: { disabled: true },
-        },
-      });
-      const operation = makePendingMintOperation('mint-op-paid', 'quote-paid');
-      await repositories.mintOperationRepository.create(operation);
-      await repositories.mintQuoteRepository.upsertMintQuote(
-        mintQuoteFromBolt11Response(operation.mintUrl, {
-          quote: operation.quoteId,
-          request: operation.request,
-          amount: operation.amount,
-          unit: operation.unit,
-          expiry: Math.floor(Date.now() / 1000) + 3600,
-          state: 'UNPAID',
-          amount_paid: operation.amount,
-          amount_issued: Amount.zero(),
-        }),
-      );
-
-      manager['mintService'].isTrustedMint = mock(async () => true);
-      const requeuedOperationIds: string[] = [];
-      manager.on('mint-op:requeue', ({ operationId }) => {
-        requeuedOperationIds.push(operationId);
-      });
-
-      const result = await manager.requeuePaidMintQuotes();
-
-      expect(result.requeued).toEqual([operation.quoteId]);
-      expect(requeuedOperationIds).toEqual([operation.id]);
     });
   });
 });

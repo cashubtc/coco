@@ -45,9 +45,20 @@ updates and newly pending operation events. It supports BOLT11, BOLT12 and oncha
 reusable quotes with remaining claimable value. Executing an eligible transition may issue proofs or
 restore previously issued outputs; those effects are separate from observing quote state.
 
-`autoClaimMintQuotes: false` suppresses the processor's startup and runtime automatic quote claims.
-It still handles explicit operation requeue events. Disabling the processor suppresses both kinds
-of processor-owned work.
+`autoClaimMintQuotes: false` suppresses the processor's startup and runtime automatic quote claims;
+disabling the processor omits them for the whole session. Either way, explicit quote and operation
+APIs remain available. `ops.mint.refresh(id)` can contact the mint and completes an eligible pending
+Mint Operation.
+
+Automatic claims run on processing triggers: startup discovery, a quote update and a newly pending
+Mint Operation. If a paid Quote Observation commits and its automatic claim fails before the Mint
+Operation enters execution, an identical later observation publishes no new quote update. The
+operation stays pending until the next trigger, such as a later quote change or the next Coco
+Session's startup discovery, or until the app reconciles it with `ops.mint.refresh(id)`.
+
+`await coco.waitForMintOperationProcessor()` resolves once no automatic claim is running or
+collected for a batch. It resolves immediately when the processor is disabled. Disposal discards
+collected claims and drains started ones, so a wait in progress also resolves.
 
 With `batchMintQuotes` (default `true`), claims from quote updates are collected over one processing
 turn (`processIntervalMs`) and, like the startup sweep, grouped into Batch Mint Operations per mint,
@@ -158,7 +169,7 @@ operation completion. Existing polling requests may still commit canonical obser
 Repair does not restart watchers or processors, rerun startup discovery, or recover operations.
 Use initialization configuration for owner selection, explicit operation recovery for reconciliation,
 and `dispose()` for final shutdown. Foreground repair does not replace background suspension or
-app-owned plugin synchronization, paid-quote requeueing and catch-up. See
+app-owned plugin synchronization and catch-up. See
 [Subscriptions](../starting/subscriptions.md) for foreground examples and the networking migration.
 
 ## Fixed-owner migration
@@ -190,3 +201,17 @@ operation-owned acquisition is still pending. Selected watcher dependencies neve
 Normal parent scans use cached evidence. Startup prefers sufficient cached evidence but currently
 retains bounded recovery for unresolved observations and already-authorized destination accounting.
 Explicit refresh/recovery remains available, and source proof release still requires fresh nonpayment confirmation under the shared child lock.
+
+## Mint requeue removal
+
+`requeuePaidMintQuotes()`, the `mint-op:requeue` event and the processor options
+`initialEnqueueDelayMs`, `baseRetryDelayMs` and `maxRetries` are removed with the processor's
+requeue queue. The automatic claims described for the
+[MintOperationProcessor](#mintoperationprocessor) are unchanged, and `processIntervalMs` still sets
+the batch-collection window.
+
+Requeue could only act on payments the Wallet had already observed. Apps that called it on foreground
+can drop the call and use `ensureSubscriptions()` to repair observation. To reconcile a known
+payment immediately, call `ops.mint.refresh(id)` for the pending Mint Operation; it can contact the
+mint. Remove the deleted options from configuration and any `mint-op:requeue` listeners from apps and
+plugins. There is no persistence migration.

@@ -73,7 +73,7 @@ import {
   HistoryApi,
   KeyRingApi,
   AuthApi,
-  OpsApi,
+  type OpsApi,
   SendOpsApi,
   ReceiveOpsApi,
   MeltOpsApi,
@@ -172,13 +172,8 @@ export interface CocoConfig {
     /** Mint operation processor (enabled by default) */
     mintOperationProcessor?: {
       disabled?: boolean;
-      /** Processing cadence in milliseconds. */
+      /** Window for collecting automatic quote claims into one batch, in milliseconds (default: 3000). */
       processIntervalMs?: number;
-      maxRetries?: number;
-      /** Base retry delay in milliseconds. */
-      baseRetryDelayMs?: number;
-      /** Initial queue delay in milliseconds. */
-      initialEnqueueDelayMs?: number;
       /** Automatically claim cached and newly observed Mint Quote value (default: true). */
       autoClaimMintQuotes?: boolean;
       /**
@@ -632,6 +627,11 @@ export class Manager {
     await this.mintSwapOperationProcessor?.start();
   }
 
+  /**
+   * Resolve once the Mint Operation Processor has no outstanding automatic claims, including
+   * claims collected for a batch that has not started. Resolves immediately when the processor is
+   * disabled, and once the processor has drained after disposal starts.
+   */
   async waitForMintOperationProcessor(): Promise<void> {
     await this.mintOperationProcessor?.waitForCompletion();
   }
@@ -737,42 +737,6 @@ export class Manager {
 
   private getChildLogger(moduleName: string): Logger {
     return this.logger.child ? this.logger.child({ module: moduleName }) : this.logger;
-  }
-
-  async requeuePaidMintQuotes(mintUrl?: string): Promise<{ requeued: string[] }> {
-    const requeued: string[] = [];
-    const pendingOperations = await this.mintOperationService.getPendingOperations();
-
-    for (const operation of pendingOperations) {
-      if (mintUrl && operation.mintUrl !== mintUrl) continue;
-
-      const assessment = await this.mintOperationService.getMintQuoteClaimability(
-        operation.mintUrl,
-        operation.method,
-        operation.quoteId,
-        {
-          requestedAmount: operation.amount,
-          targetOperationId: operation.id,
-        },
-      );
-      if (!assessment || (assessment.status !== 'claimable' && assessment.status !== 'complete')) {
-        continue;
-      }
-
-      const trusted = await this.mintService.isTrustedMint(operation.mintUrl);
-      if (!trusted) {
-        continue;
-      }
-
-      await this.eventBus.emit('mint-op:requeue', {
-        mintUrl: operation.mintUrl,
-        operationId: operation.id,
-        operation,
-      });
-      requeued.push(operation.quoteId);
-    }
-
-    return { requeued };
   }
 
   private createEventBus(): EventBus<CoreEvents> {
@@ -1089,6 +1053,7 @@ export class Manager {
     const paymentRequestReceiveTransportHandlerProvider =
       new PaymentRequestReceiveTransportHandlerProvider();
     const paymentRequestReceiveService = new PaymentRequestReceiveService(
+      transactionRunner,
       paymentRequestReceiveOperationRepository,
       paymentRequestReceiveAttemptRepository,
       receiveOperationService,
@@ -1175,7 +1140,7 @@ export class Manager {
       this.eventBus,
       this.mintSwapDisposal.signal,
     );
-    const ops = new OpsApi(send, receive, mintOps, melt, mintSwap);
+    const ops: OpsApi = { send, receive, mint: mintOps, melt, mintSwap };
     const quotes = new QuoteApi(this.quoteLifecycle);
     const auth = new AuthApi(this.authService);
     const paymentRequests = new PaymentRequestsApi(
