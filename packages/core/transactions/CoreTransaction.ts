@@ -60,7 +60,7 @@ export interface CoreTransaction {
   readonly meltQuotes: Pick<MeltQuoteRepository, 'getMeltQuote' | 'getMeltQuoteById'>;
   readonly receiveOperations: Pick<
     ReceiveOperationRepository,
-    'getById' | 'create' | 'transition' | 'delete'
+    'getById' | 'getByPaymentRequestAttemptId' | 'create' | 'transition' | 'delete'
   >;
   readonly paymentRequestReceiveOperations: Pick<
     PaymentRequestReceiveOperationRepository,
@@ -68,7 +68,15 @@ export interface CoreTransaction {
   >;
   readonly paymentRequestReceiveAttempts: Pick<
     PaymentRequestReceiveAttemptRepository,
-    'getByRequestOperationId'
+    | 'getById'
+    | 'update'
+    | 'delete'
+    | 'getByReceiveOperationId'
+    | 'getByRequestOperationId'
+    | 'getByPayloadHash'
+    | 'getByRequestIdAndPayloadHash'
+    | 'getByTransportMessageId'
+    | 'create'
   >;
   readonly sendOperations: Pick<
     SendOperationRepository,
