@@ -6,9 +6,12 @@ import {
   PaymentRequestTransportType,
   type NUT10Option,
   type P2PKOptions,
+  type PaymentRequestPayload,
+  type Proof,
   type Token,
 } from '@cashu/cashu-ts';
 import { PaymentRequestError } from '../models/Error';
+import type { CoreProof } from '../types.ts';
 import type { BalanceQueries } from '../proofs/BalanceQueries.ts';
 import type { MintService } from '../services/MintService.ts';
 import type {
@@ -146,6 +149,31 @@ export type {
   Transport,
 };
 
+function toWireProof(proof: Proof): Proof {
+  const {
+    mintUrl: _mintUrl,
+    unit: _unit,
+    state: _state,
+    usedByOperationId: _usedByOperationId,
+    createdByOperationId: _createdByOperationId,
+    ...wireProof
+  } = proof as CoreProof;
+  return wireProof;
+}
+
+function buildHttpPaymentRequestPayload(
+  token: Token,
+  request: Pick<ResolvedPaymentRequest, 'paymentRequest' | 'unit'>,
+): PaymentRequestPayload {
+  return {
+    ...(request.paymentRequest.id !== undefined ? { id: request.paymentRequest.id } : {}),
+    ...(token.memo !== undefined ? { memo: token.memo } : {}),
+    mint: token.mint,
+    unit: token.unit || request.unit,
+    proofs: token.proofs.map(toWireProof),
+  };
+}
+
 export class PaymentRequestService {
   private readonly sendOperationService: SendOperationService;
   private readonly balanceQueries: BalanceQueries;
@@ -255,10 +283,11 @@ export class PaymentRequestService {
         const { operation, token } = await this.sendOperationService.execute(
           transaction.sendOperation,
         );
+        const payload = buildHttpPaymentRequestPayload(token, transaction.request);
         const response = await fetch(transaction.request.transport.url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSONInt.stringify(token),
+          body: JSONInt.stringify(payload),
         });
         this.logger?.debug('HTTP payment request completed', {
           mintUrl: transaction.sendOperation.mintUrl,
