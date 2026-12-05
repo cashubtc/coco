@@ -115,7 +115,7 @@ if (prepared.transport.type === 'inband') {
 
 ### HTTP Transport
 
-With HTTP transport, tokens are automatically POSTed to a URL specified in the payment request.
+With HTTP transport, a NUT-18 `PaymentRequestPayload` (including `id` when present on the request) is automatically POSTed to the URL specified in the payment request.
 
 ```ts
 const prepared = await coco.paymentRequests.parse(paymentRequest);

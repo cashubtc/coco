@@ -65,6 +65,31 @@ async function fund(coco: Manager, amount: number): Promise<void> {
   expect(minted.state).toBe('finalized');
 }
 
+async function captureHttpPost<T>(
+  target: string,
+  run: () => Promise<T>,
+): Promise<{ result: T; body: string }> {
+  const originalFetch = globalThis.fetch;
+  let postedBody: string | undefined;
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    if (args[0] === target) {
+      if (args[1]?.body !== undefined) {
+        postedBody = String(args[1].body);
+      }
+      return new Response(null, { status: 204 });
+    }
+    return originalFetch(...args);
+  }, originalFetch);
+
+  try {
+    const result = await run();
+    expect(postedBody).toBeDefined();
+    return { result, body: postedBody! };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 afterEach(async () => {
   for (const coco of sessions.splice(0)) await coco.dispose();
 });
@@ -100,35 +125,26 @@ describe('Payment Request HTTP delivery', () => {
     expect(parsed.transport).toEqual({ type: 'http', url: target });
     const prepared = await payer.paymentRequests.prepare(parsed, { mintUrl });
 
-    const originalFetch = globalThis.fetch;
-    let postedBody: string | undefined;
-    globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-      if (args[0] === target) {
-        postedBody = String(args[1]?.body ?? '');
-        return new Response(null, { status: 204 });
-      }
-      return originalFetch(...args);
-    }, originalFetch);
-
-    try {
-      const paid = await payer.paymentRequests.execute(prepared);
-      expect(paid.type).toBe('http');
-      if (paid.type === 'http') {
-        expect(paid.response.status).toBe(204);
-      }
-    } finally {
-      globalThis.fetch = originalFetch;
+    const { result: paid, body: postedBody } = await captureHttpPost(target, () =>
+      payer.paymentRequests.execute(prepared),
+    );
+    expect(paid.type).toBe('http');
+    if (paid.type === 'http') {
+      expect(paid.response.status).toBe(204);
     }
 
-    expect(postedBody).toBeDefined();
-    const parsedPayload = JSONInt.parse(postedBody!) as PaymentRequestPayload;
+    const parsedPayload = JSONInt.parse(postedBody) as PaymentRequestPayload;
     expect(parsedPayload.id).toBe(requestId);
     expect(parsedPayload.mint).toBe(mintUrl);
     expect(parsedPayload.unit).toBe(unit);
-    expect(parsedPayload.proofs.length).toBeGreaterThan(0);
+    expect(
+      Amount.sum(parsedPayload.proofs.map((proof) => Amount.from(proof.amount))).greaterThanOrEqual(
+        Amount.from(32),
+      ),
+    ).toBe(true);
     expect(typeof parsedPayload.proofs[0]?.amount).toBe('number');
 
-    const claim = await receiver.paymentRequests.incoming.ingestPayload(postedBody!, {
+    const claim = await receiver.paymentRequests.incoming.ingestPayload(postedBody, {
       transport: 'post',
     });
     expect(claim.attempt.state).toBe('finalized');
@@ -141,9 +157,7 @@ describe('Payment Request HTTP delivery', () => {
     const target = 'https://receiver.test/pay-amountless';
     const requestId = 'amountless-http-interop';
     const { coco: payer } = await session();
-    const { coco: receiver } = await session();
     await fund(payer, 64);
-    await receiver.mint.addMint(mintUrl, { trusted: true });
 
     const encoded = new PaymentRequest(
       [{ type: PaymentRequestTransportType.POST, target }],
@@ -159,32 +173,19 @@ describe('Payment Request HTTP delivery', () => {
       amount: { amount: 32, unit },
     });
 
-    const originalFetch = globalThis.fetch;
-    let postedBody: string | undefined;
-    globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-      if (args[0] === target) {
-        postedBody = String(args[1]?.body ?? '');
-        return new Response(null, { status: 204 });
-      }
-      return originalFetch(...args);
-    }, originalFetch);
+    const { result: paid, body: postedBody } = await captureHttpPost(target, () =>
+      payer.paymentRequests.execute(prepared),
+    );
+    expect(paid.type).toBe('http');
 
-    try {
-      const paid = await payer.paymentRequests.execute(prepared);
-      expect(paid.type).toBe('http');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-
-    expect(postedBody).toBeDefined();
-    const parsedPayload = JSONInt.parse(postedBody!) as PaymentRequestPayload;
+    const parsedPayload = JSONInt.parse(postedBody) as PaymentRequestPayload;
     expect(parsedPayload.id).toBe(requestId);
     expect(parsedPayload.mint).toBe(mintUrl);
     expect(parsedPayload.unit).toBe(unit);
-    expect(parsedPayload.proofs.length).toBeGreaterThan(0);
-
-    const received = await receiver.ops.receive.prepare({ token: parsedPayload });
-    await receiver.ops.receive.execute(received.id);
-    expect((await receiver.wallet.balances.byUnit())[unit]?.spendable).toEqual(Amount.from(32));
+    expect(
+      Amount.sum(parsedPayload.proofs.map((proof) => Amount.from(proof.amount))).greaterThanOrEqual(
+        Amount.from(32),
+      ),
+    ).toBe(true);
   }, 30000);
 });

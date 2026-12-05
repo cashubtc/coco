@@ -7,9 +7,11 @@ import {
   type NUT10Option,
   type P2PKOptions,
   type PaymentRequestPayload,
+  type Proof,
   type Token,
 } from '@cashu/cashu-ts';
 import { PaymentRequestError } from '../models/Error';
+import type { CoreProof } from '../types.ts';
 import type { BalanceQueries } from '../proofs/BalanceQueries.ts';
 import type { MintService } from '../services/MintService.ts';
 import type {
@@ -147,7 +149,19 @@ export type {
   Transport,
 };
 
-export function buildHttpPaymentRequestPayload(
+function toWireProof(proof: Proof): Proof {
+  const {
+    mintUrl: _mintUrl,
+    unit: _unit,
+    state: _state,
+    usedByOperationId: _usedByOperationId,
+    createdByOperationId: _createdByOperationId,
+    ...wireProof
+  } = proof as CoreProof;
+  return wireProof;
+}
+
+function buildHttpPaymentRequestPayload(
   token: Token,
   request: Pick<ResolvedPaymentRequest, 'paymentRequest' | 'unit'>,
 ): PaymentRequestPayload {
@@ -156,7 +170,7 @@ export function buildHttpPaymentRequestPayload(
     ...(token.memo !== undefined ? { memo: token.memo } : {}),
     mint: token.mint,
     unit: token.unit || request.unit,
-    proofs: token.proofs,
+    proofs: token.proofs.map(toWireProof),
   };
 }
 

@@ -7,7 +7,6 @@ import {
   type Token,
 } from '@cashu/cashu-ts';
 import {
-  buildHttpPaymentRequestPayload,
   PaymentRequestService,
   type PreparedPaymentRequest,
   type ResolvedPaymentRequest,
@@ -1020,68 +1019,6 @@ describe('PaymentRequestService', () => {
     });
   });
 
-  describe('buildHttpPaymentRequestPayload', () => {
-    it('includes request id and serializes numeric proof amounts', () => {
-      const request = createResolvedRequest({
-        id: 'test-id',
-        amount: Amount.from(100),
-        transport: { type: 'http', url: testHttpTarget },
-      });
-
-      const payload = buildHttpPaymentRequestPayload(mockToken, request);
-      const raw = JSONInt.stringify(payload)!;
-      expect(raw).not.toContain('"amount":"100"');
-      const parsed = JSONInt.parse(raw) as Record<string, unknown>;
-      expect(parsed).toEqual({
-        id: 'test-id',
-        mint: mockToken.mint,
-        unit: mockToken.unit,
-        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
-      });
-    });
-
-    it('omits id when the payment request has no id', () => {
-      const request = createResolvedRequest({
-        id: undefined,
-        amount: Amount.from(100),
-        transport: { type: 'http', url: testHttpTarget },
-      });
-
-      const payload = buildHttpPaymentRequestPayload(mockToken, request);
-      const parsed = JSONInt.parse(JSONInt.stringify(payload)!) as Record<string, unknown>;
-      expect('id' in parsed).toBe(false);
-      expect(parsed).toEqual({
-        mint: mockToken.mint,
-        unit: mockToken.unit,
-        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
-      });
-    });
-
-    it('forwards token memo and falls back to request unit when token unit is absent', () => {
-      const request = createResolvedRequest({
-        id: 'memo-req-id',
-        amount: Amount.from(100),
-        unit: 'usd',
-        transport: { type: 'http', url: testHttpTarget },
-      });
-      const tokenWithMemoWithoutUnit: Token = {
-        mint: mockToken.mint,
-        proofs: mockToken.proofs,
-        memo: 'coffee',
-      };
-
-      const payload = buildHttpPaymentRequestPayload(tokenWithMemoWithoutUnit, request);
-      const parsed = JSONInt.parse(JSONInt.stringify(payload)!) as Record<string, unknown>;
-      expect(parsed).toEqual({
-        id: 'memo-req-id',
-        memo: 'coffee',
-        mint: tokenWithMemoWithoutUnit.mint,
-        unit: 'usd',
-        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
-      });
-    });
-  });
-
   describe('execute', () => {
     it('should execute an inband payment request and return the token', async () => {
       const prepared = createPreparedRequest(createResolvedRequest({ amount: Amount.from(100) }));
@@ -1156,6 +1093,143 @@ describe('PaymentRequestService', () => {
         expect(result.response.status).toBe(200);
         expect(result.operation).toBe(mockPendingOperation);
       }
+    });
+
+    it('should omit id in HTTP POST payload when the payment request has no id', async () => {
+      const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
+      // @ts-ignore
+      globalThis.fetch = async (input: string, init?: RequestInit) => {
+        fetchCalls.push({ input, init });
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      };
+
+      const prepared = createPreparedRequest(
+        createResolvedRequest({
+          id: undefined,
+          amount: Amount.from(100),
+          transport: { type: 'http', url: testHttpTarget },
+        }),
+      );
+
+      await service.execute(prepared);
+
+      const parsedBody = JSONInt.parse(String(fetchCalls[0]?.init?.body)) as Record<
+        string,
+        unknown
+      >;
+      expect('id' in parsedBody).toBe(false);
+      expect(parsedBody).toEqual({
+        mint: mockToken.mint,
+        unit: mockToken.unit,
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
+    });
+
+    it('should forward token memo and fall back to request unit in HTTP POST payload', async () => {
+      const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
+      // @ts-ignore
+      globalThis.fetch = async (input: string, init?: RequestInit) => {
+        fetchCalls.push({ input, init });
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      };
+
+      const tokenWithMemoWithoutUnit: Token = {
+        mint: mockToken.mint,
+        proofs: mockToken.proofs,
+        memo: 'coffee',
+      };
+      (
+        mockSendOperationService.execute as unknown as ReturnType<typeof mock>
+      ).mockResolvedValueOnce({
+        operation: mockPendingOperation,
+        token: tokenWithMemoWithoutUnit,
+      });
+
+      const prepared = createPreparedRequest(
+        createResolvedRequest({
+          id: 'memo-req-id',
+          amount: Amount.from(100),
+          unit: 'usd',
+          transport: { type: 'http', url: testHttpTarget },
+        }),
+      );
+
+      await service.execute(prepared);
+
+      const parsedBody = JSONInt.parse(String(fetchCalls[0]?.init?.body)) as Record<
+        string,
+        unknown
+      >;
+      expect(parsedBody).toEqual({
+        id: 'memo-req-id',
+        memo: 'coffee',
+        mint: tokenWithMemoWithoutUnit.mint,
+        unit: 'usd',
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
+    });
+
+    it('should strip wallet-internal CoreProof fields from HTTP POST payload proofs', async () => {
+      const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
+      // @ts-ignore
+      globalThis.fetch = async (input: string, init?: RequestInit) => {
+        fetchCalls.push({ input, init });
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      };
+
+      const coreProof = {
+        id: 'keyset-1',
+        amount: Amount.from(100),
+        secret: 'secret-1',
+        C: 'C-1',
+        dleq: { e: 'e-1', s: 's-1', r: 'r-1' },
+        witness: 'witness-1',
+        mintUrl: testMintUrl,
+        unit: 'sat',
+        state: 'inflight',
+        usedByOperationId: 'send-op-1',
+        createdByOperationId: 'mint-op-1',
+      };
+      (
+        mockSendOperationService.execute as unknown as ReturnType<typeof mock>
+      ).mockResolvedValueOnce({
+        operation: mockPendingOperation,
+        token: {
+          mint: testMintUrl,
+          unit: 'sat',
+          proofs: [coreProof],
+        },
+      });
+
+      const prepared = createPreparedRequest(
+        createResolvedRequest({
+          id: 'exact-send-id',
+          amount: Amount.from(100),
+          transport: { type: 'http', url: testHttpTarget },
+        }),
+      );
+
+      await service.execute(prepared);
+
+      const parsedBody = JSONInt.parse(String(fetchCalls[0]?.init?.body)) as Record<
+        string,
+        unknown
+      >;
+      expect(parsedBody).toEqual({
+        id: 'exact-send-id',
+        mint: testMintUrl,
+        unit: 'sat',
+        proofs: [
+          {
+            id: 'keyset-1',
+            amount: 100,
+            secret: 'secret-1',
+            C: 'C-1',
+            dleq: { e: 'e-1', s: 's-1', r: 'r-1' },
+            witness: 'witness-1',
+          },
+        ],
+      });
     });
 
     it('should execute an HTTP P2PK payment request with a NUT-18 PaymentRequestPayload', async () => {
