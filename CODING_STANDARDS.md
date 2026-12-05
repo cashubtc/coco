@@ -82,8 +82,9 @@ preflight -> authorize in run() -> remote I/O -> apply in run() -> publish
 - Publish events only after `run()` returns. Transitions and capabilities return results and never
   emit. Delivery is best effort, and a listener failure neither undoes the commit nor replays a
   remote effect.
-- In-memory locks reduce contention. Correctness comes from durable revisions or conditional
-  transitions checked inside the transaction.
+- Use durable revisions or conditional transitions to guard local commits. In-memory locks coordinate
+  work within one Coco Session. For Mint Swap, the host must ensure that only one Coco Session per
+  Wallet store drives network effects. See [ADR-0020](packages/core/docs/adr/0020-mint-swap-exclusively-coordinates-its-children.md#consequences).
 - A capability exists to hold a rule. Do not expose raw counters so that a workflow can rebuild
   allocation, and do not wrap a scoped repository in a class that only forwards.
 - `CoreTransaction`, `Transition` and the runner stay out of package entry points.
