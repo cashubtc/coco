@@ -7,6 +7,7 @@ import {
   type Token,
 } from '@cashu/cashu-ts';
 import {
+  buildHttpPaymentRequestPayload,
   PaymentRequestService,
   type PreparedPaymentRequest,
   type ResolvedPaymentRequest,
@@ -85,12 +86,14 @@ describe('PaymentRequestService', () => {
 
   const createResolvedRequest = (
     options: {
+      id?: string;
       amount?: Amount;
       allowedMints?: string[];
       transport?: ResolvedPaymentRequest['transport'];
       unit?: string;
     } = {},
   ): ResolvedPaymentRequest => {
+    const id = 'id' in options ? options.id : 'test-id';
     const transport = options.transport ?? { type: 'inband' as const };
     const allowedMints = options.allowedMints ?? [testMintUrl];
     const paymentRequestTransport =
@@ -101,7 +104,7 @@ describe('PaymentRequestService', () => {
     return {
       paymentRequest: new PaymentRequest(
         paymentRequestTransport,
-        'test-id',
+        id,
         options.amount,
         options.unit ?? 'sat',
         allowedMints,
@@ -1017,6 +1020,68 @@ describe('PaymentRequestService', () => {
     });
   });
 
+  describe('buildHttpPaymentRequestPayload', () => {
+    it('includes request id and serializes numeric proof amounts', () => {
+      const request = createResolvedRequest({
+        id: 'test-id',
+        amount: Amount.from(100),
+        transport: { type: 'http', url: testHttpTarget },
+      });
+
+      const payload = buildHttpPaymentRequestPayload(mockToken, request);
+      const raw = JSONInt.stringify(payload)!;
+      expect(raw).not.toContain('"amount":"100"');
+      const parsed = JSONInt.parse(raw) as Record<string, unknown>;
+      expect(parsed).toEqual({
+        id: 'test-id',
+        mint: mockToken.mint,
+        unit: mockToken.unit,
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
+    });
+
+    it('omits id when the payment request has no id', () => {
+      const request = createResolvedRequest({
+        id: undefined,
+        amount: Amount.from(100),
+        transport: { type: 'http', url: testHttpTarget },
+      });
+
+      const payload = buildHttpPaymentRequestPayload(mockToken, request);
+      const parsed = JSONInt.parse(JSONInt.stringify(payload)!) as Record<string, unknown>;
+      expect('id' in parsed).toBe(false);
+      expect(parsed).toEqual({
+        mint: mockToken.mint,
+        unit: mockToken.unit,
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
+    });
+
+    it('forwards token memo and falls back to request unit when token unit is absent', () => {
+      const request = createResolvedRequest({
+        id: 'memo-req-id',
+        amount: Amount.from(100),
+        unit: 'usd',
+        transport: { type: 'http', url: testHttpTarget },
+      });
+      const tokenWithMemoWithoutUnit: Token = {
+        mint: mockToken.mint,
+        proofs: mockToken.proofs,
+        memo: 'coffee',
+      };
+
+      const payload = buildHttpPaymentRequestPayload(tokenWithMemoWithoutUnit, request);
+      const parsed = JSONInt.parse(JSONInt.stringify(payload)!) as Record<string, unknown>;
+      expect(parsed).toEqual({
+        id: 'memo-req-id',
+        memo: 'coffee',
+        mint: tokenWithMemoWithoutUnit.mint,
+        unit: 'usd',
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
+    });
+  });
+
   describe('execute', () => {
     it('should execute an inband payment request and return the token', async () => {
       const prepared = createPreparedRequest(createResolvedRequest({ amount: Amount.from(100) }));
@@ -1055,7 +1120,7 @@ describe('PaymentRequestService', () => {
       }
     });
 
-    it('should execute an HTTP payment request and POST the token', async () => {
+    it('should execute an HTTP payment request and POST a NUT-18 PaymentRequestPayload', async () => {
       const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
       // @ts-ignore
       globalThis.fetch = async (input: string, init?: RequestInit) => {
@@ -1078,15 +1143,22 @@ describe('PaymentRequestService', () => {
       expect(fetchCalls[0]?.input).toBe(testHttpTarget);
       expect(fetchCalls[0]?.init?.method).toBe('POST');
       expect(fetchCalls[0]?.init?.headers).toEqual({ 'Content-Type': 'application/json' });
-      expect(fetchCalls[0]?.init?.body).toBe(JSONInt.stringify(mockToken));
-      expect(fetchCalls[0]?.init?.body).not.toContain('"amount":"100"');
+      const rawBody = String(fetchCalls[0]?.init?.body);
+      expect(rawBody).not.toContain('"amount":"100"');
+      const parsedBody = JSONInt.parse(rawBody) as Record<string, unknown>;
+      expect(parsedBody).toEqual({
+        id: 'test-id',
+        mint: mockToken.mint,
+        unit: mockToken.unit,
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
       if (result.type === 'http') {
         expect(result.response.status).toBe(200);
         expect(result.operation).toBe(mockPendingOperation);
       }
     });
 
-    it('should execute an HTTP P2PK payment request without changing POST payload format', async () => {
+    it('should execute an HTTP P2PK payment request with a NUT-18 PaymentRequestPayload', async () => {
       const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
       // @ts-ignore
       globalThis.fetch = async (input: string, init?: RequestInit) => {
@@ -1117,7 +1189,16 @@ describe('PaymentRequestService', () => {
       expect(fetchCalls[0]?.input).toBe(testHttpTarget);
       expect(fetchCalls[0]?.init?.method).toBe('POST');
       expect(fetchCalls[0]?.init?.headers).toEqual({ 'Content-Type': 'application/json' });
-      expect(fetchCalls[0]?.init?.body).toBe(JSONInt.stringify(mockToken));
+      const parsedBody = JSONInt.parse(String(fetchCalls[0]?.init?.body)) as Record<
+        string,
+        unknown
+      >;
+      expect(parsedBody).toEqual({
+        id: 'test-id',
+        mint: mockToken.mint,
+        unit: mockToken.unit,
+        proofs: [{ id: 'keyset-1', amount: 100, secret: 'secret-1', C: 'C-1' }],
+      });
       if (result.type === 'http') {
         expect(result.response.status).toBe(200);
         expect(result.operation).toBe(mockPendingOperation);
