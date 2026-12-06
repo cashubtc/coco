@@ -1,17 +1,26 @@
 import { describe, it, expect } from 'bun:test';
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { MemoryAuthSessionRepository } from '../../repositories/memory/MemoryAuthSessionRepository';
 import { MemoryCounterRepository } from '../../repositories/memory/MemoryCounterRepository';
+import { MemoryHistoryRepository } from '../../repositories/memory/MemoryHistoryRepository';
 import { MemoryKeyRingRepository } from '../../repositories/memory/MemoryKeyRingRepository';
+import { MemoryLegacyMintQuoteRepository } from '../../repositories/memory/MemoryLegacyMintQuoteRepository';
 import { MemoryMeltOperationRepository } from '../../repositories/memory/MemoryMeltOperationRepository';
+import { MemoryMeltQuoteRepository } from '../../repositories/memory/MemoryMeltQuoteRepository';
 import { MemoryMintOperationRepository } from '../../repositories/memory/MemoryMintOperationRepository';
+import { MemoryMintQuoteRepository } from '../../repositories/memory/MemoryMintQuoteRepository';
+import { MemoryPaymentRequestReceiveAttemptRepository } from '../../repositories/memory/MemoryPaymentRequestReceiveRepository';
 import { MemoryKeysetRepository } from '../../repositories/memory/MemoryKeysetRepository';
 import { MemoryMintRepository } from '../../repositories/memory/MemoryMintRepository';
 import type { AuthSession } from '../../models/AuthSession';
+import type { LegacyHistoryEntry } from '../../models/History';
 import type { Keypair } from '../../models/Keypair';
+import type { MeltQuote } from '../../models/MeltQuote';
 import type { Mint } from '../../models/Mint';
+import type { MintQuote } from '../../models/MintQuote';
 import type { MeltOperation } from '../../operations/melt/MeltOperation';
 import type { MintOperation } from '../../operations/mint/MintOperation';
+import type { PaymentRequestReceiveAttempt } from '../../operations/paymentRequestReceive/PaymentRequestReceiveOperation';
 
 const mintUrl = 'https://mint.test';
 
@@ -124,5 +133,148 @@ describe('memory repositories own their stored values', () => {
       const stored = (await repo.getById('op')) as unknown as { nested: { secrets: string[] } };
       expect(stored.nested.secrets).toEqual(['a']);
     }
+  });
+
+  it('mint quote writes and reads keep nested quote data detached', async () => {
+    const repo = new MemoryMintQuoteRepository();
+    const quote: MintQuote<'bolt11'> = {
+      mintUrl,
+      method: 'bolt11',
+      quoteId: 'mq',
+      quote: 'mq',
+      request: 'lnbc1',
+      unit: 'sat',
+      expiry: null,
+      reusable: false,
+      amount: Amount.from(10),
+      amountPaid: Amount.from(0),
+      amountIssued: Amount.from(0),
+      remoteUpdatedAt: null,
+      state: 'UNPAID',
+      quoteData: { amount: Amount.from(10) },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    await repo.upsertMintQuote(quote);
+    const read = async () =>
+      (await repo.getMintQuote(mintUrl, 'bolt11', 'mq')) as MintQuote<'bolt11'> | null;
+
+    quote.quoteData.amount = Amount.from(99);
+    (await read())!.quoteData.amount = Amount.from(98);
+    (
+      (await repo.getMintQuoteById({ mintUrl, quoteId: 'mq' })) as MintQuote<'bolt11'>
+    ).quoteData.amount = Amount.from(97);
+    ((await repo.getPendingMintQuotes())[0] as MintQuote<'bolt11'>).quoteData.amount =
+      Amount.from(96);
+
+    const stored = await read();
+    expect(stored!.quoteData.amount.equals(Amount.from(10))).toBe(true);
+  });
+
+  it('melt quote writes and reads keep change signatures detached', async () => {
+    const repo = new MemoryMeltQuoteRepository();
+    const signature = { id: 'ks', amount: 1, C_: 'c_' } as unknown as SerializedBlindedSignature;
+    const change = [signature];
+    const quote = {
+      mintUrl,
+      method: 'bolt11',
+      quoteId: 'mq',
+      quote: 'mq',
+      request: 'lnbc1',
+      amount: Amount.from(5),
+      unit: 'sat',
+      expiry: 1,
+      state: 'UNPAID',
+      fee_reserve: Amount.from(1),
+      change,
+      createdAt: 1,
+      updatedAt: 1,
+    } as MeltQuote<'bolt11'>;
+    const returned = await repo.upsertMeltQuote(quote);
+
+    change.push(signature);
+    returned.change!.push(signature);
+    (await repo.getMeltQuote(mintUrl, 'bolt11', 'mq'))!.change!.push(signature);
+    (await repo.getMeltQuoteById({ mintUrl, quoteId: 'mq' }))!.change!.push(signature);
+    (await repo.getPendingMeltQuotes())[0]!.change!.push(signature);
+
+    const stored = await repo.getMeltQuote(mintUrl, 'bolt11', 'mq');
+    expect(stored!.change).toHaveLength(1);
+  });
+
+  it('legacy mint quote writes and list reads are detached', async () => {
+    const repo = new MemoryLegacyMintQuoteRepository();
+    const quote: MintQuote<'bolt12'> = {
+      mintUrl,
+      method: 'bolt12',
+      quoteId: 'lq',
+      quote: 'lq',
+      request: 'lno1',
+      unit: 'sat',
+      expiry: null,
+      reusable: true,
+      amountPaid: Amount.from(0),
+      amountIssued: Amount.from(0),
+      remoteUpdatedAt: null,
+      quoteData: { pubkey: 'original' },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    await repo.upsertMintQuote(quote);
+
+    quote.quoteData.pubkey = 'changed';
+    ((await repo.getPendingLegacyMintQuotes())[0] as MintQuote<'bolt12'>).quoteData.pubkey =
+      'changed';
+
+    const stored = (await repo.getPendingLegacyMintQuotes())[0] as MintQuote<'bolt12'>;
+    expect(stored.quoteData.pubkey).toBe('original');
+  });
+
+  it('legacy history writes and reads are detached', async () => {
+    const repo = new MemoryHistoryRepository();
+    const metadata = { note: 'original' };
+    const returned = await repo.addLegacyHistoryEntry({
+      legacyHistoryId: 1,
+      type: 'mint',
+      createdAt: 1,
+      mintUrl,
+      unit: 'sat',
+      amount: Amount.from(2),
+      metadata,
+    });
+    const readFirst = async () =>
+      (await repo.getPaginatedHistoryEntries(10, 0))[0] as LegacyHistoryEntry;
+
+    metadata.note = 'changed';
+    returned.metadata!.note = 'changed';
+    (await readFirst()).metadata!.note = 'changed';
+
+    expect((await readFirst()).metadata).toEqual({ note: 'original' });
+  });
+
+  it('payment request attempt payloads keep proof material detached', async () => {
+    const repo = new MemoryPaymentRequestReceiveAttemptRepository();
+    const proof = { id: 'ks', amount: 1, secret: 's', C: 'c', dleq: { e: 'e', s: 's', r: 'r' } };
+    const attempt = {
+      id: 'a1',
+      requestOperationId: 'op1',
+      transport: 'nostr',
+      payloadHash: 'h1',
+      mintUrl,
+      unit: 'sat',
+      grossAmount: Amount.from(1),
+      state: 'received',
+      payload: { mint: mintUrl, unit: 'sat', proofs: [proof] },
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as PaymentRequestReceiveAttempt;
+    await repo.create(attempt);
+    const readDleq = async () =>
+      (await repo.getById('a1'))!.payload!.proofs[0] as unknown as { dleq: { e: string } };
+
+    proof.dleq.e = 'changed';
+    (await readDleq()).dleq.e = 'changed';
+
+    expect((await readDleq()).dleq.e).toBe('e');
   });
 });

@@ -17,11 +17,14 @@ export class MemoryLegacyMintQuoteRepository implements LegacyMintQuoteRepositor
   async upsertMintQuote(quote: MintQuote): Promise<void> {
     const normalizedMintUrl = normalizeMintUrl(quote.mintUrl);
     const key = this.makeKey(normalizedMintUrl, quote.method, quote.quoteId);
-    this.quotes.set(key, {
-      ...quote,
-      mintUrl: normalizedMintUrl,
-      quote: quote.quoteId,
-    });
+    this.quotes.set(
+      key,
+      cloneMemoryValue({
+        ...quote,
+        mintUrl: normalizedMintUrl,
+        quote: quote.quoteId,
+      }),
+    );
   }
 
   async getPendingLegacyMintQuotes(mintUrl?: string): Promise<MintQuote[]> {
@@ -29,7 +32,7 @@ export class MemoryLegacyMintQuoteRepository implements LegacyMintQuoteRepositor
     const result: MintQuote[] = [];
     for (const quote of this.quotes.values()) {
       if (normalizedMintUrl && quote.mintUrl !== normalizedMintUrl) continue;
-      if (isMintQuotePending(quote)) result.push({ ...quote });
+      if (isMintQuotePending(quote)) result.push(cloneMemoryValue(quote));
     }
     return result;
   }

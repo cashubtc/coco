@@ -72,9 +72,11 @@ export class MemoryHistoryRepository implements HistoryProjectionRepository {
   }
 
   async addLegacyHistoryEntry(history: LegacyHistoryRowInput): Promise<LegacyHistoryEntry> {
-    const entry = projectLegacyHistoryRow(history);
+    // projectLegacyHistoryRow carries nested row fields such as `metadata` by reference, so the
+    // stored entry and the returned one are both detached from the caller's input and each other.
+    const entry = cloneMemoryValue(projectLegacyHistoryRow(history));
     this.legacyEntries.push(entry);
-    return entry;
+    return cloneMemoryValue(entry);
   }
 
   async getSendHistoryEntry(
@@ -210,24 +212,26 @@ export class MemoryHistoryRepository implements HistoryProjectionRepository {
       }
     }
 
-    return this.legacyEntries.filter((entry) => {
-      if (
-        entry.operationId &&
-        operationKeys.has(this.operationKey(entry.type, entry.operationId))
-      ) {
-        return false;
-      }
+    return this.legacyEntries
+      .filter((entry) => {
+        if (
+          entry.operationId &&
+          operationKeys.has(this.operationKey(entry.type, entry.operationId))
+        ) {
+          return false;
+        }
 
-      if (
-        (entry.type === 'mint' || entry.type === 'melt') &&
-        entry.quoteId &&
-        quoteKeys.has(this.quoteKey(entry.type, entry.mintUrl, entry.quoteId))
-      ) {
-        return false;
-      }
+        if (
+          (entry.type === 'mint' || entry.type === 'melt') &&
+          entry.quoteId &&
+          quoteKeys.has(this.quoteKey(entry.type, entry.mintUrl, entry.quoteId))
+        ) {
+          return false;
+        }
 
-      return true;
-    });
+        return true;
+      })
+      .map((entry) => cloneMemoryValue(entry));
   }
 
   private operationKey(type: HistoryType, operationId: string): string {
