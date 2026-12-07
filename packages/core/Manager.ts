@@ -412,7 +412,7 @@ export class Manager {
     this.subscriptions = this.createSubscriptionManager(webSocketFactory, subscriptions);
     if (!watchers?.mintOperationWatcher?.disabled) {
       this.mintOperationWatcher = new MintOperationWatcherService(
-        this.subscriptions,
+        SubscriptionManager.forMintQuoteWatcher(this.subscriptions),
         this.mintService,
         this.mintOperationService,
         this.quoteLifecycle,

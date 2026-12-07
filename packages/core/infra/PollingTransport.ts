@@ -17,12 +17,14 @@ type Task = {
   subId?: string; // undefined for proof batch sentinel
   kind: SubscribeParams['kind'];
   filter?: string; // single id per subscription (quotes); not used for proof batch
-  retainsFilter?: (filter: string) => boolean;
+  watchedQuoteIds?: ReadonlySet<string>;
   batch?: boolean; // true for proof_state batch sentinel
 };
 
 function isRetained(task: Task): boolean {
-  return !task.retainsFilter || (task.filter !== undefined && task.retainsFilter(task.filter));
+  return (
+    !task.watchedQuoteIds || (task.filter !== undefined && task.watchedQuoteIds.has(task.filter))
+  );
 }
 
 type MintScheduler = {
@@ -108,7 +110,7 @@ export class PollingTransport implements RealTimeTransport {
     this.ensureScheduler(mintUrl);
   }
 
-  send(mintUrl: string, req: WsRequest, retainsFilter?: (filter: string) => boolean): void {
+  send(mintUrl: string, req: WsRequest, watchedQuoteIds?: ReadonlySet<string>): void {
     mintUrl = normalizeMintUrl(mintUrl);
     if (req.method === 'subscribe') {
       const params = req.params as SubscribeParams;
@@ -205,7 +207,7 @@ export class PollingTransport implements RealTimeTransport {
           return;
         }
         for (const filter of filters) {
-          scheduler.queue.push({ subId, kind: params.kind, filter, retainsFilter });
+          scheduler.queue.push({ subId, kind: params.kind, filter, watchedQuoteIds });
         }
       }
 

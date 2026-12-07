@@ -205,10 +205,10 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     expect(sockets).toHaveLength(2);
   });
 
-  it.each([false, true])(
-    'retires one mint quote from shared polls and reconnects (additional subscriber=%s)',
-    async (additionalSubscriber) => {
-      const h = await createBatchMintHarness();
+  it.each(['single', 'batch'] as const)(
+    'retires one mint quote from %s polls and shared WebSocket replays',
+    async (polling) => {
+      const h = await createBatchMintHarness({ nut29: polling === 'single' ? null : undefined });
       try {
         const a = await h.quote({ quote: 'A', method: 'bolt11', amount: 1, amountPaid: 0 });
         const b = await h.quote({ quote: 'B', method: 'bolt11', amount: 1, amountPaid: 0 });
@@ -220,13 +220,20 @@ describe('Manager.ensureSubscriptions networking repair', () => {
         const quote = (quoteId: string) =>
           coco.quotes.mint.get({ mintUrl: h.mint.mintUrl, quoteId });
 
-        const batchRequests = () => h.mint.requests.filter((r) => r.path.endsWith('/bolt11/check'));
-        expect(batchRequests().map((r) => r.body)).toEqual([{ quotes: ['A', 'B'] }]);
+        const poll = async () => {
+          fire(now + 100);
+          await settle();
+        };
+        const quoteRequests = () =>
+          h.mint.requests.filter((r) => r.path.startsWith('/v1/mint/quote/bolt11/'));
+        const pollForB =
+          polling === 'batch'
+            ? { path: '/v1/mint/quote/bolt11/check', body: { quotes: ['B'] } }
+            : { path: '/v1/mint/quote/bolt11/B', body: undefined };
+        // Give both quotes an initial polling turn before A completes.
+        if (polling === 'single') await poll();
+
         const subId = old.requests[0]!.params.subId;
-        const external = additionalSubscriber
-          ? await coco.subscriptions.subscribe(h.mint.mintUrl, 'bolt11_mint_quote', ['A', 'B'])
-          : undefined;
-        if (external) expect(external.subId).toBe(subId);
         expect(old.requests).toEqual([
           expect.objectContaining({
             method: 'subscribe',
@@ -234,23 +241,15 @@ describe('Manager.ensureSubscriptions networking repair', () => {
           }),
         ]);
 
-        // Retire A during a shared poll. Its in-flight task must stay retired on requeue.
+        // Retire A during a poll. Its in-flight task must stay retired on requeue.
         a.amountPaid = 1;
         a.amountIssued = 1;
-        fire(1100);
-        await settle();
+        await poll();
         expect((await quote('A'))?.amountIssued.toNumber()).toBe(1);
-        expect(batchRequests()).toHaveLength(2);
-        if (external) {
-          fire(1200);
-          await settle();
-          expect(batchRequests().at(-1)?.body).toEqual({ quotes: ['A', 'B'] });
-          await external.unsubscribe();
-        }
-        fire(now + 100);
-        await settle();
-        expect(batchRequests()).toHaveLength(external ? 4 : 3);
-        expect(batchRequests().at(-1)?.body).toEqual({ quotes: ['B'] });
+        const completedAt = quoteRequests().length;
+        await poll();
+        await poll();
+        expect(quoteRequests().slice(completedAt)).toEqual([pollForB, pollForB]);
         expect(old.requests).toHaveLength(1);
         await coco.ensureSubscriptions();
         const replacement = sockets[1]!;
