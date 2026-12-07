@@ -1967,11 +1967,11 @@ export async function runMeltQuoteRepositoryContract(
     it('detaches stored quotes from caller inputs and read results', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
-        const signature = {
+        const signature: SerializedBlindedSignature = {
           id: 'keyset-id',
           amount: Amount.from(1),
           C_: 'c_',
-        } as unknown as SerializedBlindedSignature;
+        };
         const change = [signature];
         const quote = createDummyMeltQuote({ change });
         const returned = await repositories.meltQuoteRepository.upsertMeltQuote(quote);

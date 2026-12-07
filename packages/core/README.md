@@ -98,10 +98,10 @@ by detaching values on every read and write. `Amount` is exempt: it is immutable
 accepts only `Amount` instances it constructed, so a stored instance is shared by reference rather
 than copied.
 
-Value ownership is behavior, not a signature, so it holds for every release of the repository
-contract. The `MintQuoteRepository` and `MeltQuoteRepository` conformance suites in
-[`@cashu/coco-adapter-tests`](../adapter-tests/README.md) assert it; a custom adapter should pass
-them against its real backend.
+Value ownership is part of the repository semantics adapters must satisfy, not a signature that the
+unstable contract may relax. The `MintQuoteRepository` and `MeltQuoteRepository` conformance suites
+in [`@cashu/coco-adapter-tests`](../adapter-tests/README.md) assert it from this release onward; a
+custom adapter should pass them against its real backend.
 
 ## Mint Swap operations
 

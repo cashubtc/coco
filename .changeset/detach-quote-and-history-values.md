@@ -1,6 +1,6 @@
 ---
 '@cashu/coco-core': patch
-'@cashu/coco-adapter-tests': patch
+'@cashu/coco-adapter-tests': minor
 ---
 
 Memory repositories for Mint Quotes, Melt Quotes, legacy Mint Quotes, legacy history entries, and

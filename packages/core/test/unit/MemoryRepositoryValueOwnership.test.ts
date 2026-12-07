@@ -173,7 +173,11 @@ describe('memory repositories own their stored values', () => {
 
   it('melt quote writes and reads keep change signatures detached', async () => {
     const repo = new MemoryMeltQuoteRepository();
-    const signature = { id: 'ks', amount: 1, C_: 'c_' } as unknown as SerializedBlindedSignature;
+    const signature: SerializedBlindedSignature = {
+      id: 'ks',
+      amount: Amount.from(1),
+      C_: 'c_',
+    };
     const change = [signature];
     const quote = {
       mintUrl,
