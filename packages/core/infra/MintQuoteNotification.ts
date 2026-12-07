@@ -1,7 +1,8 @@
 import { Amount, type AmountLike } from '@cashu/cashu-ts';
 import { normalizeUnit } from '../amounts.ts';
 import type { DefaultSupportedMintQuoteMethod } from '../api/QuoteApi.ts';
-import { deriveBolt11MintQuoteState } from '../models/MintQuote.ts';
+import { normalizeBolt11MintQuoteAccounting } from '../quotes/Bolt11MintQuoteAccounting.ts';
+import { MintQuoteValidationError } from '../models/Error.ts';
 import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 
 function isTimestamp(value: unknown): value is number {
@@ -38,34 +39,20 @@ export function normalizeMintQuoteNotification(
     updated_at: wire.updated_at ?? null,
   };
   const pubkey = wire.pubkey ?? undefined;
-  const fixedAmount = method === 'bolt11' ? Amount.from(wire.amount as AmountLike) : undefined;
-  if (fixedAmount?.isZero()) return;
-
-  let paid: Amount;
-  let issued: Amount;
-  if (wire.amount_paid != null && wire.amount_issued != null) {
-    paid = Amount.from(wire.amount_paid as AmountLike);
-    issued = Amount.from(wire.amount_issued as AmountLike);
-    if (issued.greaterThan(paid)) return;
-  } else if (fixedAmount && wire.amount_paid === undefined && wire.amount_issued === undefined) {
-    if (wire.state !== 'UNPAID' && wire.state !== 'PAID' && wire.state !== 'ISSUED') return;
-    paid = wire.state === 'UNPAID' ? Amount.zero() : fixedAmount;
-    issued = wire.state === 'ISSUED' ? fixedAmount : Amount.zero();
-  } else {
-    return;
+  if (method === 'bolt11') {
+    try {
+      return { ...base, method, pubkey, ...normalizeBolt11MintQuoteAccounting(wire) };
+    } catch (error) {
+      if (error instanceof MintQuoteValidationError) return;
+      throw error;
+    }
   }
 
+  if (!pubkey || wire.amount_paid == null || wire.amount_issued == null) return;
+  const paid = Amount.from(wire.amount_paid as AmountLike);
+  const issued = Amount.from(wire.amount_issued as AmountLike);
+  if (issued.greaterThan(paid)) return;
   const quote = { ...base, amount_paid: paid, amount_issued: issued };
-  if (fixedAmount) {
-    return {
-      ...quote,
-      method: 'bolt11',
-      amount: fixedAmount,
-      state: deriveBolt11MintQuoteState(paid, issued),
-      pubkey,
-    };
-  }
-  if (!pubkey) return;
   if (method === 'onchain') return { ...quote, method, pubkey };
   return {
     ...quote,
