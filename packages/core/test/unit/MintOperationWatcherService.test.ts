@@ -380,12 +380,14 @@ describe('MintOperationWatcherService', () => {
       'bolt11_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'onchain_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -406,6 +408,7 @@ describe('MintOperationWatcherService', () => {
       'onchain_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -426,6 +429,7 @@ describe('MintOperationWatcherService', () => {
       'bolt12_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -446,6 +450,7 @@ describe('MintOperationWatcherService', () => {
       'bolt12_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -466,6 +471,7 @@ describe('MintOperationWatcherService', () => {
       'onchain_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -490,6 +496,7 @@ describe('MintOperationWatcherService', () => {
       'bolt11_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -510,6 +517,7 @@ describe('MintOperationWatcherService', () => {
       'onchain_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();
@@ -534,6 +542,7 @@ describe('MintOperationWatcherService', () => {
       'bolt11_mint_quote',
       [quoteId],
       expect.any(Function),
+      new Set([quoteId]),
     );
 
     await watcher.stop();

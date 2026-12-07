@@ -65,10 +65,10 @@ export class HybridTransport implements RealTimeTransport {
     this.pollingTransport.on(mintUrl, event, wrappedHandler);
   }
 
-  send(mintUrl: string, req: WsRequest): void {
+  send(mintUrl: string, req: WsRequest, retainsFilter?: (filter: string) => boolean): void {
     // Forward to BOTH transports - polling always needs to know about subscriptions
     this.wsTransport.send(mintUrl, req);
-    this.pollingTransport.send(mintUrl, req);
+    this.pollingTransport.send(mintUrl, req, retainsFilter);
   }
 
   closeAll(): void {

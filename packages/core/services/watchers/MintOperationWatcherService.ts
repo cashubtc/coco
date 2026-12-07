@@ -411,10 +411,11 @@ export class MintOperationWatcherService {
       const records = active.filter((record) => this.current(record));
       if (!records.length) return;
       const first = records[0]!;
+      const remaining = new Set(records.map((record) => record.quoteId));
       const subscription = await this.subs.subscribe<MintMethodQuoteSnapshot>(
         first.mintUrl,
         first.subscriptionKind,
-        records.map((record) => record.quoteId),
+        [...remaining],
         async (payload) => {
           const record = records.find(
             (candidate) =>
@@ -424,13 +425,13 @@ export class MintOperationWatcherService {
           );
           if (record) await this.own(this.handleSubscriptionPayload(record, payload));
         },
+        remaining,
       );
       unsubscribe = subscription.unsubscribe;
-      const remaining = new Set(records);
       let stopping: Promise<void> | undefined;
       for (const record of records) {
         record.stop = async () => {
-          remaining.delete(record);
+          remaining.delete(record.quoteId);
           if (!remaining.size) {
             stopping ??= Promise.resolve().then(() => unsubscribe?.());
             await stopping;

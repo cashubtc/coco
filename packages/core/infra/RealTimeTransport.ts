@@ -11,8 +11,11 @@ export interface TransportMessageEvent {
 
 export interface RealTimeTransport {
   on(mintUrl: string, event: TransportEvent, handler: (evt: any) => void): void;
-  /** Register polling work or send on a live socket; open replay supplies disconnected interests. */
-  send(mintUrl: string, req: WsRequest): void;
+  /**
+   * Register polling work or send on a live socket. Polling consults retainsFilter before
+   * starting new work. The subscription manager supplies the current filters on socket replay.
+   */
+  send(mintUrl: string, req: WsRequest, retainsFilter?: (filter: string) => boolean): void;
   closeAll(): void;
   closeMint(mintUrl: string): void;
   /**
