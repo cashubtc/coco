@@ -476,7 +476,7 @@ export class MintOperationWatcherService {
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
-      const quote = await this.quoteLifecycle.recordMintQuoteSnapshot(
+      const quote = await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
         record.mintUrl,
         record.method,
         payload,

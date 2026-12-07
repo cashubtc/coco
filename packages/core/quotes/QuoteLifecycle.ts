@@ -169,6 +169,22 @@ function equalOptionalAmount(
   return Amount.from(left).equals(Amount.from(right));
 }
 
+function matchesMintQuoteIdentity(existing: MintQuote, snapshot: MintMethodQuoteSnapshot): boolean {
+  if (
+    snapshot.quote !== existing.quoteId ||
+    snapshot.request !== existing.request ||
+    normalizeUnit(snapshot.unit) !== existing.unit ||
+    !hasSameMintQuoteOwnership(existing.method, existing.pubkey, snapshot.pubkey)
+  ) {
+    return false;
+  }
+  if (existing.method === 'onchain') return true;
+  return equalOptionalAmount(
+    existing.method === 'bolt11' ? existing.amount : existing.quoteData.amount,
+    (snapshot as MintMethodQuoteSnapshot<'bolt11' | 'bolt12'>).amount,
+  );
+}
+
 function areMintQuotePollingSnapshotsEqual(
   method: MintMethod,
   left: MintMethodQuoteSnapshot,
@@ -929,42 +945,10 @@ export class QuoteLifecycle {
     if (existing.method !== method) {
       throw new QuoteIdentityConflictError('mint', mintUrl, quoteId, [method, existing.method]);
     }
-    if (
-      snapshot.quote !== quoteId ||
-      snapshot.request !== existing.request ||
-      normalizeUnit(snapshot.unit) !== existing.unit ||
-      !hasSameMintQuoteOwnership(method, snapshot.pubkey, existing.pubkey)
-    ) {
+    if (!matchesMintQuoteIdentity(existing, snapshot)) {
       throw new MintQuoteValidationError(
         `Mint quote ${quoteId} batch observation conflicts with canonical identity fields`,
       );
-    }
-
-    if (existing.method === 'bolt11') {
-      const amount = Amount.from(
-        (snapshot as MintMethodQuoteSnapshot<'bolt11'>).amount as AmountLike,
-      );
-      if (!amount.equals(existing.amount)) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
-      return snapshot;
-    }
-
-    if (existing.method === 'bolt12') {
-      const incomingAmount = (snapshot as MintMethodQuoteSnapshot<'bolt12'>).amount;
-      const existingAmount = existing.quoteData.amount;
-      if (
-        (incomingAmount == null) !== (existingAmount === undefined) ||
-        (incomingAmount != null &&
-          existingAmount !== undefined &&
-          !Amount.from(incomingAmount as AmountLike).equals(existingAmount))
-      ) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
     }
     return snapshot;
   }
@@ -1348,6 +1332,31 @@ export class QuoteLifecycle {
       snapshot,
     );
     await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    return quote;
+  }
+
+  /** Apply a watched notification only to the quote whose immutable fields it describes. */
+  async recordWatchedMintQuoteSnapshot(
+    mintUrl: string,
+    method: MintMethod,
+    snapshot: MintMethodQuoteSnapshot,
+  ): Promise<MintQuote> {
+    const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
+    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteObservationUnderLock(
+      candidate,
+      (existing) => {
+        if (existing && !matchesMintQuoteIdentity(existing, snapshot)) {
+          this.logger?.warn('Ignoring mint quote observation with conflicting identity', {
+            mintUrl,
+            method,
+            quoteId: candidate.quoteId,
+          });
+          return existing;
+        }
+        return candidate;
+      },
+    );
+    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
     return quote;
   }
 
