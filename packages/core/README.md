@@ -504,6 +504,14 @@ In non-browser environments, provide a `webSocketFactory` through
 `initializeCoco`. App code should not need transport
 internals.
 
+Mint quote callbacks from `manager.subscriptions.subscribe` receive the same accounting over
+WebSocket and polling. For BOLT11, BOLT12 and on-chain quotes, `amount_paid`, `amount_issued`
+and any numeric quote `amount` are cashu-ts `Amount` values. For example, use
+`quote.amount_paid.isZero()` when migrating a BOLT12 or on-chain callback from numeric comparison.
+A complete legacy BOLT11 quote supplies its counters through its fixed amount and state.
+Repeated identical observations are suppressed. A newer `updated_at` reaches the callback even
+when accounting is unchanged.
+
 ## Core events
 
 **Automatic-claiming migration:** batching is enabled by default. A quote waiter listening only

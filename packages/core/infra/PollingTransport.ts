@@ -1,3 +1,4 @@
+import { mintQuoteMethodForKind } from './SubscriptionProtocol.ts';
 import type { RealTimeTransport } from './RealTimeTransport.ts';
 import type {
   WsRequest,
@@ -9,7 +10,6 @@ import type {
 import type { Logger } from '../logging/Logger.ts';
 import type { MintAdapter } from './MintAdapter.ts';
 import { mintQuoteToMethodSnapshot } from '../models/MintQuote.ts';
-import type { MintMethod } from '../operations/mint/MintMethodHandler.ts';
 import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 import { normalizeMintUrl } from '../utils.ts';
 
@@ -44,12 +44,6 @@ const SUPPORTED_POLLING_KINDS = new Set<SubscriptionKind>([
   'onchain_melt_quote',
   'proof_state',
 ]);
-
-const MINT_QUOTE_METHOD_BY_KIND: Partial<Record<SubscriptionKind, MintMethod>> = {
-  bolt11_mint_quote: 'bolt11',
-  bolt12_mint_quote: 'bolt12',
-  onchain_mint_quote: 'onchain',
-};
 
 export interface PollingOptions {
   intervalMs?: number; // minimum interval between requests per mint
@@ -386,7 +380,7 @@ export class PollingTransport implements RealTimeTransport {
       this.logger?.error('Polling task error', { mintUrl, err });
       if (
         task.batch ||
-        (this.getMintQuoteMethod(task.kind) && this.mintQuotePolling) ||
+        (mintQuoteMethodForKind(task.kind) && this.mintQuotePolling) ||
         task.kind.endsWith('_melt_quote')
       ) {
         this.requeueOpportunity(mintUrl, s, opportunity);
@@ -403,7 +397,7 @@ export class PollingTransport implements RealTimeTransport {
     first: Task,
     scheduler: MintScheduler,
   ): Promise<Task[]> {
-    const method = this.getMintQuoteMethod(first.kind);
+    const method = mintQuoteMethodForKind(first.kind);
     if (!method || !this.mintQuotePolling || !first.filter) return [first];
 
     const advertisedLimit = await this.mintQuotePolling.getMintQuotePollingLimit(mintUrl, method);
@@ -446,13 +440,9 @@ export class PollingTransport implements RealTimeTransport {
     for (const subId of removedSubIds) unsubscribed?.delete(subId);
   }
 
-  private getMintQuoteMethod(kind: Task['kind']): MintMethod | undefined {
-    return MINT_QUOTE_METHOD_BY_KIND[kind];
-  }
-
   private async performOpportunity(mintUrl: string, opportunity: Task[]): Promise<void> {
     const first = opportunity[0]!;
-    const method = this.getMintQuoteMethod(first.kind);
+    const method = mintQuoteMethodForKind(first.kind);
     if (!method || !this.mintQuotePolling) {
       await this.performTask(mintUrl, first);
       return;

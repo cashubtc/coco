@@ -276,6 +276,42 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     },
   );
 
+  it('deduplicates proof and melt states per identifier on hybrid subscriptions', async () => {
+    await start();
+    const proofs: string[] = [];
+    const melts: string[] = [];
+    const proof = await coco.subscriptions.subscribe<{ Y: string; state: string }>(
+      mintUrl,
+      'proof_state',
+      ['a', 'b'],
+      (p) => {
+        proofs.push(p.Y + ' ' + p.state);
+      },
+    );
+    const melt = await coco.subscriptions.subscribe<{ state: string }>(
+      mintUrl,
+      'bolt11_melt_quote',
+      ['q'],
+      (p) => {
+        melts.push(p.state);
+      },
+    );
+    await settle();
+    proofs.length = 0;
+    melts.length = 0;
+    const notify = (subId: string, payload: unknown) =>
+      sockets[0]!.emit('message', {
+        data: JSON.stringify({ jsonrpc: '2.0', method: 'subscribe', params: { subId, payload } }),
+      });
+    for (const Y of ['a', 'b', 'a']) notify(proof.subId, { Y, state: 'SPENT' });
+    notify(proof.subId, { Y: 'a', state: 'PENDING' });
+    notify(melt.subId, { quote: 'q', state: 'PAID', expiry: null });
+    notify(melt.subId, { quote: 'q', state: 'PAID', expiry: 0 });
+    notify(melt.subId, { quote: 'q', state: 'PAID', expiry: 7 });
+    expect(proofs).toEqual(['a SPENT', 'b SPENT', 'a PENDING']);
+    expect(melts).toEqual(['PAID', 'PAID']);
+  });
+
   it('replays only current interests when subscriptions change before replacement opens', async () => {
     await start();
     const removed = await coco.subscriptions.subscribe(mintUrl, 'proof_state', ['removed']);

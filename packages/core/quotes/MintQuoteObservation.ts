@@ -40,7 +40,7 @@ function hasMeaningfulChange(existing: MintQuote | null, incoming: MintQuote): b
     existing.quoteId !== incoming.quoteId ||
     existing.request !== incoming.request ||
     existing.unit !== incoming.unit ||
-    existing.expiry !== incoming.expiry ||
+    (existing.expiry || null) !== (incoming.expiry || null) ||
     !hasSameMintQuoteOwnership(existing.method, existing.pubkey, incoming.pubkey) ||
     existing.reusable !== incoming.reusable ||
     !existing.amountPaid.equals(incoming.amountPaid) ||
