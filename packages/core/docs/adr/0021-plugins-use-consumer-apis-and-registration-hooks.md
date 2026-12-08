@@ -4,50 +4,48 @@ status: accepted
 
 # Plugins use consumer APIs and dedicated registration hooks
 
-The application trusts the plugin version it installs or upgrades with the wallet actions that
-version declares. Coco uses the declaration to supply the requested interfaces. Adding a declared
-dependency in a later version takes effect when the application adopts that version.
-
-Plugins perform wallet actions through consumer APIs. This extends the balances and quotes
-precedent in [ADR-0015](0015-plugins-get-no-direct-proof-or-counter-authority.md). Applications
-and plugins then follow the same operation rules, and core can change its internal services
+The application trusts the plugins it installs with the wallet actions available on `PluginContext`.
+Plugins perform wallet actions through Coco's consumer APIs rather than internal services. This
+extends the balances and quotes precedent in
+[ADR-0015](0015-plugins-get-no-direct-proof-or-counter-authority.md). Applications and plugins
+then follow the same operation and recovery rules, and core can change its internal services
 without making each service method a compatibility commitment.
 
-Plugins declare dependencies by consumer API group, such as `wallet.balances` or `ops.send`.
-Core selects the methods in each group based on concrete plugin workflows and expands the
-interface as new uses arise. Adding a consumer method therefore requires a separate decision
-about its availability to plugins. Coco rejects registration before
-the plugin's first lifecycle hook if a required group is unavailable. The error identifies the
-plugin and the missing capability.
+Every plugin receives the same fixed `PluginContext` with no per-plugin capability declarations
+(`required` and `optional` are removed). Because plugins are trusted code and all consumer APIs
+are always present on a Coco Session, omitting per-plugin declarations avoids maintaining a second
+parallel API allowlist and keeps `Plugin`, `PluginContext`, `CocoConfig`, `initializeCoco()`, and
+`manager.use()` plain, non-generic interfaces.
 
-Each path in `required` appears at the same nested path on `ctx.api`. For example, declaring
-`ops.send` gives the plugin `ctx.api.ops.send`. The host constructs this object at runtime
-with only the declared paths and their supported methods. Every declared dependency is required.
-An unavailable dependency rejects `initializeCoco()` during startup. On a running Coco Session,
-`manager.use(plugin)` throws synchronously and the session remains usable.
+`PluginContext` exposes Coco's safe consumer facades directly at the same names as `Manager`:
 
-A plugin with `required: []` receives an empty `ctx.api`. It can still participate in the
-session lifecycle, return cleanup functions, and expose its own API through `ctx.registerExtension`.
+- `mint` (`MintApi`)
+- `wallet` (`WalletApi`)
+- `history` (`HistoryApi`)
+- `ops` (`OpsApi`)
+- `quotes` (`QuoteApi`)
+- `paymentRequests` (`PaymentRequestsApi`)
+- `on`, `once`, `off` for every public Coco event with the same payload an application receives
+  (Coco owns event publication; no `emit` method is exposed)
 
-The `events` capability grants subscription to every public Coco event through `on` and
-`once`, with the same payload an application receives. For example, a plugin listening to
-`send:pending` receives the outgoing token even when another caller initiated the send. This
-keeps subscriptions simple and follows the trusted-plugin model. Coco owns event publication.
+The application owns the Coco Session, including plugin installation, keyring secret management,
+mint auth sessions, subscription transport repair, and session disposal. Wallet Seed access,
+`keyring`, `auth`, `dispose`, `use`, `ext`, `subscriptions`, `ensureSubscriptions`, and session
+recovery helpers stay outside `PluginContext`.
 
-The application owns the Coco Session, including plugin installation and session disposal.
-It supplies signers to plugins that need them. Wallet Seed access and secret-key export stay
-outside the plugin context.
+A plugin can still participate in the session lifecycle (`onInit`, `onReady`, `onDispose`), return
+cleanup functions, and expose its own typed API through `ctx.registerExtension` and `manager.ext`.
 
-A plugin can also supply behavior that Coco calls. Core exposes a dedicated registration hook for
-that purpose. For example, an incoming payment transport supplies a handler for Coco to activate
-and deactivate. The plugin declares `incomingPaymentTransports` and returns the cleanup function
-from `ctx.api.incomingPaymentTransports.register(handler)`. If it also delivers received payloads,
-it separately declares `paymentRequests.incoming` and calls
-`ctx.api.paymentRequests.incoming.ingestPayload(payload)`.
+When a plugin supplies behavior that Coco calls, core exposes a dedicated registration hook on
+`PluginContext`. For incoming payment request transports, `ctx.registerIncomingPaymentTransport(handler)`
+registers the handler for Coco to activate and deactivate and returns its unregister function,
+which can be returned directly from a lifecycle hook as cleanup. The transport delivers received
+payloads through `ctx.paymentRequests.incoming.ingestPayload(payload)`.
 
 ## Migration
 
-The breaking release replaces `ctx.services` with `ctx.api` in one step and removes the
-`optional` declaration. Its migration guide will map each former service key to its supported
-replacement or explain which responsibility moves to the application. The maintainers also own
-the NPubCash plugin and will adapt it before the Coco interface change merges.
+The breaking release replaces `ctx.services` with `PluginContext`'s consumer APIs and registration
+hooks in one step and removes `required` and `optional`. Its migration guide maps each former
+service key to its consumer-API replacement or explains which responsibility moves to the
+application. The maintainers also own the NPubCash plugin and will adapt it before the Coco
+interface change merges.

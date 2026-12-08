@@ -58,7 +58,7 @@ describe('Automatic Batch Mint claiming', () => {
 
   async function openSession(
     processor: NonNullable<CocoConfig['processors']>['mintOperationProcessor'],
-    plugins?: CocoConfig<Plugin<['events']>[]>['plugins'],
+    plugins?: readonly Plugin[],
     watchers?: CocoConfig['watchers'],
   ) {
     await h.dispose();
@@ -234,9 +234,8 @@ describe('Automatic Batch Mint claiming', () => {
       await openSession({ processIntervalMs: PROCESS_INTERVAL_MS }, [
         {
           name: 'batch-race',
-          required: ['events'],
-          onReady: ({ api }) => {
-            api.events.on('batch-mint-op:failed', onFailed);
+          onReady: (ctx) => {
+            ctx.on('batch-mint-op:failed', onFailed);
           },
         },
       ]);

@@ -1,5 +1,4 @@
-import { selectPluginApi, type PluginGroups } from './capabilities.ts';
-import type { Cleanup, Plugin, PluginCapability } from './types.ts';
+import type { Cleanup, Plugin, PluginContext, PluginHostContext } from './types.ts';
 import { DuplicatePluginRegistrationError, ExtensionRegistrationError } from './types.ts';
 
 interface RegisteredPlugin {
@@ -23,9 +22,9 @@ export class PluginHost {
   private disposed = false;
   private disposePromise?: Promise<void>;
 
-  constructor(private readonly groups: Partial<PluginGroups>) {}
+  constructor(private readonly context: PluginHostContext) {}
 
-  use<Req extends readonly PluginCapability[]>(plugin: Plugin<Req>): void {
+  use(plugin: Plugin): void {
     if (this.disposePromise || this.disposed) {
       throw new Error('Cannot register plugin after disposal has started');
     }
@@ -34,8 +33,17 @@ export class PluginHost {
       throw new DuplicatePluginRegistrationError(plugin.name);
     }
 
-    const ctx = {
-      api: selectPluginApi(plugin, this.groups),
+    if (
+      (plugin as { required?: unknown }).required !== undefined ||
+      (plugin as { optional?: unknown }).optional !== undefined
+    ) {
+      throw new Error(
+        `Plugin "${plugin.name}" uses removed service declarations (required/optional); migrate to PluginContext`,
+      );
+    }
+
+    const ctx: PluginContext = {
+      ...this.context,
       registerExtension: (key: string, api: unknown) => {
         if (key in this.extensions) throw new ExtensionRegistrationError(plugin.name, key);
         this.extensions[key] = api;
@@ -90,7 +98,7 @@ export class PluginHost {
   private async runDispose(): Promise<void> {
     await this.waitForLifecycle();
 
-    // A rejected startup declaration aborts registration before lifecycle admission.
+    // Do not run onDispose when startup failed before plugin lifecycle admission.
     if (!this.initialized) {
       this.disposed = true;
       return;

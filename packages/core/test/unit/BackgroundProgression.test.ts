@@ -45,7 +45,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let repo: Repositories;
   let database: Database | undefined;
   let coco: Manager;
-  let events: PluginContext<['events']>['api']['events'];
+  let events: Pick<PluginContext, 'on' | 'once' | 'off'>;
   let originalFetch: typeof fetch;
   let requests: string[];
   let meltState: 'PENDING' | 'PAID' | 'UNPAID';
@@ -54,7 +54,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let socketRequests: WsRequest[];
   let receiveSocketMessage: (event: { data: string }) => void;
   let subscribed: Promise<WsRequest>;
-  let sessionConfig: CocoConfig<Plugin<['events']>[]>;
+  let sessionConfig: CocoConfig & { plugins: Plugin[] };
 
   async function openSession(selection: Pick<CocoConfig, 'watchers' | 'processors'>) {
     await coco.dispose();
@@ -193,9 +193,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       plugins: [
         {
           name: 'background-test-events',
-          required: ['events'],
-          onReady: ({ api }) => {
-            events = api.events;
+          onReady: (ctx) => {
+            events = ctx;
           },
         },
       ],
@@ -368,11 +367,10 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       fee_reserve: Amount.zero(),
     });
     let replaced = false;
-    sessionConfig.plugins!.push({
+    sessionConfig.plugins.push({
       name: 'concurrent-quote-write',
-      required: ['events'],
-      onReady({ api }) {
-        api.events.on('melt-quote:updated', async ({ quote }) => {
+      onReady(ctx) {
+        ctx.on('melt-quote:updated', async ({ quote }) => {
           if (quote.state === 'PAID') {
             await repo.meltQuoteRepository.upsertMeltQuote(pending);
             replaced = true;

@@ -6,9 +6,7 @@ import type {
 } from '@cashu/coco-core/plugin';
 import type { IntegrationTestOptions, IntegrationTestRunner } from './integration.ts';
 
-type IngestPayload = PluginContext<
-  ['paymentRequests.incoming']
->['api']['paymentRequests']['incoming']['ingestPayload'];
+type IngestPayload = PluginContext['paymentRequests']['incoming']['ingestPayload'];
 
 export function runPaymentRequestReceiveLifecycleTests(
   options: IntegrationTestOptions,
@@ -35,11 +33,10 @@ export function runPaymentRequestReceiveLifecycleTests(
           ? [
               {
                 name: 'incoming-post-transport',
-                required: ['incomingPaymentTransports', 'paymentRequests.incoming'],
-                onInit: ({ api }) =>
-                  api.incomingPaymentTransports.register(
+                onInit: (ctx) =>
+                  ctx.registerIncomingPaymentTransport(
                     typeof handler === 'function'
-                      ? handler(api.paymentRequests.incoming.ingestPayload)
+                      ? handler(ctx.paymentRequests.incoming.ingestPayload)
                       : handler,
                   ),
               },
@@ -92,9 +89,8 @@ export function runPaymentRequestReceiveLifecycleTests(
       const activated: string[] = [];
       manager.use({
         name: 'removable-transport',
-        required: ['incomingPaymentTransports'],
-        onInit({ api }) {
-          unregister = api.incomingPaymentTransports.register({
+        onInit(ctx) {
+          unregister = ctx.registerIncomingPaymentTransport({
             type: 'post',
             createRequestTransport: () => post,
             activate(operation) {

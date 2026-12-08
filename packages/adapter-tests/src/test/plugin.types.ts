@@ -1,7 +1,7 @@
 import { initializeCoco, type CocoConfig, Manager } from '@cashu/coco-core';
 import type {
   Plugin,
-  PluginCapability,
+  PluginContext,
   PaymentRequestReceiveTransportHandler,
 } from '@cashu/coco-core/plugin';
 
@@ -17,95 +17,69 @@ export async function installExamples(
   config: CocoConfig,
   handler: PaymentRequestReceiveTransportHandler,
 ) {
-  const plugin: Plugin<
-    ['paymentRequests.incoming', 'paymentRequests', 'incomingPaymentTransports']
-  > = {
+  const plugin: Plugin = {
     name: 'transport',
-    required: ['paymentRequests.incoming', 'paymentRequests', 'incomingPaymentTransports'],
-    onInit(ctx) {
-      void ctx.api.paymentRequests.parse;
-      void ctx.api.paymentRequests.incoming.ingestPayload;
-      // @ts-expect-error Incoming transports only receive the ingestion method.
-      void ctx.api.paymentRequests.incoming.create;
-      // @ts-expect-error A plugin must declare events.
-      void ctx.api.events;
-      // @ts-expect-error The former service context was removed.
+    onInit(ctx: PluginContext) {
+      void ctx.mint.addMint;
+      void ctx.wallet.balances.total;
+      void ctx.history.getPaginatedHistory;
+      void ctx.ops.send.prepare;
+      void ctx.quotes.mint.import;
+      void ctx.paymentRequests.parse;
+      void ctx.paymentRequests.incoming.ingestPayload;
+      void ctx.on;
+      void ctx.once;
+      void ctx.off;
+      // @ts-expect-error The legacy service context was removed.
       void ctx.services;
+      // @ts-expect-error Secret-bearing keyring stays outside PluginContext.
+      void ctx.keyring;
+      // @ts-expect-error Mint auth sessions stay application-owned.
+      void ctx.auth;
+      // @ts-expect-error Session disposal stays application-owned.
+      void ctx.dispose;
+      // @ts-expect-error Subscription internals stay outside PluginContext.
+      void ctx.subscriptions;
+      // @ts-expect-error Coco owns event publication.
+      void ctx.emit;
       ctx.registerExtension('exampleTransport', { connected: () => true });
-      return ctx.api.incomingPaymentTransports.register(handler);
+      return ctx.registerIncomingPaymentTransport(handler);
     },
   };
+
   manager.use(plugin);
   manager.use({
-    name: 'late balances',
-    required: ['wallet.balances'],
-    onInit({ api }) {
-      void api.wallet.balances.total;
-      // @ts-expect-error Inline declarations also restrict the context.
-      void api.events;
+    name: 'late-balances',
+    onInit(ctx) {
+      void ctx.wallet.balances.total;
     },
   });
+
   await initializeCoco({
     ...config,
     plugins: [
       plugin,
       {
-        name: 'configured events',
-        required: ['events'],
-        onReady({ api }) {
-          void api.events.once;
-          // @ts-expect-error Each configured plugin gets its own declaration.
-          void api.paymentRequests;
+        name: 'configured-events',
+        onReady(ctx) {
+          return ctx.once('send:pending', ({ token }) => {
+            void token;
+          });
         },
       },
     ],
   });
+
   const connected: boolean = manager.ext.exampleTransport.connected();
-
   await initializeCoco({ ...config, plugins: connected ? [plugin] : [] });
+  await Manager.create({ ...config, plugins: [plugin] });
 
-  const eventsPlugin: Plugin<['events']> = { name: 'events', required: ['events'] };
-  const mintPlugin: Plugin<['mint']> = { name: 'mint', required: ['mint'] };
-  await initializeCoco({ ...config, plugins: connected ? [eventsPlugin] : [mintPlugin] });
-  await Manager.create({ ...config, plugins: connected ? [eventsPlugin] : [mintPlugin] });
-  const heterogeneous: CocoConfig<[typeof eventsPlugin, typeof mintPlugin]> = {
-    ...config,
-    plugins: [
-      eventsPlugin,
-      {
-        name: 'mint',
-        required: ['mint'],
-        onReady({ api }) {
-          void api.mint.isTrustedMint;
-          // @ts-expect-error Only the first plugin declares events.
-          void api.events;
-        },
-      },
-    ],
-  };
-  await initializeCoco(heterogeneous);
+  // @ts-expect-error Capability declarations were removed from Plugin.
+  const legacyRequired: Plugin = { name: 'old', required: [] };
+  // @ts-expect-error Optional declarations were removed from Plugin.
+  const legacyOptional: Plugin = { name: 'old', optional: [] };
+  void legacyRequired;
+  void legacyOptional;
 
-  const untypedDeclaration: Plugin = {
-    name: 'unspecified',
-    required: [],
-    onInit({ api }) {
-      // @ts-expect-error A declaration widened to Plugin cannot guarantee a capability.
-      void api.mint;
-    },
-  };
-  manager.use(untypedDeclaration);
-  const empty: Plugin<[]> = {
-    name: 'empty',
-    required: [],
-    onReady({ api }) {
-      // @ts-expect-error Empty declarations grant no wallet access.
-      void api.wallet;
-    },
-  };
-  await initializeCoco({ ...config, plugins: [empty, plugin] });
-  // @ts-expect-error Raw services are unavailable.
-  const key: PluginCapability = 'seedService';
-  // @ts-expect-error The optional declaration was removed.
-  const optional: Plugin<[]> = { name: 'old', required: [], optional: [] };
   return connected;
 }

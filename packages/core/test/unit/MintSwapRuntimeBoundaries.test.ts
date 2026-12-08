@@ -314,9 +314,8 @@ describe('Mint Swap real runtime boundaries', () => {
               plugins: [
                 {
                   name: 'observe-startup',
-                  required: ['events'],
-                  onReady: ({ api }) => {
-                    api.events.on('mint-swap:updated', ({ state }) => {
+                  onReady: (ctx) => {
+                    ctx.on('mint-swap:updated', ({ state }) => {
                       if (state === 'destination_pending') progressed.resolve();
                     });
                   },
@@ -984,9 +983,8 @@ describe('Mint Swap real runtime boundaries', () => {
       plugins: [
         {
           name: 'observe-issuance',
-          required: ['events'],
-          onReady: ({ api }) => {
-            api.events.on('mint-quote:updated', ({ quote }) => {
+          onReady: (ctx) => {
+            ctx.on('mint-quote:updated', ({ quote }) => {
               if (quote.quoteId === 'destination-quote' && quote.amountIssued.equals(8))
                 observed.resolve();
             });

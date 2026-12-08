@@ -1,7 +1,9 @@
 import { describe, it, beforeEach, afterEach, expect } from 'bun:test';
 import { PluginHost } from '../../plugins/PluginHost.ts';
 import { DuplicatePluginRegistrationError } from '../../plugins/types.ts';
-import type { Plugin } from '../../plugins/types.ts';
+import type { Plugin, PluginHostContext } from '../../plugins/types.ts';
+
+const emptyHostContext = {} as PluginHostContext;
 
 describe('PluginHost', () => {
   let host: PluginHost;
@@ -9,7 +11,7 @@ describe('PluginHost', () => {
   let errorCalls: any[][];
 
   beforeEach(() => {
-    host = new PluginHost({});
+    host = new PluginHost(emptyHostContext);
     originalConsoleError = console.error;
     errorCalls = [];
     // eslint-disable-next-line no-console
@@ -25,9 +27,8 @@ describe('PluginHost', () => {
 
   it('calls onReady after init', async () => {
     const order: string[] = [];
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'order',
-      required: [],
       onInit: () => {
         order.push('init');
       },
@@ -43,9 +44,8 @@ describe('PluginHost', () => {
 
   it('does not rerun hooks when init and ready are called repeatedly', async () => {
     const calls = { init: 0, ready: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'idempotent',
-      required: [],
       onInit: () => {
         calls.init += 1;
       },
@@ -65,9 +65,8 @@ describe('PluginHost', () => {
 
   it('rejects duplicate plugin instance registration', async () => {
     const calls = { init: 0, ready: 0, dispose: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'duplicate',
-      required: [],
       onInit: () => {
         calls.init += 1;
       },
@@ -93,9 +92,8 @@ describe('PluginHost', () => {
 
   it('coalesces concurrent init and ready calls', async () => {
     const calls = { init: 0, ready: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'concurrent',
-      required: [],
       onInit: async () => {
         calls.init += 1;
         await Promise.resolve();
@@ -115,9 +113,8 @@ describe('PluginHost', () => {
 
   it('supports only return-style cleanup from onInit', async () => {
     const flags = { cleaned: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'cleanup',
-      required: [],
       onInit: () => () => {
         flags.cleaned += 1;
       },
@@ -130,9 +127,8 @@ describe('PluginHost', () => {
 
   it('onInit returned cleanup runs on dispose', async () => {
     const flags = { cleaned: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'return-cleanup',
-      required: [],
       onInit: () => {
         return () => {
           flags.cleaned += 1;
@@ -147,9 +143,8 @@ describe('PluginHost', () => {
 
   it('onReady returned cleanup runs on dispose', async () => {
     const flags = { cleaned: 0 };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'ready-cleanup',
-      required: [],
       onReady: () => {
         return () => {
           flags.cleaned += 1;
@@ -172,9 +167,8 @@ describe('PluginHost', () => {
 
     await host.init();
     await host.ready();
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'late',
-      required: [],
       onInit: async () => {
         order.push('init');
         await Promise.resolve();
@@ -205,9 +199,8 @@ describe('PluginHost', () => {
     await host.init();
     await host.ready();
 
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'runtime-async-cleanup',
-      required: [],
       onInit: async () => {
         markInitStarted();
         await initGate;
@@ -248,7 +241,6 @@ describe('PluginHost', () => {
     expect(() =>
       host.use({
         name: 'too-late',
-        required: [] as const,
       }),
     ).toThrow('Cannot register plugin after disposal has started');
 
@@ -257,9 +249,8 @@ describe('PluginHost', () => {
 
   it('calls onDispose and continues running all cleanups', async () => {
     const calls: string[] = [];
-    const pluginA: Plugin<[]> = {
+    const pluginA: Plugin = {
       name: 'A',
-      required: [],
       onInit: () => {
         return () => {
           void calls.push('cleanupA1');
@@ -269,9 +260,8 @@ describe('PluginHost', () => {
         calls.push('disposeA');
       },
     };
-    const pluginB: Plugin<[]> = {
+    const pluginB: Plugin = {
       name: 'B',
-      required: [],
       onInit: () => {
         return () => {
           calls.push('cleanupB1');
@@ -293,9 +283,8 @@ describe('PluginHost', () => {
   });
 
   it('logs hook errors and surfaces disposal failures', async () => {
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'errors',
-      required: [],
       onInit: () => {
         throw new Error('init failed');
       },
@@ -323,7 +312,6 @@ describe('PluginHost', () => {
     const cleanupError = new Error('cleanup failed');
     host.use({
       name: 'failing-dispose',
-      required: [],
       onDispose: () => {
         calls.push('dispose');
         throw disposeError;
@@ -331,7 +319,6 @@ describe('PluginHost', () => {
     });
     host.use({
       name: 'failing-cleanup',
-      required: [],
       onInit: () => () => {
         calls.push('cleanup');
         throw cleanupError;
@@ -351,9 +338,8 @@ describe('PluginHost', () => {
 
   it('registerExtension stores extension and is retrievable', async () => {
     const api = { foo: 'bar' };
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'ext-test',
-      required: [],
       onInit: (ctx) => {
         ctx.registerExtension('myExt', api);
       },
@@ -364,16 +350,14 @@ describe('PluginHost', () => {
   });
 
   it('registerExtension throws when key already exists', async () => {
-    const pluginA: Plugin<[]> = {
+    const pluginA: Plugin = {
       name: 'A',
-      required: [],
       onInit: (ctx) => {
         ctx.registerExtension('conflict', { from: 'A' });
       },
     };
-    const pluginB: Plugin<[]> = {
+    const pluginB: Plugin = {
       name: 'B',
-      required: [],
       onInit: (ctx) => {
         ctx.registerExtension('conflict', { from: 'B' });
       },
@@ -386,16 +370,14 @@ describe('PluginHost', () => {
   });
 
   it('multiple plugins can register different extensions', async () => {
-    const pluginA: Plugin<[]> = {
+    const pluginA: Plugin = {
       name: 'A',
-      required: [],
       onInit: (ctx) => {
         ctx.registerExtension('extA', { a: 1 });
       },
     };
-    const pluginB: Plugin<[]> = {
+    const pluginB: Plugin = {
       name: 'B',
-      required: [],
       onInit: (ctx) => {
         ctx.registerExtension('extB', { b: 2 });
       },
@@ -410,9 +392,8 @@ describe('PluginHost', () => {
   });
 
   it('extension registered in onReady is available', async () => {
-    const plugin: Plugin<[]> = {
+    const plugin: Plugin = {
       name: 'ready-ext',
-      required: [],
       onReady: (ctx) => {
         ctx.registerExtension('readyExt', { ready: true });
       },

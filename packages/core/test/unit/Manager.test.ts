@@ -300,7 +300,6 @@ describe('initializeCoco', () => {
           plugins: [
             {
               name: 'cleanup-observer',
-              required: [],
               onDispose,
             },
           ],
@@ -364,7 +363,6 @@ describe('initializeCoco', () => {
           plugins: [
             {
               name: 'failing-cleanup',
-              required: [],
               onDispose: () => {
                 throw cleanupError;
               },
@@ -412,80 +410,63 @@ describe('initializeCoco', () => {
       await manager.dispose();
     });
 
-    it('projects declared groups and delegates balance reads to the Wallet', async () => {
-      let selected!: PluginContext<['wallet.balances', 'ops.send']>['api'];
-      const plugin: Plugin<['wallet.balances', 'ops.send']> = {
-        name: 'balances-plugin',
-        required: ['wallet.balances', 'ops.send'],
-        onReady: ({ api }) => {
-          selected = api;
+    it('exposes consumer APIs on PluginContext and omits excluded session surfaces', async () => {
+      let received!: PluginContext;
+      const plugin: Plugin = {
+        name: 'consumer-api-plugin',
+        onReady: (ctx) => {
+          received = ctx;
         },
       };
       await seedOutputCreatorMint();
       await saveReadyProof('plugin-balance-secret', 5);
       const manager = await createManager({ ...baseConfig, ...disabledRuntime, plugins: [plugin] });
-      expect(Object.keys(selected).sort()).toEqual(['ops', 'wallet']);
-      expect(Object.keys(selected.wallet)).toEqual(['balances']);
-      expect(Object.keys(selected.ops)).toEqual(['send']);
-      expect(Object.keys(selected.ops.send).sort()).toEqual(['execute', 'prepare']);
-      expect('recovery' in selected.ops.send).toBe(false);
-      expect(Object.keys(selected.wallet.balances).sort()).toEqual([
-        'byMint',
-        'byMintAndUnit',
-        'byUnit',
-        'total',
-        'totalByUnit',
+
+      expect(Object.keys(received).sort()).toEqual([
+        'history',
+        'mint',
+        'off',
+        'on',
+        'once',
+        'ops',
+        'paymentRequests',
+        'quotes',
+        'registerExtension',
+        'registerIncomingPaymentTransport',
+        'wallet',
       ]);
+      for (const excluded of [
+        'services',
+        'keyring',
+        'auth',
+        'dispose',
+        'use',
+        'ext',
+        'subscriptions',
+        'ensureSubscriptions',
+        'emit',
+      ]) {
+        expect(excluded in received).toBe(false);
+      }
+
       const scope = { units: ['sat'] };
-      expect(await selected.wallet.balances.total(scope)).toEqual(
+      expect(await received.wallet.balances.total(scope)).toEqual(
         await manager.wallet.balances.total(scope),
       );
-      const prepared = await selected.ops.send.prepare({ mintUrl, amount: 5 });
-      const { operation } = await selected.ops.send.execute(prepared);
+      const prepared = await received.ops.send.prepare({ mintUrl, amount: 5 });
+      const { operation } = await received.ops.send.execute(prepared);
       expect((await manager.ops.send.get(operation.id))?.state).toBe('pending');
     });
 
-    it('combines payer and incoming methods only when both paths are declared', async () => {
-      const observed: string[][] = [];
-      const declarations = [
-        ['paymentRequests'],
-        ['paymentRequests.incoming'],
-        ['paymentRequests.incoming', 'paymentRequests'],
-        ['paymentRequests', 'paymentRequests.incoming'],
-      ] as const;
-      const plugins = declarations.map((required) => ({
-        name: required.join('+'),
-        required,
-        onInit({ api }: PluginContext<typeof required>) {
-          observed.push(Object.keys(api.paymentRequests).sort());
-        },
-      }));
-      await createManager({ ...baseConfig, ...disabledRuntime, plugins });
-      const payerMethods = ['execute', 'parse', 'prepare'];
-      const combined = ['execute', 'incoming', 'parse', 'prepare'];
-      expect(observed).toEqual([payerMethods, ['incoming'], combined, combined]);
-    });
-
-    it('rejects the entire plugin list before running any lifecycle hook', async () => {
-      const hook = mock(() => {});
-      const plugin = {
-        name: 'legacy-plugin',
-        required: ['proofService'],
-        onInit: hook,
-        onDispose: hook,
-      } as unknown as Plugin;
-      const good = { name: 'good', required: [] as const, onInit: hook, onDispose: hook };
-      await expect(initializeCoco({ ...baseConfig, plugins: [good, plugin] })).rejects.toThrow(
-        /legacy-plugin.*proofService/,
-      );
-      expect(hook).not.toHaveBeenCalled();
-    });
-
-    it('delivers full application send events with once and unsubscribe semantics', async () => {
+    it('delivers full application send events with once, off, and unsubscribe semantics', async () => {
       const deliveries: CoreEvents['send:pending'][] = [];
       const oneShot: CoreEvents['send:pending'][] = [];
+      const offDeliveries: CoreEvents['send:pending'][] = [];
       let unsubscribe!: () => void;
-      let events!: PluginContext<['events']>['api']['events'];
+      let ctxRef!: PluginContext;
+      const offHandler = (event: CoreEvents['send:pending']) => {
+        offDeliveries.push(event);
+      };
       await seedOutputCreatorMint();
       for (const secret of ['one', 'two', 'three']) await saveReadyProof(secret, 1);
       const manager = await createManager({
@@ -494,31 +475,31 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'observe-sends',
-            required: ['events'],
-            onInit({ api }) {
-              events = api.events;
-              unsubscribe = events.on('send:pending', (event) => {
+            onInit(ctx) {
+              ctxRef = ctx;
+              unsubscribe = ctx.on('send:pending', (event) => {
                 deliveries.push(event);
               });
-              return events.once('send:pending', (event) => {
+              ctx.on('send:pending', offHandler);
+              return ctx.once('send:pending', (event) => {
                 oneShot.push(event);
               });
             },
-          } satisfies Plugin<['events']>,
+          },
         ],
       });
-      expect(Object.keys(events).sort()).toEqual(['on', 'once']);
-      expect('emit' in events).toBe(false);
       async function send() {
         const prepared = await manager.ops.send.prepare({ mintUrl, amount: 1 });
         const { operation, token } = await manager.ops.send.execute(prepared);
         return { mintUrl, operationId: operation.id, operation, token };
       }
       const first = await send();
+      ctxRef.off('send:pending', offHandler);
       const second = await send();
       unsubscribe();
       await send();
       expect(deliveries).toEqual([first, second]);
+      expect(offDeliveries).toEqual([first]);
       expect(oneShot).toEqual([first]);
     });
 
@@ -536,34 +517,18 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'trust-events',
-            required: ['events'],
-            onReady({ api }) {
-              api.events.on('mint:trusted', async () => {
+            onReady(ctx) {
+              ctx.on('mint:trusted', async () => {
                 if (++entered === 2) release();
                 await gate;
               });
-              api.events.once('mint:trusted', delivered);
+              ctx.once('mint:trusted', delivered);
             },
-          } satisfies Plugin<['events']>,
+          },
         ],
       });
       await Promise.all([manager.mint.trustMint(mintUrl), manager.mint.trustMint(secondMintUrl)]);
       expect(delivered).toHaveBeenCalledTimes(1);
-    });
-
-    it('synchronously rejects a missing capability and keeps the session usable', async () => {
-      const manager = await createManager(baseConfig);
-      const hook = mock(() => {});
-      const plugin = {
-        name: 'late-plugin',
-        required: ['constructor'],
-        onReady: hook,
-        onDispose: hook,
-      } as unknown as Plugin;
-      expect(() => manager.use(plugin)).toThrow(/late-plugin.*constructor/);
-      expect((await manager.wallet.balances.total()).spendable.isZero()).toBe(true);
-      await manager.dispose();
-      expect(hook).not.toHaveBeenCalled();
     });
 
     it('should let plugins import canonical mint quotes through the quote api', async () => {
@@ -584,11 +549,10 @@ describe('initializeCoco', () => {
       } satisfies Mint);
 
       let importedQuoteId: string | undefined;
-      const plugin: Plugin<['quotes.mint']> = {
+      const plugin: Plugin = {
         name: 'quotes-import-plugin',
-        required: ['quotes.mint'],
-        onReady: async ({ api }) => {
-          const quote = await api.quotes.mint.import({
+        onReady: async (ctx) => {
+          const quote = await ctx.quotes.mint.import({
             mintUrl,
             method: 'bolt11',
             quote: {
@@ -786,7 +750,6 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'plugin-init',
-            required: [],
             onInit: (ctx) => {
               counters.init += 1;
               ctx.registerExtension('pluginInit', extension);
@@ -1070,18 +1033,17 @@ describe('initializeCoco', () => {
   });
 
   describe('plugins', () => {
-    it('gives a dependency-free plugin an empty API, extensions and cleanup', async () => {
+    it('supports lifecycle-only plugins with extensions and cleanup', async () => {
       const cleanup = mock(() => {});
-      const plugin: Plugin<[]> = {
-        name: 'empty',
-        required: [],
+      const plugin: Plugin = {
+        name: 'lifecycle-only',
         onInit(ctx) {
-          ctx.registerExtension('empty', { api: ctx.api, legacy: 'services' in ctx });
+          ctx.registerExtension('lifecycleOnly', { ok: true, legacy: 'services' in ctx });
           return cleanup;
         },
       };
       const manager = await createManager({ ...baseConfig, plugins: [plugin] });
-      expect(manager.ext).toMatchObject({ empty: { api: {}, legacy: false } });
+      expect(manager.ext).toMatchObject({ lifecycleOnly: { ok: true, legacy: false } });
       await manager.dispose();
       expect(cleanup).toHaveBeenCalledTimes(1);
     });
@@ -1099,12 +1061,29 @@ describe('initializeCoco', () => {
       });
       const plugin = {
         name: 'duplicate-plugin',
-        required: [] as const,
       };
 
       manager.use(plugin);
 
       expect(() => manager.use(plugin)).toThrow('Plugin "duplicate-plugin" is already registered');
+    });
+
+    it('rejects legacy plugins declaring required/optional services before running hooks', async () => {
+      const hook = mock(() => {});
+      const legacy = {
+        name: 'legacy-plugin',
+        required: ['mintService'],
+        onInit: hook,
+        onDispose: hook,
+      } as unknown as Plugin;
+
+      await expect(
+        initializeCoco({ ...baseConfig, ...disabledRuntime, plugins: [legacy] }),
+      ).rejects.toThrow();
+
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime });
+      expect(() => manager.use(legacy)).toThrow(/legacy-plugin.*required\/optional/);
+      expect(hook).not.toHaveBeenCalled();
     });
   });
 
@@ -1149,7 +1128,6 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'dispose-plugin',
-            required: [] as const,
             onInit: () => cleanup,
             onDispose,
           },
@@ -1172,7 +1150,6 @@ describe('initializeCoco', () => {
       );
       manager.use({
         name: 'subscription-cleanup-plugin',
-        required: [],
         onInit: () => () => subscription.unsubscribe(),
       });
       const subscriptionInternals = manager.subscriptions as unknown as {

@@ -4,7 +4,6 @@ export type {
   Plugin,
   PluginContext,
   PluginExtensions,
-  PluginCapability,
 } from './plugins/types.ts';
 export { DuplicatePluginRegistrationError, ExtensionRegistrationError } from './plugins/types.ts';
 export type {

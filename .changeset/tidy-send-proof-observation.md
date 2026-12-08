@@ -7,5 +7,5 @@ Move proof observation and completion decisions into Send, preserving atomic pro
 Retire automatic reconciliation of unowned inflight proofs, including records referencing missing or terminal operations. Those historical records remain unchanged. Restore's unowned ready and pending proofs are unaffected. No persistence migration is required.
 
 Coco applies trusted mint observations to the owning Send. Migrate plugins that used
-`recordProofSpent(operationId, secret)` to observe the result through `events`. Applications
-can refresh a pending Send through `manager.ops.send.refresh(operationId)`.
+`recordProofSpent(operationId, secret)` to observe results through `ctx.on` or refresh a pending
+Send through `ctx.ops.send.refresh(operationId)`.

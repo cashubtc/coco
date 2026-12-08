@@ -561,26 +561,27 @@ include:
 
 ## Plugins
 
-A trusted plugin declares its required capabilities. Coco projects each group at the same
-nested path on `ctx.api` and delegates wallet actions to the consumer APIs.
+Trusted plugins receive Coco's safe consumer APIs and registration hooks on `PluginContext`,
+using the same `mint`, `wallet`, `history`, `ops`, `quotes`, `paymentRequests`, and event
+subscription methods as an application.
 
 ```ts
 import type { Plugin } from '@cashu/coco-core/plugin';
 
-const balancePlugin: Plugin<['wallet.balances']> = {
+const balancePlugin: Plugin = {
   name: 'balances',
-  required: ['wallet.balances'],
-  onInit({ api, registerExtension }) {
-    registerExtension('balances', { total: api.wallet.balances.total });
+  onInit(ctx) {
+    ctx.registerExtension('balances', {
+      total: ctx.wallet.balances.total.bind(ctx.wallet.balances),
+    });
   },
 };
 const manager = await initializeCoco({ repo: repos, seedGetter, plugins: [balancePlugin] });
 await manager.dispose();
 ```
 
-An unavailable capability rejects startup or throws synchronously from `manager.use(plugin)`.
-A plugin can declare `required: []` to use only hooks, cleanup and extensions. See the
-[plugin authoring guide and migration table](../docs/pages/plugins.md) for all supported methods.
+See the [plugin authoring guide and migration table](../docs/pages/plugins.md) for the full
+`PluginContext` surface and service-map migration guide.
 
 ### Error handling
 
@@ -612,7 +613,7 @@ implementations and adapter contract tests:
 
 From the plugin subpath (`@cashu/coco-core/plugin`), for extension authors:
 
-- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`, `PluginCapability`,
+- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`,
   `PaymentRequestReceiveTransportHandler`, `PaymentRequestReceiveTransportCreateInput`, `Cleanup`, `CleanupFn`
 - Plugin errors: `DuplicatePluginRegistrationError`, `ExtensionRegistrationError`
 

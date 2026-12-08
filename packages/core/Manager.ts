@@ -83,10 +83,9 @@ import {
   QuoteApi,
   PaymentRequestsApi,
 } from './api';
-import { createPluginGroups, PluginDeclarationError } from './plugins/capabilities.ts';
 import { PluginHost } from './plugins/PluginHost.ts';
 import type { MintMethodQuoteSnapshot } from './operations/mint';
-import type { Plugin, PluginCapability, PluginExtensions } from './plugin.ts';
+import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
 import {
   getMintQuoteAmount,
@@ -111,17 +110,10 @@ function validateMintSwapProcessorConfiguration(
   validateMintSwapProcessorOptions(processor ?? {});
 }
 
-type PluginDeclarations = ReadonlyArray<readonly PluginCapability[]>;
-// Infer each inline plugin's context from its own required tuple. The second startup overload
-// accepts pretyped lists whose shape can vary at runtime.
-type StartupConfig<Reqs extends PluginDeclarations> = CocoConfig<
-  { [I in keyof Reqs]: Plugin<Reqs[I]> } | readonly []
->;
-
 /**
  * Configuration options for initializing the Coco Cashu manager
  */
-export interface CocoConfig<Plugins extends readonly Plugin[] = Plugin[]> {
+export interface CocoConfig {
   /** Repository implementations for data persistence */
   repo: Repositories;
   /** Function that returns the wallet seed as Uint8Array */
@@ -131,7 +123,7 @@ export interface CocoConfig<Plugins extends readonly Plugin[] = Plugin[]> {
   /** Optional WebSocket factory for real-time subscriptions */
   webSocketFactory?: WebSocketFactory;
   /** Optional plugins to extend functionality */
-  plugins?: Plugins;
+  plugins?: readonly Plugin[];
   /**
    * Optional session-wide strategy used only to construct Cashu output material.
    * Defaults to the standard cashu-ts implementation.
@@ -253,11 +245,7 @@ export class CocoInitializationError extends Error {
  * @param config - Configuration options including repositories, seed, and optional features
  * @returns A fully initialized Manager instance
  */
-export function initializeCoco<const Reqs extends PluginDeclarations>(
-  config: StartupConfig<Reqs>,
-): Promise<Manager>;
-export function initializeCoco(config: CocoConfig<readonly Plugin[]>): Promise<Manager>;
-export async function initializeCoco(config: CocoConfig<readonly Plugin[]>): Promise<Manager> {
+export async function initializeCoco(config: CocoConfig): Promise<Manager> {
   return Manager.create(config);
 }
 
@@ -326,11 +314,7 @@ export class Manager {
    * @returns A fully initialized Manager instance
    * @throws {CocoInitializationError} When initialization fails; reports whether cleanup completed.
    */
-  static create<const Reqs extends PluginDeclarations>(
-    config: StartupConfig<Reqs>,
-  ): Promise<Manager>;
-  static create(config: CocoConfig<readonly Plugin[]>): Promise<Manager>;
-  static async create(config: CocoConfig<readonly Plugin[]>): Promise<Manager> {
+  static async create(config: CocoConfig): Promise<Manager> {
     validateMintSwapProcessorConfiguration(config.processors?.mintSwapOperationProcessor);
     await config.repo.init();
     const coco = new Manager(config);
@@ -340,18 +324,16 @@ export class Manager {
 
       return coco;
     } catch (error) {
-      const message =
-        error instanceof PluginDeclarationError ? error.message : 'Coco initialization failed';
       try {
         await coco.dispose();
       } catch (cleanupError) {
         throw new CocoInitializationError(
-          `${message} and cleanup could not be confirmed`,
+          'Coco initialization failed and cleanup could not be confirmed',
           'unconfirmed',
           new AggregateError([error, cleanupError]),
         );
       }
-      throw new CocoInitializationError(message, 'confirmed', error);
+      throw new CocoInitializationError('Coco initialization failed', 'confirmed', error);
     }
   }
 
@@ -512,11 +494,19 @@ export class Manager {
     this.auth = apis.auth;
     this.paymentRequests = apis.paymentRequests;
 
-    this.pluginHost = new PluginHost(
-      createPluginGroups(this, (handler) =>
+    this.pluginHost = new PluginHost({
+      mint: this.mint,
+      wallet: this.wallet,
+      history: this.history,
+      ops: this.ops,
+      quotes: this.quotes,
+      paymentRequests: this.paymentRequests,
+      on: this.on.bind(this),
+      once: this.once.bind(this),
+      off: this.off.bind(this),
+      registerIncomingPaymentTransport: (handler) =>
         this.paymentRequestReceiveService.registerTransportHandler(handler),
-      ),
-    );
+    });
     // Point ext to pluginHost's extensions storage
     this.ext = this.pluginHost.getExtensions() as PluginExtensions;
 
@@ -548,8 +538,8 @@ export class Manager {
     return this.eventBus.once(event, handler);
   }
 
-  /** Register a trusted plugin. An unavailable capability throws before its first hook. */
-  use<const Req extends readonly PluginCapability[]>(plugin: Plugin<Req>): void {
+  /** Register a trusted plugin on this Coco Session. */
+  use(plugin: Plugin): void {
     this.pluginHost.use(plugin);
   }
 

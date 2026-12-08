@@ -12,7 +12,7 @@ rejection no longer detects keyset failures. Input validation and mint setup fai
 The report preserves all keyset outcomes and available Receive operation IDs. Amounts stay precise
 and scoped to each keyset's unit. Explicit `Promise<void>` annotations must change to `Promise<SweepReport>`.
 
-Move plugin-initiated sweeps to the application's `manager.wallet.sweep()` and inspect its
-report. Invalid mint URLs or units still reject before discovery. Internal service construction
+Plugins initiating sweeps use `ctx.wallet.sweep()` and inspect the returned `SweepReport`.
+Invalid mint URLs or units still reject before discovery. Internal service construction
 takes ReceiveOperationService's public workflow methods in place of ProofService and WalletService
 dependencies. No persisted format or Receive lifecycle API changes are introduced.

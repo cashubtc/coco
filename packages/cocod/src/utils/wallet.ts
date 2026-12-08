@@ -62,7 +62,7 @@ export async function initializeWallet(
     repo,
     seedGetter: async () => seed,
     logger: cocoLogger,
-    // @ts-expect-error Remove when the capability-based NPubCash release is pinned before merge (#680).
+    // @ts-expect-error Remove when the migrated NPubCash release is pinned before merge (#680).
     plugins: [npcPlugin],
   });
   try {

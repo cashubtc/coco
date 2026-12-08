@@ -97,14 +97,14 @@ import { type Repositories, serializeAmount } from '@cashu/coco-core/adapter';
 ```
 
 If you author plugins, move plugin lifecycle types, extension augmentation
-types, capability names, and plugin errors to the plugin subpath:
+types, and plugin errors to the plugin subpath:
 
 ```ts
 // before
 import type { Plugin, PluginExtensions, ServiceKey } from '@cashu/coco-core';
 
 // after
-import type { Plugin, PluginExtensions, PluginCapability } from '@cashu/coco-core/plugin';
+import type { Plugin, PluginContext, PluginExtensions } from '@cashu/coco-core/plugin';
 ```
 
 Concrete services, operation service classes, handler providers, transport

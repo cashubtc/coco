@@ -641,13 +641,11 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
     describe('Mint Quote Workflow', () => {
       it('resumes an imported external quote through a plugin after restart', async () => {
         const { repositories, dispose } = await createRepositories();
-        type Required = ['mint', 'quotes.mint', 'ops.mint'];
-        let api!: PluginContext<Required>['api'];
-        const plugin: Plugin<Required> = {
+        let pluginCtx!: PluginContext;
+        const plugin: Plugin = {
           name: 'external-quote-sync',
-          required: ['mint', 'quotes.mint', 'ops.mint'],
           onInit(ctx) {
-            api = ctx.api;
+            pluginCtx = ctx;
           },
         };
         const open = () =>
@@ -664,22 +662,25 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             unit: testUnit,
           });
           mgr = await open();
-          await api.mint.addMint(mintUrl, { trusted: true });
-          expect(await api.mint.isTrustedMint(mintUrl)).toBe(true);
-          const quote = await api.quotes.mint.import({
+          await pluginCtx.mint.addMint(mintUrl, { trusted: true });
+          expect(await pluginCtx.mint.isTrustedMint(mintUrl)).toBe(true);
+          const quote = await pluginCtx.quotes.mint.import({
             mintUrl,
             method: 'bolt11',
             quote: external,
           });
-          const pending = await api.ops.mint.prepare({ quote, amount: 21 });
+          const pending = await pluginCtx.ops.mint.prepare({ quote, amount: 21 });
           await awaitMintQuotesPaid(mgr, mintUrl, [quote]);
           await mgr.dispose();
 
           mgr = await open();
-          const existing = await api.ops.mint.listByQuote({ mintUrl, quoteId: external.quote });
+          const existing = await pluginCtx.ops.mint.listByQuote({
+            mintUrl,
+            quoteId: external.quote,
+          });
           expect(existing).toHaveLength(1);
           expect(existing[0]?.id).toBe(pending.id);
-          const claimed = await api.ops.mint.execute(existing[0]!.id);
+          const claimed = await pluginCtx.ops.mint.execute(existing[0]!.id);
           expect(claimed.state).toBe('finalized');
           expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBe(21);
         } finally {
