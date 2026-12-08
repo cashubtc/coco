@@ -252,6 +252,8 @@ export class SubscriptionManager {
               (JSONInt.parse(String(evt.data)) as WsNotification<unknown>).params.payload,
             );
       if (!quote || quote.method !== method || !active.filters.includes(quote.quote)) return;
+      // Deduplicate mint callbacks in polling-only mode too. Manager's poll persists the
+      // quote before delivery and retries failed writes on subsequent polling turns.
       const signature = mintQuoteNotificationSignature(quote);
       if (active.lastSignatures.get(quote.quote) === signature) return;
       active.lastSignatures.set(quote.quote, signature);
