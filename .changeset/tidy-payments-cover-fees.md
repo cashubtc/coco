@@ -14,8 +14,8 @@ direct payment using older proofs that already cover the receiver's fees.
 
 Resolved requests retain their net amount and unit. Send amounts are gross outgoing value; the
 existing Send fee remains the separate payer-side preparation cost. Sends that omit the option or
-set it to false, and already prepared operations, keep their existing meaning. The plugin-reachable
-Send service accepts the same optional policy through `prepare(operation, { coverReceiverFees })`.
+set it to false, and already prepared operations, keep their existing meaning. Plugins can declare `ops.send`
+and pass `coverReceiverFees` in the input to `api.ops.send.prepare()`.
 Repository contracts and persisted formats are unchanged. No adapter or data migration is needed.
 
 The shared adapter integration suite now verifies Payment Request fee coverage and recovery through

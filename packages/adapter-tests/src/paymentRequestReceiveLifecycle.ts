@@ -1,11 +1,14 @@
 import { Amount, PaymentRequestTransportType } from '@cashu/cashu-ts';
 import { initializeCoco, type Manager } from '@cashu/coco-core';
-import type { ServiceMap } from '@cashu/coco-core/plugin';
+import type {
+  PaymentRequestReceiveTransportHandler as TransportHandler,
+  PluginContext,
+} from '@cashu/coco-core/plugin';
 import type { IntegrationTestOptions, IntegrationTestRunner } from './integration.ts';
 
-type TransportHandler = Parameters<
-  ServiceMap['paymentRequestReceiveService']['registerTransportHandler']
->[0];
+type IngestPayload = PluginContext<
+  ['paymentRequests.incoming']
+>['api']['paymentRequests']['incoming']['ingestPayload'];
 
 export function runPaymentRequestReceiveLifecycleTests(
   options: IntegrationTestOptions,
@@ -23,7 +26,7 @@ export function runPaymentRequestReceiveLifecycleTests(
     const { repositories, dispose } = await createRepositories();
     stores.push(dispose);
     const seed = crypto.getRandomValues(new Uint8Array(64));
-    return async (handler?: TransportHandler) => {
+    return async (handler?: TransportHandler | ((ingest: IngestPayload) => TransportHandler)) => {
       const manager = await initializeCoco({
         repo: repositories,
         seedGetter: async () => seed,
@@ -32,9 +35,13 @@ export function runPaymentRequestReceiveLifecycleTests(
           ? [
               {
                 name: 'incoming-post-transport',
-                required: ['paymentRequestReceiveService'],
-                onInit: ({ services }) =>
-                  services.paymentRequestReceiveService.registerTransportHandler(handler),
+                required: ['incomingPaymentTransports', 'paymentRequests.incoming'],
+                onInit: ({ api }) =>
+                  api.incomingPaymentTransports.register(
+                    typeof handler === 'function'
+                      ? handler(api.paymentRequests.incoming.ingestPayload)
+                      : handler,
+                  ),
               },
             ]
           : [],
@@ -74,6 +81,45 @@ export function runPaymentRequestReceiveLifecycleTests(
       for (const session of sessions) await session.dispose();
       sessions.clear();
       for (const dispose of stores.splice(0)) await dispose();
+    });
+
+    it('releases a plugin transport registration independently of ingestion', async () => {
+      const open = await createWallet();
+      const manager = await open();
+      let unregister!: () => void;
+      const installed = Promise.withResolvers<void>();
+      let cleanups = 0;
+      const activated: string[] = [];
+      manager.use({
+        name: 'removable-transport',
+        required: ['incomingPaymentTransports'],
+        onInit({ api }) {
+          unregister = api.incomingPaymentTransports.register({
+            type: 'post',
+            createRequestTransport: () => post,
+            activate(operation) {
+              activated.push(operation.id);
+            },
+            deactivate() {},
+          });
+          installed.resolve();
+          return () => {
+            unregister();
+            cleanups++;
+          };
+        },
+      });
+      await installed.promise;
+      const incoming = manager.paymentRequests.incoming;
+      const request = await incoming.create({ amount: 7, unit, transport: 'post' });
+      expect(activated[0]).toBe(request.id);
+      await incoming.cancel(request.id);
+      unregister();
+      await expect(incoming.create({ amount: 7, unit, transport: 'post' })).rejects.toThrow(
+        "Transport 'post' is not supported",
+      );
+      await manager.dispose();
+      expect(cleanups).toBe(1);
     });
 
     it('creates only one active request when two sessions compete for the same ID', async () => {
@@ -166,14 +212,14 @@ export function runPaymentRequestReceiveLifecycleTests(
       it(`preserves payment received during failed activation (singleUse=${singleUse})`, async () => {
         const payload = await fundedPayload();
         const openReceiver = await createWallet();
-        const receiver = await openReceiver({
+        const receiver = await openReceiver((ingest) => ({
           type: 'post',
           async activate() {
-            await receiver.paymentRequests.incoming.ingestPayload(payload, { transport: 'post' });
+            await ingest(payload, { transport: 'post' });
             throw new Error('Activation failed after delivery');
           },
           deactivate() {},
-        });
+        }));
         await receiver.mint.addMint(mintUrl, { trusted: true });
         const incoming = receiver.paymentRequests.incoming;
         await expect(

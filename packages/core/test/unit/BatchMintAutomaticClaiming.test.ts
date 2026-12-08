@@ -1,6 +1,7 @@
-import type { CocoConfig } from '../../Manager.ts';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { Amount } from '@cashu/cashu-ts';
+import type { CocoConfig } from '../../Manager.ts';
+import type { Plugin } from '../../plugin.ts';
 import type { BatchMintBehavior } from '../fixtures/BatchMintMint.ts';
 import { mintSwapFixtures } from '../fixtures/MintSwap.ts';
 import {
@@ -57,7 +58,7 @@ describe('Automatic Batch Mint claiming', () => {
 
   async function openSession(
     processor: NonNullable<CocoConfig['processors']>['mintOperationProcessor'],
-    plugins?: CocoConfig['plugins'],
+    plugins?: CocoConfig<Plugin<['events']>[]>['plugins'],
     watchers?: CocoConfig['watchers'],
   ) {
     await h.dispose();
@@ -233,9 +234,9 @@ describe('Automatic Batch Mint claiming', () => {
       await openSession({ processIntervalMs: PROCESS_INTERVAL_MS }, [
         {
           name: 'batch-race',
-          required: ['eventBus'],
-          onReady: ({ services }) => {
-            services.eventBus.on('batch-mint-op:failed', onFailed);
+          required: ['events'],
+          onReady: ({ api }) => {
+            api.events.on('batch-mint-op:failed', onFailed);
           },
         },
       ]);

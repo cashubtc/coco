@@ -40,7 +40,7 @@ import type { Plugin, PluginExtensions } from '@cashu/coco-core/plugin';
   adapter contract tests. Repository contracts, persisted operation/domain
   shapes, and serialization helpers live there.
 - Use `@cashu/coco-core/plugin` when you are writing extensions. Plugin
-  lifecycle types, extension augmentation types, plugin service keys, and plugin
+  lifecycle types, extension augmentation types, capability names, and plugin
   errors live there.
 
 Concrete services, operation service classes, handler providers, transport
@@ -63,7 +63,7 @@ migration note explaining the affected interfaces, required implementation chang
 persistence migration needed.
 
 This exception is scoped by the contract, not by the import path. Shared public domain models
-(such as `CoreProof`), Wallet APIs, events, and plugin service interfaces retain normal semantic
+(such as `CoreProof`), Wallet APIs, events, and declared plugin capabilities retain normal semantic
 versioning guarantees even when repositories reference them or `/adapter` re-exports them. Their
 incompatible changes require a major release. The supplied adapters' constructors, configuration,
 initialization, and normal use through `initializeCoco` retain those guarantees too. Direct use
@@ -337,8 +337,7 @@ preserved. It does not restart watchers/processors, rediscover interests, or run
 Already-started polling may still commit observations and normal delivery may advance operations.
 
 This replaces the removed `pauseSubscriptions()` / `resumeSubscriptions()` APIs and
-`subscriptions:paused` / `subscriptions:resumed` events. Plugins use
-`ServiceMap.subscriptions.ensureSubscriptions()` in place of subscription `pause()` / `resume()`.
+`subscriptions:paused` / `subscriptions:resumed` events. The application owns foreground repair and plugin synchronization.
 There is no equivalent coordinated background quieting API: removing a background pause leaves
 enabled polling and work running. Owner configuration is fixed at initialization; `dispose()` is final shutdown. Import preparation
 and temporary background suspension require separate decisions. App-owned plugin synchronization,
@@ -562,62 +561,26 @@ include:
 
 ## Plugins
 
-### Overview
-
-- **Purpose**: Extend the core by hooking into lifecycle events with access only to the services you declare.
-- **Lifecycle hooks**: `onInit` (after services are created), `onReady` (after APIs are built), `onDispose` (on shutdown).
-- **Cleanup**: `onInit` and `onReady` may return a cleanup function (sync or async). Return cleanup for resources acquired by the hook, such as subscriptions; hooks that acquire no resources can return nothing. `onDispose` may complete synchronously or asynchronously.
-
-### Types
+A trusted plugin declares its required capabilities. Coco projects each group at the same
+nested path on `ctx.api` and delegates wallet actions to the consumer APIs.
 
 ```ts
-import type { Plugin, ServiceKey } from '@cashu/coco-core/plugin';
+import type { Plugin } from '@cashu/coco-core/plugin';
 
-// Service keys are derived from the exported plugin ServiceMap type.
-// Use ServiceKey when you want the current full set without duplicating it here.
-
-const myPlugin: Plugin<['eventBus', 'logger']> = {
-  name: 'my-plugin',
-  required: ['eventBus', 'logger'] as const,
-  onInit: ({ services: { eventBus, logger } }) => {
-    const off = eventBus.on('mint:added', (p) => logger.info('mint added', p));
-    return off;
-  },
-  onReady: async () => {
-    // optional
-  },
-  onDispose: () => {
-    // optional
+const balancePlugin: Plugin<['wallet.balances']> = {
+  name: 'balances',
+  required: ['wallet.balances'],
+  onInit({ api, registerExtension }) {
+    registerExtension('balances', { total: api.wallet.balances.total });
   },
 };
-```
-
-Plugins that ingest externally created mint quotes can request the canonical
-quote API:
-
-```ts
-const quotePlugin: Plugin<['quotes']> = {
-  name: 'quote-plugin',
-  required: ['quotes'] as const,
-  onReady: async ({ services }) => {
-    await services.quotes.mint.import({
-      mintUrl,
-      method: 'bolt11',
-      quote,
-    });
-  },
-};
-```
-
-### Using plugins
-
-```ts
-// Initialize plugins before automatic owners start
-const manager = await initializeCoco({ repo: repos, seedGetter, logger, plugins: [myPlugin] });
-
-// Dispose (runs onDispose and registered cleanups)
+const manager = await initializeCoco({ repo: repos, seedGetter, plugins: [balancePlugin] });
 await manager.dispose();
 ```
+
+An unavailable capability rejects startup or throws synchronously from `manager.use(plugin)`.
+A plugin can declare `required: []` to use only hooks, cleanup and extensions. See the
+[plugin authoring guide and migration table](../docs/pages/plugins.md) for all supported methods.
 
 ### Error handling
 
@@ -649,8 +612,8 @@ implementations and adapter contract tests:
 
 From the plugin subpath (`@cashu/coco-core/plugin`), for extension authors:
 
-- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`, `PluginEventBus`,
-  `ServiceKey`, `ServiceMap`, `Cleanup`, `CleanupFn`
+- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`, `PluginCapability`,
+  `PaymentRequestReceiveTransportHandler`, `PaymentRequestReceiveTransportCreateInput`, `Cleanup`, `CleanupFn`
 - Plugin errors: `DuplicatePluginRegistrationError`, `ExtensionRegistrationError`
 
 The package root (`@cashu/coco-core`) is the supported public import path unless

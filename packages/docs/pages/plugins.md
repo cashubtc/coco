@@ -1,355 +1,187 @@
 # Plugins
 
-Coco's plugin system allows you to extend the wallet's functionality by hooking into its lifecycle and registering custom APIs.
+An application trusts the plugin version it installs with the wallet actions that version declares.
+Each path in `required` appears at the same path on `ctx.api`. A plugin that declares
+`wallet.balances` can read balances with the same unit handling as the application.
 
-Plugin authors should import plugin lifecycle types, extension augmentation
-types, service keys, and plugin errors from `@cashu/coco-core/plugin`.
-Applications still import `initializeCoco` and manager-facing symbols from the
-package root.
+<span id="plugin-extensions"></span>
+<span id="registering-an-extension"></span>
+<span id="typescript-support"></span>
 
-## Basic Plugin Structure
-
-A plugin is an object that implements the `Plugin` interface:
-
-```ts
-import type { Plugin } from '@cashu/coco-core/plugin';
-
-const myPlugin: Plugin<['eventBus', 'logger']> = {
-  name: 'my-plugin',
-  required: ['eventBus', 'logger'],
-  onInit(ctx) {
-    // Called when the plugin system initializes
-    ctx.services.logger.info('Plugin initialized!');
-
-    // Subscribe to events
-    const unsubscribe = ctx.services.eventBus.on('proofs:saved', (payload) => {
-      ctx.services.logger.info('Proofs saved', payload);
-    });
-
-    // Return cleanup function (optional)
-    return unsubscribe;
-  },
-  onReady(ctx) {
-    // Called after all plugins have been initialized
-    ctx.services.logger.info('Plugin ready!');
-  },
-  onDispose() {
-    // Called when the manager is disposed
-  },
-};
-```
-
-## Registering Plugins
-
-Pass plugins to `initializeCoco()` via the `plugins` config option:
-
-```ts
-import { initializeCoco } from '@cashu/coco-core';
-
-const manager = await initializeCoco({
-  repo,
-  seedGetter,
-  plugins: [myPlugin],
-});
-```
-
-Or register them at runtime using `manager.use()`:
-
-```ts
-manager.use(myPlugin);
-```
-
-## Available Services
-
-Plugins can request supported service capabilities by declaring them in the `required` array. The following service keys are available:
-
-These service keys are the supported plugin service surface. Plugins should import
-`ServiceKey`, `ServiceMap`, `Plugin`, `PluginContext`, and `PluginExtensions` from
-`@cashu/coco-core/plugin` instead of the package root. `PluginHost` is runtime
-implementation wiring and is not needed to author extensions.
-
-| Service                        | Description                                 |
-| ------------------------------ | ------------------------------------------- |
-| `mintService`                  | Manage mints (add, update, trust/untrust)   |
-| `walletService`                | Low-level wallet operations                 |
-| `keyRingService`               | P2PK key management                         |
-| `seedService`                  | Access the wallet seed                      |
-| `walletRestoreService`         | Restore wallet from seed                    |
-| `tokenService`                 | Token decoding and encoding helpers         |
-| `historyService`               | Transaction history                         |
-| `sendOperationService`         | Send operation lifecycle                    |
-| `receiveOperationService`      | Receive operation lifecycle                 |
-| `meltOperationService`         | Melt operation lifecycle                    |
-| `mintOperationService`         | Mint operation lifecycle                    |
-| `quotes`                       | Canonical quote create/import/lookup API    |
-| `balances`                     | Read-only wallet balances                   |
-| `paymentRequestService`        | Payment request helpers                     |
-| `paymentRequestReceiveService` | Payment request receive operation lifecycle |
-| `subscriptions`                | WebSocket subscription manager              |
-| `eventBus`                     | Event pub/sub system                        |
-| `logger`                       | Logging interface                           |
-
-Plugins that sync externally created mint quotes can request `quotes` and use
-the same canonical quote API available on the manager:
+## Basic plugin structure
 
 ```ts
 import type { Plugin } from '@cashu/coco-core/plugin';
 
-const externalQuotePlugin: Plugin<['quotes']> = {
-  name: 'external-quote-plugin',
-  required: ['quotes'],
-  onReady: async ({ services }) => {
-    await services.quotes.mint.import({
-      mintUrl,
-      method: 'bolt11',
-      quote,
-    });
-  },
-};
-```
-
-Plugins that need balances can request `balances`. It is the same read-only API as
-`manager.wallet.balances`:
-
-```ts
-import type { Plugin } from '@cashu/coco-core/plugin';
-
-const balancePlugin: Plugin<['balances']> = {
-  name: 'balance-plugin',
-  required: ['balances'],
-  onReady: async ({ services }) => {
-    const byMint = await services.balances.byMint();
-    const total = await services.balances.total({ units: ['sat'] });
-  },
-};
-```
-
-Plugins get no direct proof or counter authority. Plugins move value through operations, which
-own their proof changes and commit them transactionally.
-
-## Migrating from `proofService` and `counterService`
-
-The `proofService` and `counterService` plugin keys, and the `ProofService` and `CounterService`
-classes, have been removed. Migrate as follows:
-
-- **Moving value**: use the operation services instead of writing proofs. Send with
-  `sendOperationService`, receive with `receiveOperationService`, mint with
-  `mintOperationService`, and melt with `meltOperationService`. They select, reserve, create
-  outputs and save proofs for you.
-- **Balances**: request `balances` instead of `proofService.getBalances*()`. For example,
-  `getBalancesByMint()` becomes `balances.byMint()` and `getBalanceTotal()` becomes
-  `balances.total()`. For trusted mints only, pass `{ trustedOnly: true }` and read each
-  mint's `total` or `spendable` snapshot field.
-- **Counters**: there is no replacement. Output Counters advance only inside operations and
-  Restore, so plugins can't read, increment or overwrite them.
-
-Plugins can no longer list raw proofs. Open an issue if your plugin needs that.
-
-## Migrating history operation lookups
-
-`historyService.getOperationIdFromHistoryEntry()` has been removed. It was a send-only
-lookup that threw when an entry was missing, was another history type, or had no operation ID.
-Plugins already declaring `historyService` can read the entry directly:
-
-```ts
-const entry = await ctx.services.historyService.getHistoryEntryById(historyId);
-const operationId = entry?.operationId?.trim() || null;
-```
-
-This accepts every history type and returns `null` for missing entries or absent/blank
-operation IDs. If your plugin depends on the former send-only errors, retain those checks:
-
-```ts
-const entry = await ctx.services.historyService.getHistoryEntryById(historyId);
-if (!entry) throw new Error(`History entry ${historyId} not found`);
-if (entry.type !== 'send') throw new Error(`History entry ${historyId} is not a send entry`);
-if (!entry.operationId) {
-  throw new Error(`History entry ${historyId} is not backed by an operation`);
-}
-const operationId = entry.operationId;
-```
-
-Applications can continue to use `manager.history.getOperationIdForHistoryEntry(historyId)`.
-That lookup accepts every history type, trims operation IDs, and returns `null` for
-missing entries or absent/blank IDs.
-
-## Plugin Extensions
-
-Plugins can register custom APIs that become accessible via `manager.ext`. This allows plugins to expose their own public interface to consumers.
-
-### Registering an Extension
-
-Use `ctx.registerExtension(key, api)` in your plugin's `onInit` or `onReady` hook:
-
-```ts
-import type { Plugin, PluginEventBus } from '@cashu/coco-core/plugin';
-
-class MyPluginApi {
-  constructor(private eventBus: PluginEventBus) {}
-
-  onHistoryUpdated(handler: () => void): () => void {
-    return this.eventBus.on('history:updated', handler);
-  }
-
-  async fetchData() {
-    // Custom plugin logic
-    return { data: 'example' };
-  }
+interface BalanceWidget {
+  spendableSat(): Promise<string>;
 }
 
-const myPlugin: Plugin<['eventBus']> = {
-  name: 'my-plugin',
-  required: ['eventBus'],
-  onInit(ctx) {
-    const api = new MyPluginApi(ctx.services.eventBus);
-    ctx.registerExtension('myPlugin', api);
-  },
-};
-```
-
-### Using Extensions
-
-After initialization, access the extension via `manager.ext`:
-
-```ts
-const manager = await initializeCoco({
-  repo,
-  seedGetter,
-  plugins: [myPlugin],
-});
-
-// Access the plugin's API
-const unsubscribe = manager.ext.myPlugin.onHistoryUpdated(() => {});
-const result = await manager.ext.myPlugin.fetchData();
-```
-
-### TypeScript Support
-
-For full TypeScript autocomplete and type safety, plugin authors should augment the `PluginExtensions` interface using module augmentation:
-
-```ts
-// my-plugin/index.ts
-import type { Plugin, PluginEventBus, PluginExtensions } from '@cashu/coco-core/plugin';
-
-// Define your API class
-export class MyPluginApi {
-  constructor(private eventBus: PluginEventBus) {}
-  onHistoryUpdated(handler: () => void): () => void {
-    return this.eventBus.on('history:updated', handler);
-  }
-  async fetchData(): Promise<{ data: string }> {
-    /* ... */
-  }
-}
-
-// Augment PluginExtensions for type safety
 declare module '@cashu/coco-core/plugin' {
   interface PluginExtensions {
-    myPlugin: MyPluginApi;
+    balanceWidget: BalanceWidget;
   }
 }
 
-// Export the plugin
-export const myPlugin: Plugin<['eventBus']> = {
-  name: 'my-plugin',
-  required: ['eventBus'],
-  onInit(ctx) {
-    ctx.registerExtension('myPlugin', new MyPluginApi(ctx.services.eventBus));
+export const balanceWidget: Plugin<['wallet.balances']> = {
+  name: 'balance-widget',
+  required: ['wallet.balances'],
+  onInit({ api, registerExtension }) {
+    const widget: BalanceWidget = {
+      async spendableSat() {
+        const balance = await api.wallet.balances.total({ units: ['sat'] });
+        return balance.spendable.toString();
+      },
+    };
+    registerExtension('balanceWidget', widget);
   },
 };
 ```
 
-When consumers import your plugin, they automatically get full type support:
+<span id="using-extensions"></span>
+
+## Registering plugins
 
 ```ts
-import { initializeCoco } from '@cashu/coco-core';
-import { myPlugin } from 'my-plugin'; // Type augmentation is included
-
-const manager = await initializeCoco({
-  plugins: [myPlugin],
-  // ...
-});
-
-// Full autocomplete and type checking!
-manager.ext.myPlugin.doSomething();
-const result = await manager.ext.myPlugin.fetchData();
-//    ^? Promise<{ data: string }>
+const manager = await initializeCoco({ repo, seedGetter, plugins: [balanceWidget] });
+const spendable = await manager.ext.balanceWidget.spendableSat();
+await manager.dispose();
 ```
 
-### Extension Conflicts
+The application owns the Coco Session, supplies any signer to the plugin, chooses upgrades,
+and calls `dispose()`. Upgrading a plugin grants the capabilities declared by the new version.
 
-Each extension key must be unique. If two plugins attempt to register the same key, an `ExtensionRegistrationError` will be thrown during initialization:
+Use `manager.use(plugin)` on a running session. An unavailable capability throws synchronously
+and the session stays usable. During startup it rejects `initializeCoco()` with a
+`CocoInitializationError`. Both errors name the plugin and capability before the affected plugin
+runs a hook.
+
+## Supported capabilities {#available-services}
+
+`PluginCapability` from `@cashu/coco-core/plugin` names the supported paths. The table lists every
+method a plugin receives. Each method delegates to the corresponding consumer API, except for the
+dedicated transport registration hook. Adding a method to a consumer API requires a separate
+decision to expose it to plugins.
+
+| Path                        | Methods                                                     | Use                                                                                                        |
+| --------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `wallet.balances`           | `byMint`, `byMintAndUnit`, `byUnit`, `total`, `totalByUnit` | Read balance snapshots.                                                                                    |
+| `ops.send`                  | `prepare`, `execute`                                        | Send ecash through a recoverable Send Operation.                                                           |
+| `mint`                      | `addMint`, `isTrustedMint`                                  | Add a mint with an explicit trust choice or check its trust.                                               |
+| `quotes.mint`               | `import`                                                    | Import an external BOLT11 quote into the canonical store.                                                  |
+| `ops.mint`                  | `listByQuote`, `prepare`, `execute`                         | Find a Mint Operation by quote identity, prepare issuance, or resume execution.                            |
+| `paymentRequests`           | `parse`, `prepare`, `execute`                               | Pay a request, including an in-band username payment.                                                      |
+| `paymentRequests.incoming`  | `ingestPayload`                                             | Deliver a payment to the incoming request workflow.                                                        |
+| `incomingPaymentTransports` | `register`                                                  | Supply a transport handler and obtain its unregister function.                                             |
+| `events`                    | `on`, `once`                                                | Subscribe to any public Coco event with its complete payload. Both methods return an unsubscribe function. |
+
+Shared paths combine only the declared groups. For example, `paymentRequests` alone supplies the
+payer methods. Declaring `paymentRequests.incoming` alone supplies just the incoming group.
+A plugin with `required: []` receives an empty API and can still register extensions and cleanup.
+
+### Sync an external quote
+
+Declare `mint`, `quotes.mint` and `ops.mint`. Choose whether to trust the mint before calling
+`api.mint.addMint(mintUrl, { trusted: true })`. On restart, call
+`api.ops.mint.listByQuote({ mintUrl, quoteId })` to find existing work. For a new BOLT11 payment,
+import its snapshot with `api.quotes.mint.import({ mintUrl, method: 'bolt11', quote: snapshot })`,
+pass the returned quote and amount to `api.ops.mint.prepare({ quote, amount })`, then execute by
+operation ID. Coco owns proof selection, Output Allocation and Operation Recovery.
+
+### Register an incoming transport
+
+`PaymentRequestReceiveTransportHandler` and `PaymentRequestReceiveTransportCreateInput` are
+available from the plugin subpath. Coco calls the handler's `activate` and `deactivate` methods
+for an incoming request. The optional `createRequestTransport` method supplies a transport target.
+A plugin delivering a payload must separately declare `paymentRequests.incoming`.
 
 ```ts
-// This will throw an error
-const pluginA: Plugin<['logger']> = {
-  name: 'plugin-a',
-  required: ['logger'],
-  onInit(ctx) {
-    ctx.registerExtension('shared', { from: 'A' });
-  },
-};
+import type { Plugin, PaymentRequestReceiveTransportHandler } from '@cashu/coco-core/plugin';
 
-const pluginB: Plugin<['logger']> = {
-  name: 'plugin-b',
-  required: ['logger'],
-  onInit(ctx) {
-    ctx.registerExtension('shared', { from: 'B' }); // Throws!
-  },
-};
+export function postPlugin(
+  createHandler: (
+    deliver: (payload: string) => Promise<void>,
+  ) => PaymentRequestReceiveTransportHandler,
+): Plugin<['incomingPaymentTransports', 'paymentRequests.incoming']> {
+  return {
+    name: 'post',
+    required: ['incomingPaymentTransports', 'paymentRequests.incoming'],
+    onInit({ api }) {
+      const handler = createHandler(async (payload) => {
+        await api.paymentRequests.incoming.ingestPayload(payload, { transport: 'post' });
+      });
+      return api.incomingPaymentTransports.register(handler);
+    },
+  };
+}
 ```
 
-## Lifecycle Hooks
+### Subscribe to events
 
-### `onInit(ctx)`
+The `events` group receives the same event names and payloads as `manager.on` and `manager.once`.
+A listener for `send:pending` receives the outgoing token even for sends initiated by the application
+or a different plugin. Coco owns publication. Return the unsubscribe function from a hook to clean up
+on disposal.
 
-Called when the plugin system initializes. This is where you should:
+<span id="plugin-initialization-order"></span>
+<span id="oninit-ctx"></span>
+<span id="onready-ctx"></span>
+<span id="ondispose"></span>
 
-- Set up event listeners
-- Register extensions
-- Initialize plugin state
+## Lifecycle hooks
 
-The context provides access to requested services and the `registerExtension` method.
+Coco calls configured plugins' `onInit(ctx)` hooks in order, then their `onReady(ctx)` hooks,
+before starting background owners and startup recovery. Each hook can return a cleanup function,
+synchronously or asynchronously. A late registration runs its hooks in the same order.
+`ctx.registerExtension(key, api)` makes the extension available through `manager.ext`.
+Augment `PluginExtensions` on the plugin subpath for typed access.
 
-Return a cleanup function to be called during disposal (optional).
+<span id="extension-conflicts"></span>
 
-### `onReady(ctx)`
+### Error handling
 
-Called after all plugins have completed their `onInit` phase. Use this for:
+Ordinary hook errors are logged. A duplicate extension key raises `ExtensionRegistrationError`,
+and installing the same plugin instance twice raises `DuplicatePluginRegistrationError`.
+Session disposal waits for pending plugin lifecycle work, invokes `onDispose()` and drains returned
+cleanups in reverse registration order. Disposal attempts every cleanup and reports collected
+failures in an `AggregateError`.
 
-- Logic that depends on other plugins being initialized
-- Registering extensions that depend on other extensions
+<span id="migrating-history-operation-lookups"></span>
+<span id="migrating-from-proofservice-and-counterservice"></span>
 
-Return a cleanup function to be called during disposal (optional).
+## Migrate from the service map
 
-### `onDispose()`
+Replace `ctx.services` with `ctx.api` and declare every dependency in `required`.
+Remove `optional`. Replace `ServiceKey` with `PluginCapability`, and derive a group's selected
+type from `PluginContext<['events']>['api']['events']`, for example, in place of `PluginEventBus`.
+The plugin entry point remains `@cashu/coco-core/plugin`.
 
-Called when `manager.dispose()` is invoked. Use this for:
+| Former key                     | Migration                                                                                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mintService`                  | Use `mint.addMint` and `mint.isTrustedMint`. The app handles other mint management through `manager.mint`.                                          |
+| `walletService`                | Use the declared operation group for the wallet action. Wallet Instances and their caches are internal.                                             |
+| `keyRingService`               | Have the application supply a signer. The host owns key management and secret-key export.                                                           |
+| `seedService`                  | The application owns the Wallet Seed. Supply the specific signing behavior the plugin needs.                                                        |
+| `walletRestoreService`         | The application initiates Restore through `manager.wallet.restore`.                                                                                 |
+| `tokenService`                 | Import public token encoding/decoding helpers from the package root. The app can use `manager.wallet.decodeToken` for mint-aware decoding.          |
+| `historyService`               | The app reads `manager.history`, including `getOperationIdForHistoryEntry`. Declare `events` to observe history updates.                            |
+| `sendOperationService`         | Use `ops.send.prepare` and `execute`. The app manages other Send lifecycle actions.                                                                 |
+| `receiveOperationService`      | The app receives tokens with `manager.ops.receive`. For incoming payment requests, declare `paymentRequests.incoming`.                              |
+| `meltOperationService`         | The app pays through `manager.ops.melt`.                                                                                                            |
+| `mintOperationService`         | Use `ops.mint.listByQuote`, `prepare` and `execute`.                                                                                                |
+| `quotes`                       | Use `quotes.mint.import` for external quotes. The app owns the remaining `manager.quotes` actions.                                                  |
+| `balances`                     | Rename to `wallet.balances`. The balance methods and results carry over.                                                                            |
+| `paymentRequestService`        | Use `paymentRequests.parse`, `prepare` and `execute`.                                                                                               |
+| `paymentRequestReceiveService` | Declare `incomingPaymentTransports` to register a handler and `paymentRequests.incoming` to deliver payloads. The app creates and manages requests. |
+| `subscriptions`                | The app owns transport repair through `manager.ensureSubscriptions()` and coordinates plugin synchronization on foreground changes.                 |
+| `eventBus`                     | Declare `events`. Use the function returned by `on` or `once` to unsubscribe.                                                                       |
+| `logger`                       | Pass the application's logger into the plugin when constructing it.                                                                                 |
 
-- Cleaning up resources
-- Closing connections
-- Flushing data
+Earlier versions also exposed `proofService` and `counterService`. Read balances through
+`wallet.balances` and move value through operations. Coco owns direct proof and Output Counter
+mutations. For older `transactionService` integrations, move each workflow to the
+corresponding operation or payment request API in the table.
 
-## Plugin Initialization Order
-
-`initializeCoco()` and `Manager.create()` start a Coco Session in this order:
-
-1. Manager is constructed with all services
-2. Plugins are initialized:
-   - All plugins' `onInit` hooks run in registration order
-   - All plugins' `onReady` hooks run in registration order
-3. Selected watchers and processors start, and startup Operation Recovery runs
-4. Manager is returned, fully initialized
-
-This ensures that `manager.ext` contains all registered extensions before the manager is returned to
-the caller. Plugin hooks also run before any background work, so `onInit` can subscribe to events
-emitted during startup.
-
-`Manager` cannot be constructed directly. Pass plugins through `initializeCoco({ plugins })`, or
-register them later with `manager.use(plugin)`.
-
-## Error Handling
-
-- Errors in `onInit` and `onReady` are logged but do not prevent other plugins from initializing
-- `ExtensionRegistrationError` (duplicate keys) will propagate and fail initialization
-- Errors in `onDispose` are logged but do not prevent other plugins from disposing
+The NPubCash plugin needs a compatible release before this change merges. Its maintainers own that
+migration, including replacing historical subscription pause/resume listeners with application-owned
+synchronization. Cocod already supplies the account signer.

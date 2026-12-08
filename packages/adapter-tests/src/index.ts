@@ -98,22 +98,9 @@ export interface KeypairAllocatorForTest {
 export async function openKeypairAllocatorForTest(
   repositories: Repositories,
 ): Promise<KeypairAllocatorForTest> {
-  let allocate: KeypairAllocatorForTest['allocate'] | undefined;
   const manager = await initializeCoco({
     repo: repositories,
     seedGetter: async () => new Uint8Array(64),
-    plugins: [
-      {
-        name: 'keypair-allocation-contract',
-        required: ['keyRingService'],
-        onInit: ({ services: { keyRingService } }) => {
-          allocate = (purpose) =>
-            purpose === 'p2pk'
-              ? keyRingService.generateNewKeyPair({ dumpSecretKey: true })
-              : keyRingService.generateMintQuoteKeyPair();
-        },
-      },
-    ],
     watchers: {
       mintOperationWatcher: { disabled: true },
       meltQuoteWatcher: { disabled: true },
@@ -125,11 +112,15 @@ export async function openKeypairAllocatorForTest(
       mintSwapOperationProcessor: { disabled: true },
     },
   });
-  if (!allocate) {
-    await manager.dispose();
-    throw new Error('Keypair allocation contract was not initialized');
-  }
-  return { allocate, dispose: () => manager.dispose() };
+  return {
+    // Mint quote key allocation has no standalone consumer API. Exercise the real session's
+    // allocation path here in the adapter contract fixture.
+    allocate: (purpose) =>
+      purpose === 'p2pk'
+        ? manager.keyring.generateKeyPair(true)
+        : manager['keyRingService'].generateMintQuoteKeyPair(),
+    dispose: () => manager.dispose(),
+  };
 }
 
 /** Allocate one keypair through a short-lived {@link openKeypairAllocatorForTest} session. */

@@ -1,48 +1,66 @@
-import type { Plugin, ServiceKey, ServiceMap } from './types.ts';
+import { selectPluginApi, type PluginGroups } from './capabilities.ts';
+import type { Cleanup, Plugin, PluginCapability } from './types.ts';
 import { DuplicatePluginRegistrationError, ExtensionRegistrationError } from './types.ts';
 
+interface RegisteredPlugin {
+  name: string;
+  onInit(): Cleanup;
+  onReady(): Cleanup;
+  onDispose(): void | Promise<void>;
+}
+
 export class PluginHost {
-  private readonly plugins: Plugin[] = [];
+  private readonly plugins = new Map<object, RegisteredPlugin>();
   private readonly cleanups: Array<() => void | Promise<void>> = [];
   private readonly extensions: Record<string, unknown> = {};
-  private readonly registeredPlugins = new WeakSet<Plugin>();
-  private readonly initializedPlugins = new WeakSet<Plugin>();
-  private readonly readyPlugins = new WeakSet<Plugin>();
-  private readonly initPromises = new WeakMap<Plugin, Promise<void>>();
-  private readonly readyPromises = new WeakMap<Plugin, Promise<void>>();
+  private readonly initializedPlugins = new WeakSet<RegisteredPlugin>();
+  private readonly readyPlugins = new WeakSet<RegisteredPlugin>();
+  private readonly initPromises = new WeakMap<RegisteredPlugin, Promise<void>>();
+  private readonly readyPromises = new WeakMap<RegisteredPlugin, Promise<void>>();
   private readonly lifecyclePromises = new Set<Promise<void>>();
-  private services?: ServiceMap;
   private initialized = false;
   private readyPhase = false;
   private disposed = false;
   private disposePromise?: Promise<void>;
 
-  use(plugin: Plugin): void {
+  constructor(private readonly groups: Partial<PluginGroups>) {}
+
+  use<Req extends readonly PluginCapability[]>(plugin: Plugin<Req>): void {
     if (this.disposePromise || this.disposed) {
       throw new Error('Cannot register plugin after disposal has started');
     }
 
-    if (this.registeredPlugins.has(plugin)) {
+    if (this.plugins.has(plugin)) {
       throw new DuplicatePluginRegistrationError(plugin.name);
     }
 
-    this.registeredPlugins.add(plugin);
-    this.plugins.push(plugin);
-    if (this.initialized && this.services) {
-      const services = this.services;
-      void this.trackLifecycle(this.initializeRuntimePlugin(plugin, services));
+    const ctx = {
+      api: selectPluginApi(plugin, this.groups),
+      registerExtension: (key: string, api: unknown) => {
+        if (key in this.extensions) throw new ExtensionRegistrationError(plugin.name, key);
+        this.extensions[key] = api;
+      },
+    };
+    const registered: RegisteredPlugin = {
+      name: plugin.name,
+      onInit: () => plugin.onInit?.(ctx),
+      onReady: () => plugin.onReady?.(ctx),
+      onDispose: () => plugin.onDispose?.(),
+    };
+    this.plugins.set(plugin, registered);
+    if (this.initialized) {
+      void this.trackLifecycle(this.initializeRuntimePlugin(registered));
     }
   }
 
-  async init(services: ServiceMap): Promise<void> {
+  async init(): Promise<void> {
     if (this.disposePromise || this.disposed) {
       throw new Error('Cannot initialize plugins after disposal has started');
     }
 
-    this.services = services;
     this.initialized = true;
-    for (const p of this.plugins) {
-      await this.ensureInitialized(p, services);
+    for (const p of this.plugins.values()) {
+      await this.ensureInitialized(p);
     }
   }
 
@@ -51,10 +69,10 @@ export class PluginHost {
       throw new Error('Cannot mark plugins ready after disposal has started');
     }
 
-    if (!this.services) return;
+    if (!this.initialized) return;
     this.readyPhase = true;
-    for (const p of this.plugins) {
-      await this.ensureReady(p, this.services);
+    for (const p of this.plugins.values()) {
+      await this.ensureReady(p);
     }
   }
 
@@ -73,9 +91,9 @@ export class PluginHost {
     await this.waitForLifecycle();
 
     const errors: unknown[] = [];
-    for (const p of this.plugins) {
+    for (const p of this.plugins.values()) {
       try {
-        await p.onDispose?.();
+        await p.onDispose();
       } catch (err) {
         // eslint-disable-next-line no-console
         console.error('Plugin dispose error', { plugin: p.name, err });
@@ -100,10 +118,10 @@ export class PluginHost {
     }
   }
 
-  private async initializeRuntimePlugin(plugin: Plugin, services: ServiceMap): Promise<void> {
-    await this.ensureInitialized(plugin, services);
+  private async initializeRuntimePlugin(plugin: RegisteredPlugin): Promise<void> {
+    await this.ensureInitialized(plugin);
     if (this.readyPhase) {
-      await this.ensureReady(plugin, services);
+      await this.ensureReady(plugin);
     }
   }
 
@@ -133,7 +151,7 @@ export class PluginHost {
     return this.extensions;
   }
 
-  private async ensureInitialized(plugin: Plugin, services: ServiceMap): Promise<void> {
+  private async ensureInitialized(plugin: RegisteredPlugin): Promise<void> {
     if (this.initializedPlugins.has(plugin)) return;
 
     const existing = this.initPromises.get(plugin);
@@ -143,7 +161,7 @@ export class PluginHost {
     }
 
     const promise = this.trackLifecycle(
-      this.runInit(plugin, services)
+      this.runInit(plugin)
         .then(() => {
           this.initializedPlugins.add(plugin);
         })
@@ -156,8 +174,8 @@ export class PluginHost {
     await promise;
   }
 
-  private async ensureReady(plugin: Plugin, services: ServiceMap): Promise<void> {
-    await this.ensureInitialized(plugin, services);
+  private async ensureReady(plugin: RegisteredPlugin): Promise<void> {
+    await this.ensureInitialized(plugin);
     if (this.readyPlugins.has(plugin)) return;
 
     const existing = this.readyPromises.get(plugin);
@@ -167,7 +185,7 @@ export class PluginHost {
     }
 
     const promise = this.trackLifecycle(
-      this.runReady(plugin, services)
+      this.runReady(plugin)
         .then(() => {
           this.readyPlugins.add(plugin);
         })
@@ -180,10 +198,9 @@ export class PluginHost {
     await promise;
   }
 
-  private async runInit(plugin: Plugin, services: ServiceMap): Promise<void> {
-    const ctx = this.createContext(plugin, services);
+  private async runInit(plugin: RegisteredPlugin): Promise<void> {
     try {
-      const cleanup = await plugin.onInit?.(ctx as any);
+      const cleanup = await plugin.onInit();
       if (typeof cleanup === 'function') this.cleanups.push(cleanup);
     } catch (err) {
       if (err instanceof ExtensionRegistrationError) {
@@ -194,10 +211,9 @@ export class PluginHost {
     }
   }
 
-  private async runReady(plugin: Plugin, services: ServiceMap): Promise<void> {
-    const ctx = this.createContext(plugin, services);
+  private async runReady(plugin: RegisteredPlugin): Promise<void> {
     try {
-      const cleanup = await plugin.onReady?.(ctx as any);
+      const cleanup = await plugin.onReady();
       if (typeof cleanup === 'function') this.cleanups.push(cleanup);
     } catch (err) {
       if (err instanceof ExtensionRegistrationError) {
@@ -206,32 +222,5 @@ export class PluginHost {
       // eslint-disable-next-line no-console
       console.error('Plugin ready error', { plugin: plugin.name, err });
     }
-  }
-
-  private createContext(
-    plugin: Plugin,
-    services: ServiceMap,
-  ): {
-    services: Partial<ServiceMap>;
-    registerExtension: <K extends string>(key: K, api: unknown) => void;
-  } {
-    const required = (plugin.required ?? []) as readonly ServiceKey[];
-    const selected: Partial<ServiceMap> = {};
-    for (const k of required) {
-      // @ts-expect-error - dynamic key selection
-      selected[k] = services[k];
-    }
-
-    const registerExtension = <K extends string>(key: K, api: unknown): void => {
-      if (key in this.extensions) {
-        throw new ExtensionRegistrationError(plugin.name, key);
-      }
-      this.extensions[key] = api;
-    };
-
-    return {
-      services: selected,
-      registerExtension,
-    };
   }
 }

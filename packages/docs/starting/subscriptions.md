@@ -83,7 +83,7 @@ disposal starts; a disposed Coco Session cannot be restarted.
 ## Migration from pause and resume
 
 `Manager.pauseSubscriptions()` and `Manager.resumeSubscriptions()` have been removed, along with
-`SubscriptionManager.pause()` / `resume()` (also reachable through plugin `ServiceMap.subscriptions`)
+`SubscriptionManager.pause()` / `resume()`
 and the `subscriptions:paused` / `subscriptions:resumed` events. There is no deprecation shim or
 replacement lifecycle event: initiating repair does not establish readiness.
 
@@ -113,8 +113,8 @@ await coco.ops.mint.recovery.run();
 await coco.ops.mint.batch.recovery.run();
 ```
 
-Startup recovery in `initializeCoco()` remains unchanged. Plugins can initiate the same networking
-repair with `await ctx.services.subscriptions.ensureSubscriptions()`. Injected `RealTimeTransport`
+Startup recovery in `initializeCoco()` remains unchanged. The app owns networking
+repair and plugin synchronization. Injected `RealTimeTransport`
 implementations must replace `pause()` / `resume()` with synchronous `ensure(): void`: initiate local
 repair, preserve polling interests, fence retired callbacks, and emit `open` for each fresh connection
 so current registrations can be replayed. Replayed subscriptions must not duplicate polling tasks.

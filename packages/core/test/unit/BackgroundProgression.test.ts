@@ -8,8 +8,7 @@ import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
-import type { EventBus } from '../../events/EventBus.ts';
-import type { CoreEvents } from '../../events/types.ts';
+import type { Plugin, PluginContext } from '../../plugin.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import type { PendingMeltOperation } from '../../operations/melt/MeltOperation.ts';
 import type { Repositories } from '../../repositories/index.ts';
@@ -44,7 +43,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let repo: Repositories;
   let database: Database | undefined;
   let coco: Manager;
-  let events: EventBus<CoreEvents>;
+  let events: PluginContext<['events']>['api']['events'];
   let originalFetch: typeof fetch;
   let requests: string[];
   let meltState: 'PENDING' | 'PAID' | 'UNPAID';
@@ -53,7 +52,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let socketRequests: WsRequest[];
   let receiveSocketMessage: (event: { data: string }) => void;
   let subscribed: Promise<WsRequest>;
-  let sessionConfig: CocoConfig;
+  let sessionConfig: CocoConfig<Plugin<['events']>[]>;
 
   async function openSession(selection: Pick<CocoConfig, 'watchers' | 'processors'>) {
     await coco.dispose();
@@ -190,9 +189,9 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       plugins: [
         {
           name: 'background-test-events',
-          required: ['eventBus'],
-          onReady: ({ services }) => {
-            events = services.eventBus;
+          required: ['events'],
+          onReady: ({ api }) => {
+            events = api.events;
           },
         },
       ],
@@ -284,8 +283,17 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     const quote = await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' });
     if (!operation || !quote) return;
     // A committed operation/quote notification, after direct fixture persistence.
-    await events.emit('melt-op:pending', { mintUrl, operationId: operation.id, operation });
-    await events.emit('melt-quote:updated', { mintUrl, method: 'bolt11', quoteId: 'melt', quote });
+    await coco['eventBus'].emit('melt-op:pending', {
+      mintUrl,
+      operationId: operation.id,
+      operation,
+    });
+    await coco['eventBus'].emit('melt-quote:updated', {
+      mintUrl,
+      method: 'bolt11',
+      quoteId: 'melt',
+      quote,
+    });
   }
 
   async function finishMeltChecks() {
@@ -347,7 +355,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       amount: Amount.from(1),
       fee_reserve: Amount.zero(),
     });
-    await events.emit('melt-quote:updated', {
+    await coco['eventBus'].emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId: 'melt',
@@ -489,7 +497,11 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     // A normal committed event still reaches the already-enabled processor and watcher.
     const completed = new Promise<void>((resolve) => coco.on('melt-op:finalized', () => resolve()));
     const operation = (await coco.ops.melt.get('melt-op'))!;
-    await events.emit('melt-op:pending', { mintUrl, operationId: operation.id, operation });
+    await coco['eventBus'].emit('melt-op:pending', {
+      mintUrl,
+      operationId: operation.id,
+      operation,
+    });
     await completed;
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('finalized');
     expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
@@ -604,7 +616,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       mintState = state;
       // Restored proofs must still be unspent for the ISSUED path.
       proofState = 'UNSPENT';
-      await events.emit('mint-quote:updated', {
+      await coco['eventBus'].emit('mint-quote:updated', {
         mintUrl,
         method: 'bolt11',
         quoteId: 'mint',

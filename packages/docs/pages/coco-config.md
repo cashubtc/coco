@@ -7,12 +7,12 @@ import type { Logger, OutputDataCreator, WebSocketFactory } from '@cashu/coco-co
 import type { Repositories } from '@cashu/coco-core/adapter';
 import type { Plugin } from '@cashu/coco-core/plugin';
 
-export interface CocoConfig {
+export interface CocoConfig<Plugins extends readonly Plugin[] = Plugin[]> {
   repo: Repositories;
   seedGetter: () => Promise<Uint8Array>;
   logger?: Logger;
   webSocketFactory?: WebSocketFactory;
-  plugins?: Plugin[];
+  plugins?: Plugins;
   outputDataCreator?: OutputDataCreator;
   requestRateLimit?: {
     disabled?: boolean;

@@ -1,4 +1,5 @@
 import type { Manager, Logger, UnitAmountLike, MintQuote, CocoConfig } from '@cashu/coco-core';
+import type { Plugin, PluginContext } from '@cashu/coco-core/plugin';
 import type { Repositories } from '@cashu/coco-core/adapter';
 import {
   initializeCoco,
@@ -638,6 +639,56 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
     });
 
     describe('Mint Quote Workflow', () => {
+      it('resumes an imported external quote through a plugin after restart', async () => {
+        const { repositories, dispose } = await createRepositories();
+        type Required = ['mint', 'quotes.mint', 'ops.mint'];
+        let api!: PluginContext<Required>['api'];
+        const plugin: Plugin<Required> = {
+          name: 'external-quote-sync',
+          required: ['mint', 'quotes.mint', 'ops.mint'],
+          onInit(ctx) {
+            api = ctx.api;
+          },
+        };
+        const open = () =>
+          initializeCoco({
+            repo: repositories,
+            seedGetter,
+            plugins: [plugin],
+            watchers: { mintOperationWatcher: { disabled: true } },
+            processors: { mintOperationProcessor: { disabled: true } },
+          });
+        try {
+          const external = await createTestMint(mintUrl).createMintQuoteBolt11({
+            amount: Amount.from(21),
+            unit: testUnit,
+          });
+          mgr = await open();
+          await api.mint.addMint(mintUrl, { trusted: true });
+          expect(await api.mint.isTrustedMint(mintUrl)).toBe(true);
+          const quote = await api.quotes.mint.import({
+            mintUrl,
+            method: 'bolt11',
+            quote: external,
+          });
+          const pending = await api.ops.mint.prepare({ quote, amount: 21 });
+          await awaitMintQuotesPaid(mgr, mintUrl, [quote]);
+          await mgr.dispose();
+
+          mgr = await open();
+          const existing = await api.ops.mint.listByQuote({ mintUrl, quoteId: external.quote });
+          expect(existing).toHaveLength(1);
+          expect(existing[0]?.id).toBe(pending.id);
+          const claimed = await api.ops.mint.execute(existing[0]!.id);
+          expect(claimed.state).toBe('finalized');
+          expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBe(21);
+        } finally {
+          await mgr?.dispose();
+          mgr = undefined;
+          await dispose();
+        }
+      }, 30000);
+
       it('should create and redeem a mint quote manually', async () => {
         const { repositories, dispose } = await createRepositories();
         try {
@@ -2473,7 +2524,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
 
       async function startSession(
         repo: Repositories,
-        selection: Pick<CocoConfig, 'watchers' | 'processors' | 'plugins'> = {},
+        selection: Pick<CocoConfig, 'watchers' | 'processors' | 'webSocketFactory'> = {},
       ) {
         const manager = await initializeCoco({
           repo,
@@ -2483,7 +2534,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           ...ownersDisabled,
           watchers: { ...ownersDisabled.watchers, ...selection.watchers },
           processors: { ...ownersDisabled.processors, ...selection.processors },
-          plugins: selection.plugins,
+          webSocketFactory: selection.webSocketFactory,
         });
         await manager.mint.addMint(mintUrl, { trusted: true });
         return manager;
@@ -2724,22 +2775,20 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             });
             const restarted = await startSession(repo, {
               watchers: { proofStateWatcher: {} },
-              plugins: [
-                {
-                  name: 'observe-acquisition',
-                  required: ['subscriptions'],
-                  onReady: ({ services }) => {
-                    const subscribe = services.subscriptions.subscribe.bind(services.subscriptions);
-                    services.subscriptions.subscribe = (async (
-                      ...args: Parameters<typeof subscribe>
-                    ) => {
-                      const subscription = await subscribe(...args);
-                      if (args[1] === 'proof_state') acquired();
-                      return subscription;
-                    }) as typeof subscribe;
+              webSocketFactory: (url) => {
+                const socket = new WebSocket(url);
+                return {
+                  close: socket.close.bind(socket),
+                  addEventListener: socket.addEventListener.bind(socket),
+                  removeEventListener: socket.removeEventListener.bind(socket),
+                  send(data) {
+                    socket.send(data);
+                    const message = JSON.parse(data);
+                    if (message.method === 'subscribe' && message.params.kind === 'proof_state')
+                      acquired();
                   },
-                },
-              ],
+                };
+              },
             });
             mgr = restarted;
             const finalized = waitForEvent<{ operationId: string }>(

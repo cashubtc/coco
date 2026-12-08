@@ -187,22 +187,10 @@ describe('Mint Swap real runtime boundaries', () => {
     destinationCheck.mockClear();
     melt.mockClear();
     issuance.mockClear();
-    let events!: import('../../events/EventBus.ts').EventBus<
-      import('../../events/types.ts').CoreEvents
-    >;
     const manager = await initializeCoco({
       repo,
       seedGetter: async () => new Uint8Array(64).fill(2),
       logger,
-      plugins: [
-        {
-          name: 'fixture-events',
-          required: ['eventBus'],
-          onReady: ({ services }) => {
-            events = services.eventBus;
-          },
-        },
-      ],
       ...mintSwapRuntimeConfig,
       processors: {
         ...mintSwapRuntimeConfig.processors,
@@ -246,7 +234,7 @@ describe('Mint Swap real runtime boundaries', () => {
             quoteId: 'destination-quote',
           });
           if (quote)
-            await events.emit('mint-quote:updated', {
+            await manager['eventBus'].emit('mint-quote:updated', {
               mintUrl: quote.mintUrl,
               method: quote.method,
               quoteId: quote.quoteId,
@@ -259,7 +247,7 @@ describe('Mint Swap real runtime boundaries', () => {
             quoteId: 'source-quote',
           });
           if (quote)
-            await events.emit('melt-quote:updated', {
+            await manager['eventBus'].emit('melt-quote:updated', {
               mintUrl: quote.mintUrl,
               method: quote.method,
               quoteId: quote.quoteId,
@@ -321,6 +309,7 @@ describe('Mint Swap real runtime boundaries', () => {
           sourceCheck.mockClear();
           destinationCheck.mockClear();
           if (phase === 'startup') spyOn(Date, 'now').mockReturnValue(30_000);
+          spyOn(SubscriptionManager.prototype, 'subscribe').mockImplementation(subscribe);
           manager = await within(
             initializeCoco({
               repo,
@@ -340,10 +329,9 @@ describe('Mint Swap real runtime boundaries', () => {
               plugins: [
                 {
                   name: 'observe-startup',
-                  required: ['eventBus', 'subscriptions'],
-                  onReady: ({ services }) => {
-                    services.subscriptions.subscribe = subscribe;
-                    services.eventBus.on('mint-swap:updated', ({ state }) => {
+                  required: ['events'],
+                  onReady: ({ api }) => {
+                    api.events.on('mint-swap:updated', ({ state }) => {
                       if (state === 'destination_pending') progressed.resolve();
                     });
                   },
@@ -991,9 +979,9 @@ describe('Mint Swap real runtime boundaries', () => {
       plugins: [
         {
           name: 'observe-issuance',
-          required: ['eventBus'],
-          onReady: ({ services }) => {
-            services.eventBus.on('mint-quote:updated', ({ quote }) => {
+          required: ['events'],
+          onReady: ({ api }) => {
+            api.events.on('mint-quote:updated', ({ quote }) => {
               if (quote.quoteId === 'destination-quote' && quote.amountIssued.equals(8))
                 observed.resolve();
             });

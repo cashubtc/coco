@@ -4,13 +4,12 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, type Manager } from '../../Manager.ts';
-import type { ServiceMap } from '../../plugin.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { testMintInfo, testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
 
 // Caller-delivered observations and interrupted local state cannot be arranged through a real mint
-// notification on demand. Exercise Manager and its public plugin service with real persistence.
+// notification on demand. Exercise the observation coordinator and Manager with real persistence.
 describe.each(['memory', 'sqlite'] as const)(
   'Send proof observations through a Coco Session (%s)',
   (adapter) => {
@@ -31,7 +30,6 @@ describe.each(['memory', 'sqlite'] as const)(
               database: new SqliteDb({ database: (database = new Database(':memory:')) }),
             });
       await repositories.init();
-      let send!: ServiceMap['sendOperationService'];
       coco = await initializeCoco({
         repo: repositories,
         seedGetter: async () => crypto.getRandomValues(new Uint8Array(64)),
@@ -45,15 +43,6 @@ describe.each(['memory', 'sqlite'] as const)(
           meltSettlementProcessor: { disabled: true },
           mintSwapOperationProcessor: { disabled: true },
         },
-        plugins: [
-          {
-            name: 'observations',
-            required: ['sendOperationService'],
-            onReady: ({ services }) => {
-              send = services.sendOperationService;
-            },
-          },
-        ],
       });
       const mintUrl = 'https://mint.test';
       await repositories.mintRepository.addNewMint({
@@ -87,7 +76,13 @@ describe.each(['memory', 'sqlite'] as const)(
       );
       const prepared = await coco.ops.send.prepare({ mintUrl, amount: 2 });
       await coco.ops.send.execute(prepared.id);
-      return { coco, repositories, send, mintUrl, operationId: prepared.id };
+      return {
+        coco,
+        repositories,
+        send: coco['sendOperationService'],
+        mintUrl,
+        operationId: prepared.id,
+      };
     }
 
     it('atomically applies the last observation and completion without any background owners', async () => {

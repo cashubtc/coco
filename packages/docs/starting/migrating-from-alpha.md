@@ -97,14 +97,14 @@ import { type Repositories, serializeAmount } from '@cashu/coco-core/adapter';
 ```
 
 If you author plugins, move plugin lifecycle types, extension augmentation
-types, service keys, and plugin errors to the plugin subpath:
+types, capability names, and plugin errors to the plugin subpath:
 
 ```ts
 // before
 import type { Plugin, PluginExtensions, ServiceKey } from '@cashu/coco-core';
 
 // after
-import type { Plugin, PluginExtensions, ServiceKey } from '@cashu/coco-core/plugin';
+import type { Plugin, PluginExtensions, PluginCapability } from '@cashu/coco-core/plugin';
 ```
 
 Concrete services, operation service classes, handler providers, transport
@@ -174,11 +174,9 @@ Receive compatibility note:
 Removed public service surface:
 
 - `TransactionService` is no longer exported from `@cashu/coco-core`
-- The plugin `ServiceMap` no longer includes `transactionService`
-- Plugin and integration code that depended on `transactionService` should
-  migrate to the operation services that now own those flows:
-  `sendOperationService`, `receiveOperationService`, `mintOperationService`,
-  `meltOperationService`, and `paymentRequestService`
+- Move `transactionService` workflows to the corresponding `manager.ops` or
+  `manager.paymentRequests` API. For plugins, select the supported methods in the
+  [service-key migration table](../pages/plugins.md#migrate-from-the-service-map).
 
 Breaking `WalletApi` balance changes:
 

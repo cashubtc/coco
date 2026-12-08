@@ -10,13 +10,11 @@ or counter authority (ADR-0015).
   `recoverProofsFromOutputData`, `createOutputsAndIncrementCounters`, `createBlankOutputs`,
   `checkInflightProofs`, the balance readers, and every proof write method.
 - Removed the `proofService` and `counterService` plugin `ServiceMap` keys.
-- Added the read-only `balances` plugin key. It is the same `WalletBalancesApi` as
-  `manager.wallet.balances`.
+- Plugins declare `wallet.balances` for the consumer balance queries.
 - The `WalletApi` constructor no longer accepts a `ProofService` and requires `BalanceQueries`:
   `new WalletApi(mintService, walletService, walletRestoreService, receiveOperationService,
 tokenService, balanceQueries, logger?)`.
 
-Migrate value movement to the operation services (`sendOperationService`,
-`receiveOperationService`, `mintOperationService`, `meltOperationService`) and balance reads to
-`balances`. There is no replacement for counter access. `CounterRepository` and repository
-adapters are unchanged; no persistence migration is needed.
+Migrate plugin sends and issuance to `ops.send` and `ops.mint`, and balance reads to
+`wallet.balances`. The app coordinates other value movements. Coco owns Output Counter
+allocation. No persistence migration is needed.
