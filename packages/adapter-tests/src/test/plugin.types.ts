@@ -1,4 +1,4 @@
-import { initializeCoco, type CocoConfig, type Manager } from '@cashu/coco-core';
+import { initializeCoco, type CocoConfig, Manager } from '@cashu/coco-core';
 import type {
   Plugin,
   PluginCapability,
@@ -63,6 +63,27 @@ export async function installExamples(
   const connected: boolean = manager.ext.exampleTransport.connected();
 
   await initializeCoco({ ...config, plugins: connected ? [plugin] : [] });
+
+  const eventsPlugin: Plugin<['events']> = { name: 'events', required: ['events'] };
+  const mintPlugin: Plugin<['mint']> = { name: 'mint', required: ['mint'] };
+  await initializeCoco({ ...config, plugins: connected ? [eventsPlugin] : [mintPlugin] });
+  await Manager.create({ ...config, plugins: connected ? [eventsPlugin] : [mintPlugin] });
+  const heterogeneous: CocoConfig<[typeof eventsPlugin, typeof mintPlugin]> = {
+    ...config,
+    plugins: [
+      eventsPlugin,
+      {
+        name: 'mint',
+        required: ['mint'],
+        onReady({ api }) {
+          void api.mint.isTrustedMint;
+          // @ts-expect-error Only the first plugin declares events.
+          void api.events;
+        },
+      },
+    ],
+  };
+  await initializeCoco(heterogeneous);
 
   const untypedDeclaration: Plugin = {
     name: 'unspecified',

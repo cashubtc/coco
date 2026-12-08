@@ -95,37 +95,55 @@ function makeService(
 }
 
 describe('WalletService unit scoping', () => {
-  it('uses the supplied creator when a Wallet Instance prepares outputs', async () => {
-    const output = {
-      blindedMessage: { amount: Amount.from(1), id: 'custom-keyset', B_: 'custom-blinded' },
-      blindingFactor: 7n,
-      secret: new Uint8Array([1, 2, 3]),
-      toProof: mock(() => {
-        throw new Error('not used while preparing');
-      }),
-    } satisfies OutputDataLike;
-    const createRandomData = mock(() => [output]);
+  it('uses the supplied random output creator for every mint and unit', async () => {
+    const outputs: OutputDataLike[] = [];
+    const createRandomData: OutputDataCreator['createRandomData'] = function (
+      this: OutputDataCreator,
+      _amount,
+      keyset,
+    ) {
+      expect(this).toBe(creator);
+      const output = {
+        blindedMessage: { amount: Amount.from(1), id: keyset.id, B_: 'custom-blinded' },
+        blindingFactor: 7n,
+        secret: new Uint8Array([1, 2, 3]),
+        toProof: () => {
+          throw new Error('not used while preparing');
+        },
+      };
+      outputs.push(output);
+      return [output];
+    };
     const creator = makeOutputDataCreator({ createRandomData });
-    const { service } = makeService([makeKeyset('sat')], creator);
-    const wallet = await service.getWallet(mintUrl, 'sat');
-
-    const preview = await wallet.prepareMint(
-      'bolt11',
-      Amount.from(1),
-      {
-        quote: 'quote-1',
-        request: 'lnbc1test',
-        unit: 'sat',
-        amount: Amount.from(1),
-        state: 'PAID',
-        expiry: null,
-      },
-      undefined,
-      { type: 'random' },
-    );
-
-    expect(createRandomData).toHaveBeenCalledTimes(1);
-    expect(preview.outputData).toEqual([output]);
+    const { service } = makeService([makeKeyset('sat'), makeKeyset('usd')], creator);
+    for (const [url, unit] of [
+      [mintUrl, 'sat'],
+      [mintUrl, 'usd'],
+      ['https://second.test', 'sat'],
+    ] as const) {
+      const wallet = await service.getWallet(url, unit);
+      const preview = await wallet.prepareMint(
+        'bolt11',
+        Amount.from(1),
+        {
+          quote: 'quote',
+          request: 'lnbc1test',
+          unit,
+          amount: Amount.from(1),
+          state: 'PAID',
+          expiry: null,
+        },
+        undefined,
+        { type: 'random' },
+      );
+      expect(preview.outputData).toEqual([outputs.at(-1)!]);
+      expect(preview.payload.outputs).toEqual([outputs.at(-1)!.blindedMessage]);
+    }
+    expect(outputs.map((output) => output.blindedMessage.id)).toEqual([
+      makeKeyset('sat').id,
+      makeKeyset('usd').id,
+      makeKeyset('sat').id,
+    ]);
   });
 
   it('uses the supplied creator for Wallet Instance restore output generation', async () => {

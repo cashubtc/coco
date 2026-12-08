@@ -24,6 +24,11 @@ import {
   QuoteIdentityConflictError,
   RepositoryTransactionConflictError,
 } from '@cashu/coco-core/adapter';
+import {
+  allocateLockedQuoteKey,
+  lockedQuoteMintUrl,
+  withLockedQuoteMint,
+} from './lockedQuoteMint.ts';
 
 /** Creates one initialized, isolated repository root for a contract test. */
 export type TransactionFactory<TRepositories extends Repositories = Repositories> = () => Promise<{
@@ -98,8 +103,16 @@ export interface KeypairAllocatorForTest {
 export async function openKeypairAllocatorForTest(
   repositories: Repositories,
 ): Promise<KeypairAllocatorForTest> {
+  return openKeypairAllocator(repositories, true);
+}
+
+async function openKeypairAllocator(
+  repositories: Repositories,
+  prepareQuoteMint: boolean,
+): Promise<KeypairAllocatorForTest> {
   const manager = await initializeCoco({
     repo: repositories,
+    requestRateLimit: { disabled: true },
     seedGetter: async () => new Uint8Array(64),
     watchers: {
       mintOperationWatcher: { disabled: true },
@@ -112,13 +125,18 @@ export async function openKeypairAllocatorForTest(
       mintSwapOperationProcessor: { disabled: true },
     },
   });
+  try {
+    if (prepareQuoteMint)
+      await withLockedQuoteMint(() => manager.mint.addMint(lockedQuoteMintUrl, { trusted: true }));
+  } catch (error) {
+    await manager.dispose();
+    throw error;
+  }
   return {
-    // Mint quote key allocation has no standalone consumer API. Exercise the real session's
-    // allocation path here in the adapter contract fixture.
     allocate: (purpose) =>
       purpose === 'p2pk'
         ? manager.keyring.generateKeyPair(true)
-        : manager['keyRingService'].generateMintQuoteKeyPair(),
+        : allocateLockedQuoteKey(manager, repositories),
     dispose: () => manager.dispose(),
   };
 }
@@ -128,7 +146,7 @@ export async function allocateKeypairForTest(
   repositories: Repositories,
   purpose: KeypairPurpose,
 ): Promise<Keypair> {
-  const allocator = await openKeypairAllocatorForTest(repositories);
+  const allocator = await openKeypairAllocator(repositories, purpose === 'nut20_mint_quote');
   try {
     return await allocator.allocate(purpose);
   } finally {

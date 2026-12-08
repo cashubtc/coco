@@ -48,6 +48,13 @@ const spendable = await manager.ext.balanceWidget.spendableSat();
 await manager.dispose();
 ```
 
+A plugin written inline in a startup array literal or a `manager.use` call infers its
+capabilities from `required`. For plugins defined separately or selected conditionally, annotate each definition,
+for example with `satisfies Plugin<['events']>`. This also supplies the hook context for an
+object literal written inside a conditional branch. A bare `Plugin` or `CocoConfig` annotation
+widens the declaration and gives inline hooks an empty API type. A typed configuration can
+preserve each plugin's declaration with `CocoConfig<[typeof firstPlugin, typeof secondPlugin]>`.
+
 The application owns the Coco Session, supplies any signer to the plugin, chooses upgrades,
 and calls `dispose()`. Upgrading a plugin grants the capabilities declared by the new version.
 

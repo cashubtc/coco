@@ -170,18 +170,11 @@ describe('Mint Swap Manager runtime', () => {
     });
     const execution = manager.ops.mintSwap.execute('swap');
     await entered.promise;
-    for (const command of [
-      () => manager['meltOperationService'].execute('source-child'),
-      () => manager['meltOperationService'].finalize('source-child'),
-      () => manager['meltOperationService'].rollback('source-child'),
-      () => manager['meltOperationService'].checkPendingOperation('source-child'),
-      () => manager.ops.melt.finalize('source-child'),
-    ]) {
-      await expect(command()).rejects.toMatchObject({
-        name: 'MintSwapChildOperationError',
-        parentOperationId: 'swap',
-      });
-    }
+    expect(manager.ops.melt.diagnostics.isLocked('source-child')).toBe(true);
+    await expect(manager.ops.melt.finalize('source-child')).rejects.toMatchObject({
+      name: 'MintSwapChildOperationError',
+      parentOperationId: 'swap',
+    });
     release.resolve();
     await execution;
     expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);

@@ -90,6 +90,12 @@ export class PluginHost {
   private async runDispose(): Promise<void> {
     await this.waitForLifecycle();
 
+    // A rejected startup declaration aborts registration before lifecycle admission.
+    if (!this.initialized) {
+      this.disposed = true;
+      return;
+    }
+
     const errors: unknown[] = [];
     for (const p of this.plugins.values()) {
       try {

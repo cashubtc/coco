@@ -29,7 +29,11 @@ export class EventBus<Events extends { [K in keyof Events]: unknown }> {
   }
 
   once<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): () => void {
+    let delivered = false;
     const wrapped: EventHandler<Events[E]> = async (payload) => {
+      // Overlapping emissions can both have snapshotted this wrapper.
+      if (delivered) return;
+      delivered = true;
       this.off(event, wrapped);
       await handler(payload);
     };

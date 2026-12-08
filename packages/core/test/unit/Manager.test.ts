@@ -85,7 +85,7 @@ describe('initializeCoco', () => {
   const usdKeysetId = deriveKeysetId(keypairs, { unit: 'usd' });
   const secondMintUrl = 'https://second-output-creator.test';
 
-  async function seedOutputCreatorMint(): Promise<void> {
+  async function seedOutputCreatorMint(trusted = true): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     for (const url of [mintUrl, secondMintUrl]) {
       await repositories.mintRepository.addNewMint({
@@ -101,7 +101,7 @@ describe('initializeCoco', () => {
             '5': { methods: [], disabled: false },
           },
         } as MintInfo,
-        trusted: true,
+        trusted,
         createdAt: now,
         updatedAt: now,
       });
@@ -173,29 +173,15 @@ describe('initializeCoco', () => {
     it('propagates a custom output data creator through initialized services', async () => {
       await seedOutputCreatorMint();
       const outputCreatorSeed = new Uint8Array(64);
-      const deterministicOutput = makeOutput('custom-deterministic');
       const creatorReceivers: OutputDataCreator[] = [];
-      const randomOutputs: OutputDataLike[] = [];
       const createDeterministicData = mock(function (
         this: OutputDataCreator,
-        ..._args: Parameters<OutputDataCreator['createDeterministicData']>
+        ...args: Parameters<OutputDataCreator['createDeterministicData']>
       ) {
         creatorReceivers.push(this);
-        return [deterministicOutput];
+        return [makeOutput('custom-deterministic', args[3].id)];
       });
-      const createRandomData = mock(function (
-        this: OutputDataCreator,
-        ...args: Parameters<OutputDataCreator['createRandomData']>
-      ) {
-        creatorReceivers.push(this);
-        const output = makeOutput(`custom-random-${args[1].id}`, args[1].id);
-        randomOutputs.push(output);
-        return [output];
-      });
-      const outputDataCreator = makeOutputDataCreator({
-        createDeterministicData,
-        createRandomData,
-      });
+      const outputDataCreator = makeOutputDataCreator({ createDeterministicData });
       await saveReadyProof('output-creator-input', 2);
 
       const manager = await createManager({
@@ -205,40 +191,22 @@ describe('initializeCoco', () => {
         outputDataCreator,
       });
       const originalCreateDeterministicData = OutputData.createDeterministicData;
-      const originalCreateRandomData = OutputData.createRandomData;
+      const originalFetch = globalThis.fetch;
+      const restores: { origin: string; keysetId: string }[] = [];
+      globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+        const [input, init] = args;
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname !== '/v1/restore') throw new Error(`Unexpected request ${url}`);
+        const { outputs } = JSON.parse(String(init?.body));
+        expect(outputs[0].B_).toBe('custom-deterministic');
+        restores.push({ origin: url.origin, keysetId: outputs[0].id });
+        return Response.json({ outputs: [], signatures: [] });
+      }, originalFetch);
       OutputData.createDeterministicData = () => {
         throw new Error('built-in deterministic creation must not be used');
       };
-      OutputData.createRandomData = () => {
-        throw new Error('built-in random creation must not be used');
-      };
-
-      const prepareRandomMint = async (url: string, unit: string, quote: string) => {
-        const wallet = await manager['walletService'].getWallet(url, unit);
-        return wallet.prepareMint(
-          'bolt11',
-          Amount.from(1),
-          {
-            quote,
-            request: 'lnbc1test',
-            unit,
-            amount: Amount.from(1),
-            state: 'PAID',
-            expiry: null,
-          },
-          undefined,
-          { type: 'random' },
-        );
-      };
-
       try {
         const prepared = await manager.ops.send.prepare({ mintUrl, amount: 1 });
-        const previews = [
-          await prepareRandomMint(mintUrl, 'sat', 'quote-sat'),
-          await prepareRandomMint(mintUrl, 'usd', 'quote-usd'),
-          await prepareRandomMint(secondMintUrl, 'sat', 'quote-second-mint'),
-        ];
-
         expect(prepared.needsSwap).toBe(true);
         expect(createDeterministicData).toHaveBeenCalledTimes(2);
         const deterministicCall = createDeterministicData.mock.calls[0];
@@ -246,23 +214,17 @@ describe('initializeCoco', () => {
         expect(deterministicCall?.[1]).toEqual(new Uint8Array(64));
         expect(deterministicCall?.[2]).toBe(0);
         expect(deterministicCall?.[3]?.id).toBe(keysetId);
-        expect(randomOutputs.map((output) => output.blindedMessage.id)).toEqual([
-          keysetId,
-          usdKeysetId,
-          keysetId,
-        ]);
-        expect(previews.map((preview) => preview.outputData[0])).toEqual(randomOutputs);
-        expect(previews.map((preview) => preview.payload.outputs[0])).toEqual(
-          randomOutputs.map((output) => output.blindedMessage),
-        );
-        expect(createRandomData).toHaveBeenCalledTimes(3);
-        expect(creatorReceivers).toHaveLength(5);
+        await manager.wallet.restore(mintUrl);
+        await manager.wallet.restore(secondMintUrl);
+        expect(restores).toContainEqual({ origin: mintUrl, keysetId });
+        expect(restores).toContainEqual({ origin: mintUrl, keysetId: usdKeysetId });
+        expect(restores).toContainEqual({ origin: secondMintUrl, keysetId });
         for (const receiver of creatorReceivers) {
           expect(receiver).toBe(outputDataCreator);
         }
       } finally {
         OutputData.createDeterministicData = originalCreateDeterministicData;
-        OutputData.createRandomData = originalCreateRandomData;
+        globalThis.fetch = originalFetch;
         await manager.dispose();
       }
     });
@@ -504,7 +466,7 @@ describe('initializeCoco', () => {
       expect(observed).toEqual([payerMethods, ['incoming'], combined, combined]);
     });
 
-    it('rejects startup before an unsupported plugin runs a hook', async () => {
+    it('rejects the entire plugin list before running any lifecycle hook', async () => {
       const hook = mock(() => {});
       const plugin = {
         name: 'legacy-plugin',
@@ -512,7 +474,8 @@ describe('initializeCoco', () => {
         onInit: hook,
         onDispose: hook,
       } as unknown as Plugin;
-      await expect(initializeCoco({ ...baseConfig, plugins: [plugin] })).rejects.toThrow(
+      const good = { name: 'good', required: [] as const, onInit: hook, onDispose: hook };
+      await expect(initializeCoco({ ...baseConfig, plugins: [good, plugin] })).rejects.toThrow(
         /legacy-plugin.*proofService/,
       );
       expect(hook).not.toHaveBeenCalled();
@@ -557,6 +520,35 @@ describe('initializeCoco', () => {
       await send();
       expect(deliveries).toEqual([first, second]);
       expect(oneShot).toEqual([first]);
+    });
+
+    it('delivers once across overlapping mint trust events', async () => {
+      await seedOutputCreatorMint(false);
+      const delivered = mock(() => {});
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = 0;
+      const manager = await createManager({
+        ...baseConfig,
+        ...disabledRuntime,
+        plugins: [
+          {
+            name: 'trust-events',
+            required: ['events'],
+            onReady({ api }) {
+              api.events.on('mint:trusted', async () => {
+                if (++entered === 2) release();
+                await gate;
+              });
+              api.events.once('mint:trusted', delivered);
+            },
+          } satisfies Plugin<['events']>,
+        ],
+      });
+      await Promise.all([manager.mint.trustMint(mintUrl), manager.mint.trustMint(secondMintUrl)]);
+      expect(delivered).toHaveBeenCalledTimes(1);
     });
 
     it('synchronously rejects a missing capability and keeps the session usable', async () => {

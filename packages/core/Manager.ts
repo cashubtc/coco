@@ -112,7 +112,8 @@ function validateMintSwapProcessorConfiguration(
 }
 
 type PluginDeclarations = ReadonlyArray<readonly PluginCapability[]>;
-// Infer each inline plugin's context from its own required tuple, including conditional installation.
+// Infer each inline plugin's context from its own required tuple. The second startup overload
+// accepts pretyped lists whose shape can vary at runtime.
 type StartupConfig<Reqs extends PluginDeclarations> = CocoConfig<
   { [I in keyof Reqs]: Plugin<Reqs[I]> } | readonly []
 >;
@@ -252,9 +253,11 @@ export class CocoInitializationError extends Error {
  * @param config - Configuration options including repositories, seed, and optional features
  * @returns A fully initialized Manager instance
  */
-export async function initializeCoco<const Reqs extends PluginDeclarations>(
+export function initializeCoco<const Reqs extends PluginDeclarations>(
   config: StartupConfig<Reqs>,
-): Promise<Manager> {
+): Promise<Manager>;
+export function initializeCoco(config: CocoConfig<readonly Plugin[]>): Promise<Manager>;
+export async function initializeCoco(config: CocoConfig<readonly Plugin[]>): Promise<Manager> {
   return Manager.create(config);
 }
 
@@ -323,9 +326,11 @@ export class Manager {
    * @returns A fully initialized Manager instance
    * @throws {CocoInitializationError} When initialization fails; reports whether cleanup completed.
    */
-  static async create<const Reqs extends PluginDeclarations>(
+  static create<const Reqs extends PluginDeclarations>(
     config: StartupConfig<Reqs>,
-  ): Promise<Manager> {
+  ): Promise<Manager>;
+  static create(config: CocoConfig<readonly Plugin[]>): Promise<Manager>;
+  static async create(config: CocoConfig<readonly Plugin[]>): Promise<Manager> {
     validateMintSwapProcessorConfiguration(config.processors?.mintSwapOperationProcessor);
     await config.repo.init();
     const coco = new Manager(config);

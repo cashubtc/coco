@@ -227,34 +227,6 @@ describe('Mint Swap real runtime boundaries', () => {
     managers.push(manager);
     return {
       manager,
-      async publishQuotes(kind?: 'mint' | 'melt') {
-        if (!kind || kind === 'mint') {
-          const quote = await manager.quotes.mint.get({
-            mintUrl: fixture.parent.destinationMintUrl,
-            quoteId: 'destination-quote',
-          });
-          if (quote)
-            await manager['eventBus'].emit('mint-quote:updated', {
-              mintUrl: quote.mintUrl,
-              method: quote.method,
-              quoteId: quote.quoteId,
-              quote,
-            });
-        }
-        if (!kind || kind === 'melt') {
-          const quote = await manager.quotes.melt.get({
-            mintUrl: fixture.parent.sourceMintUrl,
-            quoteId: 'source-quote',
-          });
-          if (quote)
-            await manager['eventBus'].emit('melt-quote:updated', {
-              mintUrl: quote.mintUrl,
-              method: quote.method,
-              quoteId: quote.quoteId,
-              quote,
-            });
-        }
-      },
       runtime: manager as unknown as Runtime,
       repo,
       fixture,
@@ -277,8 +249,8 @@ describe('Mint Swap real runtime boundaries', () => {
     for (const setupOutcome of ['blocked', 'failed'] as const) {
       it(`advances cached parent evidence at ${phase} while destination observation setup is ${setupOutcome}`, async () => {
         const env = await setup();
-        let { manager, runtime } = env;
-        const { fixture, repo, sourceCheck, destinationCheck, issuance } = env;
+        let { manager } = env;
+        const { runtime, fixture, repo, sourceCheck, destinationCheck, issuance } = env;
         env.setSourceState('PENDING');
         await manager.ops.mintSwap.execute('swap');
         await runtime.mintSwapOperationService.reconcileInBackground('swap');
@@ -296,20 +268,33 @@ describe('Mint Swap real runtime boundaries', () => {
         );
         const entered = deferred();
         const release = deferred();
-        const unsubscribe = mock(async () => {});
+        const unsubscribed = mock(() => {});
         const progressed = deferred();
-        const subscribe = mock(async () => {
-          entered.resolve();
-          await release.promise;
-          if (setupOutcome === 'failed') throw new Error('Observation setup unavailable');
-          return { subId: 'delayed-parent', unsubscribe };
-        });
+        // A wire delay does not delay local subscription acquisition. Hold the public
+        // subscription promise and retain the real subscription's cleanup.
+        const subscribe = SubscriptionManager.prototype.subscribe;
+
         try {
           await manager.dispose();
           sourceCheck.mockClear();
           destinationCheck.mockClear();
           if (phase === 'startup') spyOn(Date, 'now').mockReturnValue(30_000);
-          spyOn(SubscriptionManager.prototype, 'subscribe').mockImplementation(subscribe);
+          spyOn(SubscriptionManager.prototype, 'subscribe').mockImplementation(async function (
+            this: SubscriptionManager,
+            ...args
+          ) {
+            entered.resolve();
+            await release.promise;
+            if (setupOutcome === 'failed') throw new Error('Observation setup unavailable');
+            const subscription = await subscribe.bind(this)(...args);
+            return {
+              ...subscription,
+              unsubscribe: async () => {
+                await subscription.unsubscribe();
+                unsubscribed();
+              },
+            };
+          });
           manager = await within(
             initializeCoco({
               repo,
@@ -340,7 +325,6 @@ describe('Mint Swap real runtime boundaries', () => {
             }),
           );
           managers.push(manager);
-          runtime = manager as unknown as Runtime;
           await within(entered.promise);
           if (phase === 'runtime') expect(await manager.ops.mintSwap.get('swap')).toEqual(pending);
           if (setupOutcome === 'failed') {
@@ -358,7 +342,6 @@ describe('Mint Swap real runtime boundaries', () => {
           expect(issuance).toHaveBeenCalledTimes(1);
           expect(sourceCheck).not.toHaveBeenCalled();
           expect(destinationCheck).not.toHaveBeenCalled();
-          expect(subscribe).toHaveBeenCalled();
           let stopped = false;
           const stopping = manager.dispose().then(() => {
             stopped = true;
@@ -367,7 +350,7 @@ describe('Mint Swap real runtime boundaries', () => {
           if (setupOutcome === 'blocked') expect(stopped).toBe(false);
           release.resolve();
           await within(stopping);
-          if (setupOutcome === 'blocked') expect(unsubscribe).toHaveBeenCalledTimes(1);
+          if (setupOutcome === 'blocked') expect(unsubscribed).toHaveBeenCalledTimes(1);
         } finally {
           release.resolve();
           await manager.dispose();
@@ -875,7 +858,29 @@ describe('Mint Swap real runtime boundaries', () => {
           },
         };
       });
-      await env.publishQuotes(kind);
+      if (kind === 'mint') {
+        spyOn(Wallet.prototype, 'createMintQuoteBolt11').mockResolvedValue({
+          ...env.destinationResponse('new-mint-quote'),
+          state: 'UNPAID',
+          amount_paid: Amount.zero(),
+          amount_issued: Amount.zero(),
+        });
+        await manager.quotes.mint.create({
+          mintUrl: env.fixture.parent.destinationMintUrl,
+          method: 'bolt11',
+          amount: 8,
+        });
+      } else {
+        spyOn(Wallet.prototype, 'createMeltQuoteBolt11').mockResolvedValue({
+          ...env.sourceResponse('new-melt-quote'),
+          state: 'UNPAID',
+        });
+        await manager.quotes.melt.create({
+          mintUrl: env.fixture.parent.sourceMintUrl,
+          method: 'bolt11',
+          methodData: { invoice },
+        });
+      }
       await new Promise<void>((resolve) => setImmediate(resolve));
       const firstDisposal = manager.dispose();
       await within(entered.promise);
@@ -1174,7 +1179,10 @@ describe('Mint Swap real runtime boundaries', () => {
     it(`uses the active ${leg} watcher observation without a duplicate request`, async () => {
       const env = await setup({
         subscriptions: { fastPollingIntervalMs: 20 },
-        watchers: { meltQuoteWatcher: {}, mintOperationWatcher: {} },
+        watchers: {
+          meltQuoteWatcher: { watchExistingPendingQuotesOnStart: leg === 'source' },
+          mintOperationWatcher: { watchExistingPendingQuotesOnStart: leg === 'destination' },
+        },
       });
       const { manager, runtime, issuance, sourceCheck, destinationCheck } = env;
       if (leg === 'source') env.setSourceState('PENDING');
@@ -1191,7 +1199,6 @@ describe('Mint Swap real runtime boundaries', () => {
         return response.promise as never;
       });
       try {
-        await env.publishQuotes(leg === 'source' ? 'melt' : 'mint');
         await manager.ensureSubscriptions();
         await within(entered.promise);
         await within(runtime.mintSwapOperationService.reconcileInBackground('swap'));
@@ -1307,6 +1314,7 @@ describe('Mint Swap real runtime boundaries', () => {
             return quote;
           },
         );
+        sourceCheck.mockImplementationOnce(async () => ({ ...oldResponse, expiry: 100_001 }));
         sourceCheck.mockImplementationOnce(async () => {
           pollEntered.resolve();
           return pollResponse.promise;
@@ -1322,7 +1330,9 @@ describe('Mint Swap real runtime boundaries', () => {
           throw new Error('Source response unavailable');
         });
         try {
-          await env.publishQuotes('melt');
+          // A changed quote from an explicit refresh starts the watcher. Its separate polling
+          // response stays in flight until the test releases it across the payment boundary.
+          await manager.quotes.melt.refresh(fixture.parent.sourceQuote);
           await within(pollEntered.promise);
           const executed = await within(manager.ops.mintSwap.execute('swap'));
           expect(executed.state).toBe('source_pending');
