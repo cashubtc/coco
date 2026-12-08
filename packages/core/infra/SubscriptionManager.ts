@@ -45,6 +45,7 @@ interface ActiveSubscription<TPayload = unknown> {
   kind: SubscriptionKind;
   filters: string[];
   callbacks: Set<SubscriptionCallback<TPayload>>;
+  watchedQuoteIds?: ReadonlySet<string>;
   lastSignatures: Map<string, string>;
 }
 
@@ -300,7 +301,6 @@ export class SubscriptionManager {
     if (!filters || filters.length === 0) {
       throw new Error('filters must be a non-empty array');
     }
-    this.ensureMessageListener(mintUrl);
 
     // Check if there's already an active subscription with the same filters
     // If so, reuse it by adding the callback instead of creating a new subscription
@@ -308,6 +308,7 @@ export class SubscriptionManager {
     const filtersKey = JSON.stringify([...filters].sort());
     for (const [existingSubId, existingSub] of this.subscriptions.entries()) {
       if (
+        !existingSub.watchedQuoteIds &&
         existingSub.mintUrl === mintUrl &&
         existingSub.kind === kind &&
         JSON.stringify([...existingSub.filters].sort()) === filtersKey
@@ -337,7 +338,33 @@ export class SubscriptionManager {
       }
     }
 
-    // No existing subscription found - create a new one
+    return this.openSubscription(mintUrl, kind, filters, onNotification);
+  }
+
+  /** Internal subscription capability wired only to the mint quote watcher. */
+  static forMintQuoteWatcher(manager: SubscriptionManager) {
+    return <TPayload>(
+      mintUrl: string,
+      kind: Extract<SubscriptionKind, `${string}_mint_quote`>,
+      quoteIds: ReadonlySet<string>,
+      onNotification: SubscriptionCallback<TPayload>,
+    ) => {
+      const filters = [...quoteIds];
+      // A single quote uses ordinary unsubscribe when its watch ends.
+      if (filters.length === 1) return manager.subscribe(mintUrl, kind, filters, onNotification);
+      // A watcher-owned batch may shrink while its original socket stays open.
+      return manager.openSubscription(mintUrl, kind, filters, onNotification, quoteIds);
+    };
+  }
+
+  private async openSubscription<TPayload>(
+    mintUrl: string,
+    kind: SubscriptionKind,
+    filters: string[],
+    onNotification?: SubscriptionCallback<TPayload>,
+    watchedQuoteIds?: ReadonlySet<string>,
+  ): Promise<{ subId: string; unsubscribe: UnsubscribeHandler }> {
+    this.ensureMessageListener(mintUrl);
     const id = this.getNextId(mintUrl);
     const subId = generateSubId();
 
@@ -353,6 +380,7 @@ export class SubscriptionManager {
       mintUrl,
       kind,
       filters,
+      watchedQuoteIds,
       callbacks: new Set<SubscriptionCallback<unknown>>(),
       lastSignatures: new Map(),
     };
@@ -384,7 +412,7 @@ export class SubscriptionManager {
       id,
       filterCount: filters.length,
     });
-    t.send(mintUrl, req);
+    t.send(mintUrl, req, watchedQuoteIds);
     this.logger?.info('Subscribed to NUT-17', {
       mintUrl,
       kind,
@@ -501,15 +529,17 @@ export class SubscriptionManager {
   private reSubscribeMint(mintUrl: string): void {
     const set = this.activeByMint.get(mintUrl);
     if (!set || set.size === 0) return;
-    // Re-send subscribe requests with the same subId/filters/kind
+    // Replay only the current members of a watcher-owned batch.
     for (const subId of set) {
       const active = this.subscriptions.get(subId);
       if (!active) continue;
+      const filters = active.watchedQuoteIds ? [...active.watchedQuoteIds] : active.filters;
+      if (!filters.length) continue;
       const id = this.getNextId(mintUrl);
       const req: WsRequest = {
         jsonrpc: '2.0',
         method: 'subscribe',
-        params: { kind: active.kind, subId: active.subId, filters: active.filters },
+        params: { kind: active.kind, subId: active.subId, filters },
         id,
       };
       // Track pending subscribe by id to catch errors
@@ -525,7 +555,7 @@ export class SubscriptionManager {
         mintUrl,
         kind: active.kind,
         subId: active.subId,
-        filterCount: active.filters.length,
+        filterCount: filters.length,
       });
     }
   }

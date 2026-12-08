@@ -4,6 +4,7 @@ import type { WebSocketLike } from '../../infra/WsConnectionManager.ts';
 import type { TransportEvent } from '../../infra/RealTimeTransport.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
+import { createBatchMintHarness } from '../fixtures/BatchMintHarness.ts';
 
 const mintUrl = 'https://repair.test';
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -111,15 +112,18 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     restore();
   });
 
-  async function start(mode: 'hybrid' | 'polling' = 'hybrid') {
+  async function start(
+    mode: 'hybrid' | 'polling' = 'hybrid',
+    mintWatcherRepo?: MemoryRepositories,
+  ) {
     const ws = globalThis.WebSocket;
     if (mode === 'polling') globalThis.WebSocket = undefined as unknown as typeof WebSocket;
     try {
       coco = await initializeCoco({
-        repo: new MemoryRepositories(),
+        repo: mintWatcherRepo ?? new MemoryRepositories(),
         seedGetter: async () => new Uint8Array(64).fill(1),
         watchers: {
-          mintOperationWatcher: { disabled: true },
+          mintOperationWatcher: { disabled: !mintWatcherRepo },
           meltQuoteWatcher: { disabled: true },
           proofStateWatcher: { disabled: true },
         },
@@ -200,6 +204,77 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     expect(replacement.requests.at(-1)?.method).toBe('unsubscribe');
     expect(sockets).toHaveLength(2);
   });
+
+  it.each(['single', 'batch'] as const)(
+    'retires one mint quote from %s polls and shared WebSocket replays',
+    async (polling) => {
+      const h = await createBatchMintHarness({ nut29: polling === 'single' ? null : undefined });
+      try {
+        const a = await h.quote({ quote: 'A', method: 'bolt11', amount: 1, amountPaid: 0 });
+        const b = await h.quote({ quote: 'B', method: 'bolt11', amount: 1, amountPaid: 0 });
+        await h.dispose();
+        await start('hybrid', h.repo);
+        const old = sockets[0]!;
+        old.emit('open');
+        await settle();
+        const quote = (quoteId: string) =>
+          coco.quotes.mint.get({ mintUrl: h.mint.mintUrl, quoteId });
+
+        const poll = async () => {
+          fire(now + 100);
+          await settle();
+        };
+        const quoteRequests = () =>
+          h.mint.requests.filter((r) => r.path.startsWith('/v1/mint/quote/bolt11/'));
+        const pollForB =
+          polling === 'batch'
+            ? { path: '/v1/mint/quote/bolt11/check', body: { quotes: ['B'] } }
+            : { path: '/v1/mint/quote/bolt11/B', body: undefined };
+        // Give both quotes an initial polling turn before A completes.
+        if (polling === 'single') await poll();
+
+        const subId = old.requests[0]!.params.subId;
+        expect(old.requests).toEqual([
+          expect.objectContaining({
+            method: 'subscribe',
+            params: { kind: 'bolt11_mint_quote', subId, filters: ['A', 'B'] },
+          }),
+        ]);
+
+        // Retire A during a poll. Its in-flight task must stay retired on requeue.
+        a.amountPaid = 1;
+        a.amountIssued = 1;
+        await poll();
+        expect((await quote('A'))?.amountIssued.toNumber()).toBe(1);
+        const completedAt = quoteRequests().length;
+        await poll();
+        await poll();
+        expect(quoteRequests().slice(completedAt)).toEqual([pollForB, pollForB]);
+        expect(old.requests).toHaveLength(1);
+        await coco.ensureSubscriptions();
+        const replacement = sockets[1]!;
+        replacement.emit('open');
+        expect(replacement.requests).toEqual([
+          expect.objectContaining({
+            method: 'subscribe',
+            params: { kind: 'bolt11_mint_quote', subId, filters: ['B'] },
+          }),
+        ]);
+        b.amountPaid = 1;
+        replacement.emit('message', {
+          data: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'subscribe',
+            params: { subId, payload: h.mint.quoteResponse('B') },
+          }),
+        });
+        await settle();
+        expect((await quote('B'))?.amountPaid.toNumber()).toBe(1);
+      } finally {
+        h.uninstall();
+      }
+    },
+  );
 
   it('deduplicates proof and melt states per identifier on hybrid subscriptions', async () => {
     await start();

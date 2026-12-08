@@ -30,7 +30,7 @@ function toKey(mintUrl: string, method: string, quoteId: string): QuoteKey {
 }
 
 interface MintQuoteWatchPolicy<M extends MintMethod = MintMethod> {
-  subscriptionKind: SubscriptionKind;
+  subscriptionKind: Extract<SubscriptionKind, `${string}_mint_quote`>;
   getPayloadQuoteId(payload: MintMethodQuoteSnapshot<M>): string | undefined;
 }
 
@@ -67,13 +67,12 @@ interface QuoteWatchRecord {
   mintUrl: string;
   method: MintMethod;
   quoteId: string;
-  subscriptionKind: SubscriptionKind;
+  subscriptionKind: Extract<SubscriptionKind, `${string}_mint_quote`>;
   start?: Promise<void>;
   stop?: UnsubscribeHandler;
 }
 
 export class MintOperationWatcherService {
-  private readonly subs: SubscriptionManager;
   private readonly mintService: MintService;
   private readonly mintOperations: MintOperationService;
   private readonly quoteLifecycle: QuoteLifecycle;
@@ -93,7 +92,7 @@ export class MintOperationWatcherService {
   private offUntrusted?: () => void;
 
   constructor(
-    subs: SubscriptionManager,
+    private readonly subscribe: ReturnType<typeof SubscriptionManager.forMintQuoteWatcher>,
     mintService: MintService,
     mintOperations: MintOperationService,
     quoteLifecycle: QuoteLifecycle,
@@ -101,7 +100,6 @@ export class MintOperationWatcherService {
     logger?: Logger,
     options?: MintOperationWatcherOptions,
   ) {
-    this.subs = subs;
     this.mintService = mintService;
     this.mintOperations = mintOperations;
     this.quoteLifecycle = quoteLifecycle;
@@ -411,10 +409,11 @@ export class MintOperationWatcherService {
       const records = active.filter((record) => this.current(record));
       if (!records.length) return;
       const first = records[0]!;
-      const subscription = await this.subs.subscribe<MintMethodQuoteSnapshot>(
+      const remaining = new Set(records.map((record) => record.quoteId));
+      const subscription = await this.subscribe<MintMethodQuoteSnapshot>(
         first.mintUrl,
         first.subscriptionKind,
-        records.map((record) => record.quoteId),
+        remaining,
         async (payload) => {
           const record = records.find(
             (candidate) =>
@@ -426,11 +425,10 @@ export class MintOperationWatcherService {
         },
       );
       unsubscribe = subscription.unsubscribe;
-      const remaining = new Set(records);
       let stopping: Promise<void> | undefined;
       for (const record of records) {
         record.stop = async () => {
-          remaining.delete(record);
+          remaining.delete(record.quoteId);
           if (!remaining.size) {
             stopping ??= Promise.resolve().then(() => unsubscribe?.());
             await stopping;
