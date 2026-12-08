@@ -143,8 +143,8 @@ justified.
 Expose public APIs through the entry points declared in the package's `package.json`.
 Review compatibility across the package's supported entry points, reachable public types, events and
 persisted records. Core's [documented exports](packages/core/README.md#exports) include root, adapter and
-plugin audiences; [ServiceMap](packages/core/plugins/types.ts) makes reachable plugin service contracts
-compatibility-sensitive. An internal refactor can affect those contracts without changing root exports.
+plugin audiences. The consumer APIs and registration hooks exposed on [PluginContext](packages/core/plugins/types.ts)
+are public compatibility commitments under [ADR-0021](packages/core/docs/adr/0021-plugins-use-consumer-apis-and-registration-hooks.md). An internal refactor can affect those contracts without changing root exports.
 
 Apply the [repository compatibility policy](packages/core/README.md#repository-compatibility)
 when reviewing changes to storage adapter contracts.

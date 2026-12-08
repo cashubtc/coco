@@ -1,60 +1,43 @@
-import type { SubscriptionManager } from '../infra/SubscriptionManager.ts';
-import type { EventBus } from '../events/EventBus.ts';
-import type { CoreEvents } from '../events/types.ts';
-import type { Logger } from '../logging/Logger.ts';
-import type { QuoteApi } from '../api/QuoteApi.ts';
-import type { WalletBalancesApi } from '../api/WalletBalancesApi.ts';
 import type {
-  HistoryService,
-  KeyRingService,
-  MintService,
-  PaymentRequestService,
-  PaymentRequestReceiveService,
-  SeedService,
-  TokenService,
-  WalletRestoreService,
-  WalletService,
-} from '../services';
-import type { SendOperationService } from '../operations/send/SendOperationService';
-import type { MeltOperationService } from '../operations/melt/MeltOperationService';
-import type { MintOperationService } from '../operations/mint/MintOperationService';
-import type { ReceiveOperationService } from '../operations/receive/ReceiveOperationService';
+  HistoryApi,
+  MintApi,
+  OpsApi,
+  PaymentRequestsApi,
+  QuoteApi,
+  WalletApi,
+} from '../api/index.ts';
+import type { CoreEvents } from '../events/types.ts';
+import type { PaymentRequestReceiveTransportHandler } from '../infra/handlers/paymentRequestReceive/PaymentRequestReceiveTransportHandlerProvider.ts';
 
-export type ServiceKey = keyof ServiceMap;
+export type CleanupFn = () => void | Promise<void>;
+export type Cleanup = void | CleanupFn | Promise<void | CleanupFn>;
 
 /**
- * Stable service surface available to plugin authors through PluginContext.services.
+ * Consumer APIs and registration hooks provided to trusted plugins.
  *
- * Plugins opt into individual services by listing their keys in Plugin.required. Removing,
- * renaming, or narrowing a key in this map is a public plugin API change.
- *
- * Plugins get no direct proof or counter authority: value enters or leaves a Wallet only through
- * operation services, and `balances` is read-only. See ADR-0015.
+ * Excludes session ownership (`dispose`, `use`, `ext`, `subscriptions`, `ensureSubscriptions`),
+ * secret-key export (`keyring`), mint auth sessions (`auth`), Wallet Seed access, and internal
+ * services.
  */
-export interface ServiceMap {
-  mintService: MintService;
-  walletService: WalletService;
-  keyRingService: KeyRingService;
-  seedService: SeedService;
-  walletRestoreService: WalletRestoreService;
-  tokenService: TokenService;
-  historyService: HistoryService;
-  sendOperationService: SendOperationService;
-  receiveOperationService: ReceiveOperationService;
-  meltOperationService: MeltOperationService;
-  mintOperationService: MintOperationService;
-  quotes: QuoteApi;
-  /** Read-only balances; the same API as `manager.wallet.balances`. */
-  balances: WalletBalancesApi;
-  paymentRequestService: PaymentRequestService;
-  paymentRequestReceiveService: PaymentRequestReceiveService;
-  subscriptions: SubscriptionManager;
-  eventBus: EventBus<CoreEvents>;
-  logger: Logger;
-}
-
-export interface PluginContext<Req extends readonly ServiceKey[] = readonly ServiceKey[]> {
-  services: Pick<ServiceMap, Req[number]>;
+export interface PluginContext {
+  readonly mint: MintApi;
+  readonly wallet: WalletApi;
+  readonly history: HistoryApi;
+  readonly ops: OpsApi;
+  readonly quotes: QuoteApi;
+  readonly paymentRequests: PaymentRequestsApi;
+  on<E extends keyof CoreEvents>(
+    event: E,
+    handler: (payload: CoreEvents[E]) => void | Promise<void>,
+  ): () => void;
+  once<E extends keyof CoreEvents>(
+    event: E,
+    handler: (payload: CoreEvents[E]) => void | Promise<void>,
+  ): () => void;
+  off<E extends keyof CoreEvents>(
+    event: E,
+    handler: (payload: CoreEvents[E]) => void | Promise<void>,
+  ): void;
   /**
    * Register an API extension accessible via manager.ext.<key>
    * @param key - Unique identifier for this extension
@@ -62,18 +45,26 @@ export interface PluginContext<Req extends readonly ServiceKey[] = readonly Serv
    * @throws ExtensionRegistrationError if key is already registered
    */
   registerExtension<K extends string>(key: K, api: unknown): void;
+  /**
+   * Register a transport handler that Coco activates and deactivates for incoming payment requests.
+   * @returns An unregister function that can be returned directly from a lifecycle hook for cleanup.
+   */
+  registerIncomingPaymentTransport(handler: PaymentRequestReceiveTransportHandler): () => void;
 }
 
-export type CleanupFn = () => void | Promise<void>;
-export type Cleanup = void | CleanupFn | Promise<void | CleanupFn>;
+/** Host-provided consumer APIs and registration hooks shared across plugins. */
+export type PluginHostContext = Omit<PluginContext, 'registerExtension'>;
 
-export interface Plugin<Req extends readonly ServiceKey[] = readonly ServiceKey[]> {
+/** A trusted extension participating in a Coco Session lifecycle. */
+export interface Plugin {
   name: string;
-  required: Req;
-  optional?: readonly ServiceKey[];
-  onInit?(ctx: PluginContext<Req>): Cleanup;
-  onReady?(ctx: PluginContext<Req>): Cleanup;
-  onDispose?(): void | Promise<void>;
+  /** @deprecated Removed with ServiceMap; migrate to PluginContext consumer APIs. */
+  required?: never;
+  /** @deprecated Removed with ServiceMap; migrate to PluginContext consumer APIs. */
+  optional?: never;
+  onInit?: (ctx: PluginContext) => Cleanup;
+  onReady?: (ctx: PluginContext) => Cleanup;
+  onDispose?: () => void | Promise<void>;
 }
 
 /**

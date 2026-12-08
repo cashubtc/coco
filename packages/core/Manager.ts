@@ -85,7 +85,7 @@ import {
 } from './api';
 import { PluginHost } from './plugins/PluginHost.ts';
 import type { MintMethodQuoteSnapshot } from './operations/mint';
-import type { Plugin, PluginExtensions, ServiceMap } from './plugin.ts';
+import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
 import {
   getMintQuoteAmount,
@@ -123,7 +123,7 @@ export interface CocoConfig {
   /** Optional WebSocket factory for real-time subscriptions */
   webSocketFactory?: WebSocketFactory;
   /** Optional plugins to extend functionality */
-  plugins?: Plugin[];
+  plugins?: readonly Plugin[];
   /**
    * Optional session-wide strategy used only to construct Cashu output material.
    * Defaults to the standard cashu-ts implementation.
@@ -278,7 +278,6 @@ export class Manager {
   private quoteLifecycle: QuoteLifecycle;
   private readonly proofStateWatcher?: ProofStateWatcherService;
   private historyService: HistoryService;
-  private seedService: SeedService;
   private tokenService: TokenService;
   private paymentRequestService: PaymentRequestService;
   private paymentRequestReceiveService: PaymentRequestReceiveService;
@@ -299,7 +298,7 @@ export class Manager {
   private proofRepository: Repositories['proofRepository'];
   private balanceQueries: BalanceQueries;
   private transactionRunner: CoreTransactionRunner;
-  private readonly pluginHost: PluginHost = new PluginHost();
+  private readonly pluginHost: PluginHost;
   private subscriptionRepair?: Promise<void>;
   private readonly mintRequestProvider: MintRequestProvider;
   private readonly mintAdapter: MintAdapter;
@@ -321,7 +320,7 @@ export class Manager {
     const coco = new Manager(config);
 
     try {
-      await coco.initialize();
+      await coco.initialize(config.plugins);
 
       return coco;
     } catch (error) {
@@ -345,13 +344,12 @@ export class Manager {
    * Watchers or Background Processors, or run startup Operation Recovery. A Manager constructed by
    * bypassing this private constructor is unsupported.
    */
-  private constructor(config: CocoConfig) {
+  private constructor(config: Omit<CocoConfig, 'plugins'>) {
     const {
       repo: repositories,
       seedGetter,
       logger,
       webSocketFactory,
-      plugins,
       watchers,
       processors,
       subscriptions,
@@ -376,15 +374,11 @@ export class Manager {
       this.getChildLogger('MintAdapter'),
     );
 
-    if (plugins && plugins.length > 0) {
-      for (const p of plugins) this.pluginHost.use(p);
-    }
     const core = this.buildCoreServices(repositories, seedGetter);
     this.mintService = core.mintService;
     this.walletService = core.walletService;
     this.walletRestoreService = core.walletRestoreService;
     this.keyRingService = core.keyRingService;
-    this.seedService = core.seedService;
     this.legacyMintQuoteRepository = core.legacyMintQuoteRepository;
     this.historyService = core.historyService;
     this.paymentRequestService = core.paymentRequestService;
@@ -500,6 +494,19 @@ export class Manager {
     this.auth = apis.auth;
     this.paymentRequests = apis.paymentRequests;
 
+    this.pluginHost = new PluginHost({
+      mint: this.mint,
+      wallet: this.wallet,
+      history: this.history,
+      ops: this.ops,
+      quotes: this.quotes,
+      paymentRequests: this.paymentRequests,
+      on: this.on.bind(this),
+      once: this.once.bind(this),
+      off: this.off.bind(this),
+      registerIncomingPaymentTransport: (handler) =>
+        this.paymentRequestReceiveService.registerTransportHandler(handler),
+    });
     // Point ext to pluginHost's extensions storage
     this.ext = this.pluginHost.getExtensions() as PluginExtensions;
 
@@ -531,33 +538,15 @@ export class Manager {
     return this.eventBus.once(event, handler);
   }
 
+  /** Register a trusted plugin on this Coco Session. */
   use(plugin: Plugin): void {
     this.pluginHost.use(plugin);
   }
 
   /** Initialize the plugin system before any owner starts so extensions are available. */
-  private async initPlugins(): Promise<void> {
-    const services: ServiceMap = {
-      mintService: this.mintService,
-      walletService: this.walletService,
-      keyRingService: this.keyRingService,
-      seedService: this.seedService,
-      walletRestoreService: this.walletRestoreService,
-      paymentRequestService: this.paymentRequestService,
-      meltOperationService: this.meltOperationService,
-      mintOperationService: this.mintOperationService,
-      quotes: this.quotes,
-      balances: this.wallet.balances,
-      historyService: this.historyService,
-      sendOperationService: this.sendOperationService,
-      receiveOperationService: this.receiveOperationService,
-      paymentRequestReceiveService: this.paymentRequestReceiveService,
-      tokenService: this.tokenService,
-      subscriptions: this.subscriptions,
-      eventBus: this.eventBus,
-      logger: this.logger,
-    };
-    await this.pluginHost.init(services);
+  private async initPlugins(plugins: readonly Plugin[]): Promise<void> {
+    for (const plugin of plugins) this.pluginHost.use(plugin);
+    await this.pluginHost.init();
     await this.pluginHost.ready();
   }
 
@@ -604,9 +593,9 @@ export class Manager {
   }
 
   /** Startup sequence for the session's fixed owners (ADR-0017); called once by `create()`. */
-  private async initialize(): Promise<void> {
+  private async initialize(plugins: readonly Plugin[] = []): Promise<void> {
     // Initialize plugin system (must complete before watchers for extensions to be available)
-    await this.initPlugins();
+    await this.initPlugins(plugins);
 
     // Reconcile legacy mint quote rows into mint operations before any watcher,
     // processor, or mint recovery path starts.
@@ -790,7 +779,6 @@ export class Manager {
     seedGetter: () => Promise<Uint8Array>,
   ): {
     mintService: MintService;
-    seedService: SeedService;
     walletService: WalletService;
     tokenService: TokenService;
     walletRestoreService: WalletRestoreService;
@@ -1075,7 +1063,6 @@ export class Manager {
 
     return {
       mintService,
-      seedService,
       walletService,
       tokenService,
       walletRestoreService,
