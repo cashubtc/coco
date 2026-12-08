@@ -1,3 +1,5 @@
+import type { DefaultSupportedMintQuoteMethod } from '../api/QuoteApi.ts';
+
 export type JsonRpcId = number;
 
 export type WsRequestMethod = 'subscribe' | 'unsubscribe';
@@ -10,6 +12,16 @@ export type SubscriptionKind =
   | 'bolt12_melt_quote'
   | 'onchain_melt_quote'
   | 'proof_state';
+
+const mintQuoteMethods: Partial<Record<SubscriptionKind, DefaultSupportedMintQuoteMethod>> = {
+  bolt11_mint_quote: 'bolt11',
+  bolt12_mint_quote: 'bolt12',
+  onchain_mint_quote: 'onchain',
+};
+
+export function mintQuoteMethodForKind(kind: SubscriptionKind) {
+  return mintQuoteMethods[kind];
+}
 
 export type UnsubscribeHandler = () => Promise<void>;
 

@@ -262,7 +262,7 @@ export function mintQuoteToMethodSnapshot<M extends MintMethod>(
     quote: quote.quoteId,
     request: quote.request,
     method: 'bolt12',
-    amount: quote.amount,
+    amount: quote.amount ?? null,
     unit: quote.unit,
     expiry: quote.expiry,
     pubkey: quote.quoteData.pubkey,
