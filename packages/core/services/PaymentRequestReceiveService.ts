@@ -325,13 +325,9 @@ export class PaymentRequestReceiveService {
   }
 
   private async acceptDelivery(input: AcceptDeliveryInput) {
-    let operationId = input.operationId;
-    if (operationId === undefined && input.payload.id) {
-      // This lookup only selects a session lock. The transition resolves the authoritative
-      // request and any settled replay again before writing, including after request ID reuse.
-      const [active] = await this.operationRepository.getActiveByRequestId(input.payload.id);
-      if (active && !this.lock.isLocked(active.id)) operationId = active.id;
-    }
+    // A stored replay needs no session lock. For a new delivery, resolve again under
+    // the requested lock in the transaction that actually records the attempt.
+    let operationId: string | undefined;
     for (;;) {
       const release = operationId === undefined ? undefined : await this.lock.acquire(operationId);
       try {
@@ -339,13 +335,14 @@ export class PaymentRequestReceiveService {
         const result = await this.transactionRunner.run((tx) =>
           tx.perform(acceptPaymentRequestDelivery, { ...input, lockedOperationId }),
         );
-        if (result.kind !== 'lock') return { result, release };
+        if (result.kind === 'accepted') return { result, release };
+        release?.();
+        if (result.kind !== 'lock') return { result };
         operationId = result.operationId;
       } catch (error) {
         release?.();
         throw error;
       }
-      release?.();
     }
   }
 
