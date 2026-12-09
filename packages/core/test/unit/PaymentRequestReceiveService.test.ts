@@ -835,15 +835,15 @@ describe('PaymentRequestReceiveService', () => {
       updatedAt: now,
     });
 
-    const result = await service.claimPayload(
+    const delivery = service.claimPayload(
       operation.id,
       createPayload({
         proofs: [{ id: 'keyset-id', amount: Amount.from(100), secret: 'secret-2', C: 'C-2' }],
       }),
     );
 
-    expect(result.attempt.state).toBe('rejected');
-    expect(result.attempt.error).toContain('in-flight claim');
+    await expect(delivery).rejects.toThrow(OperationInProgressError);
+    expect(await attemptRepository.getByRequestOperationId(operation.id)).toHaveLength(1);
     expect(receiveOperationService.init).not.toHaveBeenCalled();
   });
 

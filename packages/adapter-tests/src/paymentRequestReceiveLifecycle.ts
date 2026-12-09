@@ -1,5 +1,5 @@
 import { Amount, PaymentRequestTransportType } from '@cashu/cashu-ts';
-import { initializeCoco, type Manager } from '@cashu/coco-core';
+import { initializeCoco, OperationInProgressError, type Manager } from '@cashu/coco-core';
 import type { Repositories } from '@cashu/coco-core/adapter';
 import type {
   PaymentRequestReceiveTransportHandler as TransportHandler,
@@ -320,16 +320,21 @@ export function runPaymentRequestReceiveLifecycleTests(
           unit,
           singleUse,
         });
-        const claims = await Promise.all([
+        const claims = await Promise.allSettled([
           first.paymentRequests.incoming.claimPayload(request.id, firstPayload),
           second.paymentRequests.incoming.claimPayload(request.id, secondPayload),
         ]);
-        expect(claims.filter((claim) => claim.attempt.state === 'finalized')).toHaveLength(
-          singleUse ? 1 : 2,
-        );
-        expect(claims.filter((claim) => claim.attempt.state === 'rejected')).toHaveLength(
-          singleUse ? 1 : 0,
-        );
+        expect(
+          claims.filter(
+            (claim) => claim.status === 'fulfilled' && claim.value.attempt.state === 'finalized',
+          ),
+        ).toHaveLength(singleUse ? 1 : 2);
+        expect(
+          claims.filter(
+            (claim) =>
+              claim.status === 'rejected' && claim.reason instanceof OperationInProgressError,
+          ),
+        ).toHaveLength(singleUse ? 1 : 0);
         const attempts =
           await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
             request.id,
@@ -415,6 +420,49 @@ export function runPaymentRequestReceiveLifecycleTests(
       ).toBe(true);
     }, 30000);
 
+    it('accepts redelivery when the competing single-use payment fails validation', async () => {
+      const valid = await fundedPayload();
+      const { open, repositories } = await createWallet();
+      const first = await open();
+      const second = await open();
+      await first.mint.addMint(mintUrl, { trusted: true });
+      const incoming = second.paymentRequests.incoming;
+      const request = await incoming.create({ requestId: valid.id, amount: 7, unit });
+      const recorded = Promise.withResolvers<void>();
+      const validate = Promise.withResolvers<void>();
+      afterDeliveryRecorded(repositories, request.id, () => {
+        recorded.resolve();
+        return validate.promise;
+      });
+      const wrong = first.paymentRequests.incoming.ingestPayload({
+        ...valid,
+        unit: unit === 'sat' ? 'usd' : 'sat',
+      });
+      const source = { transport: 'post' as const, transportMessageId: 'valid-payment' };
+      try {
+        await Promise.race([recorded.promise, wrong]);
+        await expect(incoming.ingestPayload(valid, source)).rejects.toThrow('already in progress');
+      } finally {
+        validate.resolve();
+        await wrong;
+      }
+      const rejected = await wrong;
+      expect(rejected.attempt.state).toBe('rejected');
+      expect(rejected.attempt.error).toContain('unit');
+      expect(
+        await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+          request.id,
+        ),
+      ).toHaveLength(1);
+      const paid = await incoming.ingestPayload(valid, source);
+      expect(paid.attempt.state).toBe('finalized');
+      expect(paid.operation.state).toBe('completed');
+      expect((await incoming.ingestPayload(valid, source)).attempt.id).toBe(paid.attempt.id);
+      expect(
+        (await second.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
+      ).toBe(true);
+    }, 30000);
+
     it('deduplicates in-flight and settled deliveries and detects message ID conflicts', async () => {
       const firstPayload = await fundedPayload();
       const otherPayload = await fundedPayload();
@@ -445,9 +493,7 @@ export function runPaymentRequestReceiveLifecycleTests(
           await expect(incoming.ingestPayload(otherPayload, source)).rejects.toThrow(
             'belongs to a different payload',
           );
-          const blocked = await incoming.ingestPayload(otherPayload);
-          expect(blocked.attempt.state).toBe('rejected');
-          expect(blocked.attempt.error).toContain('in-flight claim');
+          await expect(incoming.ingestPayload(otherPayload)).rejects.toThrow('already in progress');
         } finally {
           resume.resolve();
           await claim;
@@ -471,7 +517,7 @@ export function runPaymentRequestReceiveLifecycleTests(
           await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
             request.id,
           );
-        expect(attempts).toHaveLength(2);
+        expect(attempts).toHaveLength(1);
         expect(attempts.filter((attempt) => attempt.state === 'finalized')).toHaveLength(1);
         expect(submissions).toBe(1);
         expect(
@@ -480,6 +526,36 @@ export function runPaymentRequestReceiveLifecycleTests(
       } finally {
         globalThis.fetch = originalFetch;
       }
+    }, 30000);
+
+    it('resumes a legacy single-use contention rejection on redelivery', async () => {
+      const payload = await fundedPayload();
+      const { open, repositories } = await createWallet();
+      const receiver = await open();
+      const incoming = receiver.paymentRequests.incoming;
+      const request = await incoming.create({ requestId: payload.id, amount: 7, unit });
+      const source = { transport: 'post' as const, transportMessageId: 'legacy-delivery' };
+      const { attempt } = await incoming.ingestPayload(payload, source);
+      expect(attempt.state).toBe('rejected');
+      const attempts = repositories.paymentRequestReceiveAttemptRepository;
+      // Preserve the original delivery identity and reproduce the rejection written by older wallets.
+      await attempts.update({
+        ...attempt,
+        error: 'Single-use payment request has an in-flight claim',
+      });
+      await receiver.mint.addMint(mintUrl, { trusted: true });
+      await expect(
+        incoming.ingestPayload({ ...payload, memo: 'different' }, source),
+      ).rejects.toThrow('belongs to a different payload');
+      const paid = await incoming.ingestPayload(payload);
+      expect(paid.attempt.id).toBe(attempt.id);
+      expect(paid.attempt.state).toBe('finalized');
+      expect(paid.attempt.error).toBe(undefined);
+      expect((await incoming.ingestPayload(payload, source)).attempt.id).toBe(attempt.id);
+      expect(await attempts.getByRequestOperationId(request.id)).toHaveLength(1);
+      expect(
+        (await receiver.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
+      ).toBe(true);
     }, 30000);
 
     it('returns a permanent rejection and accepts the payload after the request ID is reused', async () => {

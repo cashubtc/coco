@@ -1,8 +1,11 @@
 import type { Amount } from '@cashu/cashu-ts';
-import { PaymentRequestError } from '@core/models/Error.ts';
+import { OperationInProgressError, PaymentRequestError } from '@core/models/Error.ts';
 import type { CoreTransaction } from '@core/transactions/CoreTransaction.ts';
 import { defineTransition } from '@core/transactions/Transition.ts';
-import { singleUseClaimConflict } from './PaymentRequestReceiveOperation.ts';
+import {
+  singleUseClaimConflict,
+  singleUseClaimInFlight,
+} from './PaymentRequestReceiveOperation.ts';
 import type {
   ParsedPaymentRequestPayload,
   PaymentRequestReceiveAttempt,
@@ -133,7 +136,15 @@ export const acceptPaymentRequestDelivery = defineTransition(
     { kind: 'lock'; operationId: string } | ({ kind: 'stored' | 'accepted' } & Delivery)
   > => {
     const { operation, existing } = await locateDelivery(tx, input);
-    if (existing) return { kind: 'stored', operation, attempt: existing };
+    // Older wallets stored temporary single-use contention as a rejected attempt.
+    // Only redelivery to the still-active original request can resume that row.
+    const retryBlocked =
+      existing?.state === 'rejected' &&
+      existing.error === singleUseClaimInFlight &&
+      !existing.receiveOperationId &&
+      operation.singleUse &&
+      operation.state === 'active';
+    if (existing && !retryBlocked) return { kind: 'stored', operation, attempt: existing };
     if (operation.state !== 'active') {
       throw new PaymentRequestError(
         `Cannot claim payload for payment request receive operation in state '${operation.state}'`,
@@ -146,23 +157,25 @@ export const acceptPaymentRequestDelivery = defineTransition(
     const attempts = tx.paymentRequestReceiveAttempts;
     const prior = operation.singleUse ? await attempts.getByRequestOperationId(operation.id) : [];
     const conflict = singleUseClaimConflict(prior);
+    if (conflict === singleUseClaimInFlight) throw new OperationInProgressError(operation.id);
     const attempt: PaymentRequestReceiveAttempt = {
-      id: input.attemptId,
+      id: existing?.id ?? input.attemptId,
       requestOperationId: operation.id,
       requestId: payload.id,
-      transport: source?.transport ?? operation.transport,
-      transportMessageId: source?.transportMessageId,
-      senderPubkey: source?.senderPubkey,
+      transport: existing?.transport ?? source?.transport ?? operation.transport,
+      transportMessageId: existing?.transportMessageId ?? source?.transportMessageId,
+      senderPubkey: existing?.senderPubkey ?? source?.senderPubkey,
       payloadHash: input.payloadHash,
       memo: payload.memo,
       mintUrl: payload.mint,
       unit: payload.unit,
       grossAmount: input.grossAmount,
-      createdAt: now,
+      createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       ...(conflict ? { state: 'rejected', error: conflict } : { state: 'received', payload }),
     };
-    await attempts.create(attempt);
+    if (existing) await attempts.update(attempt);
+    else await attempts.create(attempt);
     return { kind: conflict ? 'stored' : 'accepted', operation, attempt };
   },
 );
