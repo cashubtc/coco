@@ -320,6 +320,40 @@ export function runPaymentRequestReceiveLifecycleTests(
       }, 30000);
     }
 
+    for (const reuseId of [false, true]) {
+      it(`accepts a fresh payment alongside a settled replay (reuseId=${reuseId})`, async () => {
+        const first = await fundedPayload();
+        const second = await fundedPayload();
+        const { open, repositories } = await createWallet();
+        const receiver = await open();
+        await receiver.mint.addMint(mintUrl, { trusted: true });
+        const incoming = receiver.paymentRequests.incoming;
+        const request = { requestId: first.id, amount: 7, unit, singleUse: reuseId };
+        const original = await incoming.create(request);
+        const settled = await incoming.ingestPayload(first);
+        const active = reuseId ? await incoming.create(request) : original;
+
+        const [replay, fresh] = await Promise.all([
+          incoming.ingestPayload(first),
+          incoming.ingestPayload(second),
+        ]);
+        expect(replay.attempt.id).toBe(settled.attempt.id);
+        expect(replay.operation.id).toBe(original.id);
+        expect(fresh.operation.id).toBe(active.id);
+        expect(fresh.attempt.state).toBe('finalized');
+        const attempts =
+          await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+            active.id,
+          );
+        expect(attempts).toHaveLength(reuseId ? 1 : 2);
+        expect(
+          (await receiver.wallet.balances.total({ units: [unit] })).spendable.equals(
+            Amount.from(14),
+          ),
+        ).toBe(true);
+      }, 30000);
+    }
+
     it('deduplicates in-flight and settled deliveries and detects message ID conflicts', async () => {
       const firstPayload = await fundedPayload();
       const otherPayload = await fundedPayload();
