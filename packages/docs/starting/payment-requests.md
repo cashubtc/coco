@@ -201,9 +201,15 @@ await coco.paymentRequests.incoming.create({
 });
 ```
 
-Coco records the delivery before starting the Receive Operation. Replaying a settled
-payment returns the original attempt. A duplicate in progress reports that the
-operation is busy. For a single-use request, only one competing payment proceeds.
+Coco snapshots the payload when ingestion starts and records the delivery before
+starting the Receive Operation. Recovery uses this snapshot even if the caller
+later changes a proof witness. Replaying a settled payment returns the original
+attempt, including when a new request has reused the same public ID.
+
+For a single-use request, a competing delivery reports `OperationInProgressError`
+while the first claim is in flight. If the first claim fails and the request is
+still active, the transport can redeliver the competing payment with the same
+payload and message ID. A duplicate of an in-flight payment also reports busy.
 
 If a payment arrives during `activate()`, call `ingestPayload()` on the same Coco
 instance that called `create()`. If activation then throws, Coco waits for that
