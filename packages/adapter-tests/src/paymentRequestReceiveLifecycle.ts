@@ -1,5 +1,6 @@
 import { Amount, PaymentRequestTransportType } from '@cashu/cashu-ts';
 import { initializeCoco, type Manager } from '@cashu/coco-core';
+import type { Repositories } from '@cashu/coco-core/adapter';
 import type {
   PaymentRequestReceiveTransportHandler as TransportHandler,
   PluginContext,
@@ -7,6 +8,27 @@ import type {
 import type { IntegrationTestOptions, IntegrationTestRunner } from './integration.ts';
 
 type IngestPayload = PluginContext['paymentRequests']['incoming']['ingestPayload'];
+
+// Interrupt the caller only after the real adapter has committed the received attempt.
+function afterDeliveryRecorded(
+  repositories: Repositories,
+  operationId: string,
+  next: () => void | Promise<void>,
+) {
+  const transaction = repositories.withTransaction.bind(repositories);
+  repositories.withTransaction = async (work) => {
+    const result = await transaction(work);
+    const attempts =
+      await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+        operationId,
+      );
+    if (attempts.some((attempt) => attempt.state === 'received')) {
+      repositories.withTransaction = transaction;
+      await next();
+    }
+    return result;
+  };
+}
 
 export function runPaymentRequestReceiveLifecycleTests(
   options: IntegrationTestOptions,
@@ -353,6 +375,45 @@ export function runPaymentRequestReceiveLifecycleTests(
         ).toBe(true);
       }, 30000);
     }
+
+    it('recovers the accepted payment when the caller changes the witness', async () => {
+      const funded = await fundedPayload();
+      const signatures: string[] = [];
+      const payload = {
+        ...funded,
+        proofs: funded.proofs.map((proof) => ({ ...proof, witness: { signatures } })),
+      };
+      const { open, repositories } = await createWallet();
+      const receiver = await open();
+      await receiver.mint.addMint(mintUrl, { trusted: true });
+      const incoming = receiver.paymentRequests.incoming;
+      const request = await incoming.create({ requestId: funded.id, amount: 7, unit });
+      afterDeliveryRecorded(repositories, request.id, () => {
+        throw new Error('Session interrupted after acceptance');
+      });
+      const delivery = incoming.ingestPayload(payload);
+      signatures.push('changed by the caller');
+      await expect(delivery).rejects.toThrow('Session interrupted after acceptance');
+      const attempts = repositories.paymentRequestReceiveAttemptRepository;
+      const [recorded] = await attempts.getByRequestOperationId(request.id);
+      expect(recorded?.state).toBe('received');
+      await receiver.dispose();
+      sessions.delete(receiver);
+
+      const reopened = await open();
+      const [recovered] = await attempts.getByRequestOperationId(request.id);
+      expect(recovered?.state).toBe('finalized');
+      const original = {
+        ...funded,
+        proofs: funded.proofs.map((proof) => ({ ...proof, witness: { signatures: [] } })),
+      };
+      const replay = await reopened.paymentRequests.incoming.ingestPayload(original);
+      expect(replay.attempt.id).toBe(recorded?.id);
+      expect(await attempts.getByRequestOperationId(request.id)).toHaveLength(1);
+      expect(
+        (await reopened.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
+      ).toBe(true);
+    }, 30000);
 
     it('deduplicates in-flight and settled deliveries and detects message ID conflicts', async () => {
       const firstPayload = await fundedPayload();
