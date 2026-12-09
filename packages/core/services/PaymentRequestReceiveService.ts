@@ -876,9 +876,9 @@ export class PaymentRequestReceiveService {
       throw new PaymentRequestError('Payment request payload proofs are required');
     }
 
-    const proofs: Proof[] = raw.proofs.map((proof) => ({
-      ...proof,
-      amount: Amount.from(proof.amount),
+    const proofs: Proof[] = raw.proofs.map(({ amount, ...proof }) => ({
+      ...structuredClone(proof),
+      amount: Amount.from(amount),
     }));
     return {
       id: raw.id,
