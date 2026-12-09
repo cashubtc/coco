@@ -73,6 +73,7 @@ export interface CoreTransaction {
     | 'getByRequestIdAndPayloadHash'
     | 'getByTransportMessageId'
     | 'create'
+    | 'update'
   >;
   readonly sendOperations: Pick<
     SendOperationRepository,

@@ -64,6 +64,8 @@ export type ParsedPaymentRequestPayload = {
   proofs: Proof[];
 };
 
+export const singleUseClaimInFlight = 'Single-use payment request has an in-flight claim';
+
 /** A rejected delivery leaves a single-use request available for another payment. */
 export function singleUseClaimConflict(
   attempts: PaymentRequestReceiveAttempt[],
@@ -75,5 +77,5 @@ export function singleUseClaimConflict(
   if (!blocking) return;
   return blocking.state === 'finalized'
     ? 'Single-use payment request has already been paid'
-    : 'Single-use payment request has an in-flight claim';
+    : singleUseClaimInFlight;
 }
