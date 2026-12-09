@@ -172,7 +172,7 @@ export interface CocoConfig {
     /** Mint operation processor (enabled by default) */
     mintOperationProcessor?: {
       disabled?: boolean;
-      /** Window for collecting automatic quote claims into one batch, in ms (default: 3000). */
+      /** Window for collecting automatic quote claims into one batch, in milliseconds (default: 3000). */
       processIntervalMs?: number;
       /** Automatically claim cached and newly observed Mint Quote value (default: true). */
       autoClaimMintQuotes?: boolean;
