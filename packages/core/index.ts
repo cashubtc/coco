@@ -111,7 +111,7 @@ export {
   type AmountLike,
 } from '@cashu/cashu-ts';
 export type { OutputDataCreator, OutputDataLike } from '@cashu/cashu-ts';
-export type { WebSocketLike, WebSocketFactory } from './infra/WsConnectionManager.ts';
+export type { WebSocketLike, WebSocketFactory } from './infra/MintWsClient.ts';
 export { normalizeMintUrl, toAmount, sumAmounts } from './utils.ts';
 export type {
   BatchMintMember,

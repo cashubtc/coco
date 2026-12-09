@@ -19,7 +19,6 @@ import { MeltHandlerProvider } from '../../infra/handlers/melt/MeltHandlerProvid
 import { MeltBolt11Handler } from '../../infra/handlers/melt/MeltBolt11Handler.ts';
 import { MeltBolt12Handler } from '../../infra/handlers/melt/MeltBolt12Handler.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { PollingTransport } from '../../infra/PollingTransport.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import {
   meltQuoteFromBolt11Response,
@@ -537,8 +536,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         customMeltBolt11: customMelt,
         customMeltBolt12: customMelt,
       } as unknown as MintAdapter;
-      const polling = new PollingTransport(mintAdapter);
-      const pollingSubscriptions = new SubscriptionManager(polling, mintAdapter);
+      const pollingSubscriptions = new SubscriptionManager({ mintAdapter });
       const unsubscribePolling = spyOn(pollingSubscriptions, 'unsubscribe');
       const subscriptions = delivery === 'polling' ? pollingSubscriptions : directSubscriptions;
       const handlerProvider = new MeltHandlerProvider({

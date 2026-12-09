@@ -30,10 +30,22 @@ async function harness(startup = false) {
     for (const y of filters) callbacks.set(y, cb);
     subscribed.resolve();
     await acquire?.();
-    return { subId: 'proofs', unsubscribe };
+    const remaining = new Set(filters);
+    let stopping: Promise<void> | undefined;
+    return {
+      subId: 'proofs',
+      unsubscribe,
+      removeFilter: async (filter: string) => {
+        remaining.delete(filter);
+        if (remaining.size === 0) {
+          stopping ??= unsubscribe();
+          await stopping;
+        }
+      },
+    };
   });
   const watcher = new ProofStateWatcherService(
-    { subscribe } as unknown as SubscriptionManager,
+    { subscribeBatch: subscribe } as unknown as SubscriptionManager,
     env.repositories.mintRepository,
     env.service,
     env.eventBus,

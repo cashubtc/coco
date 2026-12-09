@@ -7,7 +7,7 @@ import { createMintMetadataRefreshDependencies } from '../fixtures/MintMetadataR
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { PollingTransport } from '../../infra/PollingTransport.ts';
+import { MintPoller } from '../../infra/MintPoller.ts';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt/index.ts';
 import type { MintHandlerProvider } from '../../infra/handlers/mint/index.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
@@ -482,28 +482,18 @@ describe('QuoteLifecycle mint quote polling', () => {
           await mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
         );
       });
-      const notifications: Array<{ params?: { payload?: { quote?: string } } }> = [];
-      const transport = new PollingTransport(
+      const notifications: Array<{ quote?: string }> = [];
+      const poller = new MintPoller(
+        mintUrl,
         mintAdapter,
+        { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
         { intervalMs: 5_000 },
         new NullLogger(),
         quoteLifecycle,
       );
-      transport.on(mintUrl, 'message', (event) => notifications.push(JSON.parse(event.data)));
       try {
-        transport.send(mintUrl, {
-          jsonrpc: '2.0',
-          method: 'subscribe',
-          params: {
-            kind: 'bolt11_mint_quote',
-            subId: 'unlocked-watcher',
-            filters: ['quote-a'],
-          },
-          id: 1,
-        });
-        await waitFor(() =>
-          notifications.some(({ params }) => params?.payload?.quote === 'quote-a'),
-        );
+        poller.addSubscription('unlocked-watcher', 'bolt11_mint_quote', ['quote-a']);
+        await waitFor(() => notifications.some((payload) => payload.quote === 'quote-a'));
 
         expect(persistedDuringEvents).toHaveLength(1);
         expect(persistedDuringEvents[0]).toMatchObject({
@@ -518,7 +508,7 @@ describe('QuoteLifecycle mint quote polling', () => {
           batch ? mintAdapter.checkMintQuoteBatch : mintAdapter.checkMintQuote,
         ).toHaveBeenCalledTimes(1);
       } finally {
-        transport.closeAll();
+        poller.close();
       }
     },
   );
@@ -1041,38 +1031,26 @@ describe('QuoteLifecycle mint quote polling', () => {
       bolt11PollingSnapshot('quote-b'),
       bolt11PollingSnapshot('quote-a'),
     ]);
-    const notifications: Array<{ params?: { payload?: { quote?: string } } }> = [];
-    const transport = new PollingTransport(
+    const notifications: Array<{ quote?: string }> = [];
+    const poller = new MintPoller(
+      mintUrl,
       mintAdapter,
+      { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
       { intervalMs: 5_000 },
       new NullLogger(),
       quoteLifecycle,
     );
-    transport.on(mintUrl, 'message', (event) => notifications.push(JSON.parse(event.data)));
 
-    transport.send(mintUrl, {
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      params: {
-        kind: 'bolt11_mint_quote',
-        subId: 'background-watcher',
-        filters: ['quote-a', 'quote-b'],
-      },
-      id: 1,
-    });
-    await waitFor(() => notifications.some(({ params }) => params?.payload?.quote === 'quote-b'));
+    poller.addSubscription('background-watcher', 'bolt11_mint_quote', ['quote-a', 'quote-b']);
+    await waitFor(() => notifications.some((payload) => payload.quote === 'quote-b'));
 
     expect(mintAdapter.checkMintQuoteBatch).toHaveBeenCalledTimes(1);
     expect(mintAdapter.checkMintQuoteBatch).toHaveBeenCalledWith(mintUrl, 'bolt11', [
       'quote-a',
       'quote-b',
     ]);
-    expect(
-      notifications
-        .filter(({ params }) => params?.payload?.quote)
-        .map(({ params }) => params!.payload!.quote),
-    ).toEqual(['quote-a', 'quote-b']);
-    transport.closeAll();
+    expect(notifications.map((payload) => payload.quote)).toEqual(['quote-a', 'quote-b']);
+    poller.close();
   });
 
   it('keeps an Explicit Quote Check isolated from an in-flight watcher batch', async () => {
@@ -1089,24 +1067,16 @@ describe('QuoteLifecycle mint quote polling', () => {
         return [bolt11PollingSnapshot('watcher-a'), bolt11PollingSnapshot('watcher-b')];
       },
     );
-    const notifications: Array<{ params?: { payload?: { quote?: string } } }> = [];
-    const transport = new PollingTransport(
+    const notifications: Array<{ quote?: string }> = [];
+    const poller = new MintPoller(
+      mintUrl,
       mintAdapter,
+      { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
       { intervalMs: 5_000 },
       new NullLogger(),
       quoteLifecycle,
     );
-    transport.on(mintUrl, 'message', (event) => notifications.push(JSON.parse(event.data)));
-    transport.send(mintUrl, {
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      params: {
-        kind: 'bolt11_mint_quote',
-        subId: 'background-watcher',
-        filters: ['watcher-a', 'watcher-b'],
-      },
-      id: 1,
-    });
+    poller.addSubscription('background-watcher', 'bolt11_mint_quote', ['watcher-a', 'watcher-b']);
     await waitFor(
       () => (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mock.calls.length === 1,
     );
@@ -1127,8 +1097,8 @@ describe('QuoteLifecycle mint quote polling', () => {
     expect(explicitQuote?.quoteId).toBe('explicit');
     expect(fetchRemoteMintQuote).toHaveBeenCalledTimes(1);
     resolveBatch();
-    await waitFor(() => notifications.some(({ params }) => params?.payload?.quote === 'watcher-b'));
-    transport.closeAll();
+    await waitFor(() => notifications.some((payload) => payload.quote === 'watcher-b'));
+    poller.close();
   });
 
   it('keeps explicit quote refresh on the existing single-quote handler path', async () => {

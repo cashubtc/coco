@@ -1091,9 +1091,7 @@ describe('initializeCoco', () => {
     it('should stop owned watchers, processors, and active subscriptions', async () => {
       const manager = await createManager(baseConfig);
       const subscriptionInternals = manager.subscriptions as unknown as {
-        subscriptions: Map<string, unknown>;
-        activeByMint: Map<string, Set<string>>;
-        transportByMint: Map<string, unknown>;
+        channels: Map<string, { subscriptions: Map<string, unknown> }>;
       };
 
       await manager.subscriptions.subscribe('https://mint.test', 'bolt11_mint_quote', ['quote-1']);
@@ -1103,9 +1101,8 @@ describe('initializeCoco', () => {
       expect(manager['meltQuoteWatcher']?.isRunning()).toBe(true);
       expect(manager['mintOperationProcessor']?.isRunning()).toBe(true);
       expect(manager['meltSettlementProcessor']?.isRunning()).toBe(true);
-      expect(subscriptionInternals.subscriptions.size).toBe(1);
-      expect(subscriptionInternals.activeByMint.size).toBe(1);
-      expect(subscriptionInternals.transportByMint.size).toBe(1);
+      expect(subscriptionInternals.channels.size).toBe(1);
+      expect(subscriptionInternals.channels.get('https://mint.test')?.subscriptions.size).toBe(1);
 
       await manager.dispose();
 
@@ -1114,9 +1111,7 @@ describe('initializeCoco', () => {
       expect(manager['meltQuoteWatcher']?.isRunning()).toBe(false);
       expect(manager['mintOperationProcessor']?.isRunning()).toBe(false);
       expect(manager['meltSettlementProcessor']?.isRunning()).toBe(false);
-      expect(subscriptionInternals.subscriptions.size).toBe(0);
-      expect(subscriptionInternals.activeByMint.size).toBe(0);
-      expect(subscriptionInternals.transportByMint.size).toBe(0);
+      expect(subscriptionInternals.channels.size).toBe(0);
     });
 
     it('should run plugin disposal and cleanup only once', async () => {
@@ -1153,20 +1148,15 @@ describe('initializeCoco', () => {
         onInit: () => () => subscription.unsubscribe(),
       });
       const subscriptionInternals = manager.subscriptions as unknown as {
-        subscriptions: Map<string, unknown>;
-        activeByMint: Map<string, Set<string>>;
-        transportByMint: Map<string, unknown>;
+        channels: Map<string, { subscriptions: Map<string, unknown> }>;
       };
 
-      expect(subscriptionInternals.subscriptions.size).toBe(1);
-      expect(subscriptionInternals.activeByMint.size).toBe(1);
-      expect(subscriptionInternals.transportByMint.size).toBe(1);
+      expect(subscriptionInternals.channels.size).toBe(1);
+      expect(subscriptionInternals.channels.get('https://mint.test')?.subscriptions.size).toBe(1);
 
       await manager.dispose();
 
-      expect(subscriptionInternals.subscriptions.size).toBe(0);
-      expect(subscriptionInternals.activeByMint.size).toBe(0);
-      expect(subscriptionInternals.transportByMint.size).toBe(0);
+      expect(subscriptionInternals.channels.size).toBe(0);
     });
 
     it('should not restart background work after disposal', async () => {

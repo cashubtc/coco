@@ -114,9 +114,6 @@ await coco.ops.mint.batch.recovery.run();
 ```
 
 Startup recovery in `initializeCoco()` remains unchanged. The app owns networking
-repair and plugin synchronization. Injected `RealTimeTransport`
-implementations must replace `pause()` / `resume()` with synchronous `ensure(): void`: initiate local
-repair, preserve polling interests, fence retired callbacks, and emit `open` for each fresh connection
-so current registrations can be replayed. Replayed subscriptions must not duplicate polling tasks.
+repair and plugin synchronization.
 
 See [Watchers & Processors](../pages/watchers-processors.md) for owner selection and shutdown behavior.
