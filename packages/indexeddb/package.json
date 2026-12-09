@@ -1,6 +1,6 @@
 {
   "name": "@cashu/coco-indexeddb",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "main": "dist/index.js",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -15,7 +15,7 @@
     "README.md"
   ],
   "devDependencies": {
-    "@cashu/coco-adapter-tests": "2.0.0",
+    "@cashu/coco-adapter-tests": "2.0.1",
     "@types/chai": "5.2.3",
     "@vitest/browser-playwright": "5.0.5",
     "playwright": "^1.61.0",
@@ -39,6 +39,6 @@
   "peerDependencies": {
     "@cashu/cashu-ts": "5.0.0-rc.4",
     "typescript": "^5",
-    "@cashu/coco-core": "2.0.0"
+    "@cashu/coco-core": "2.0.1"
   }
 }
