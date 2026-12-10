@@ -169,7 +169,9 @@ same structured send method internally: `paymentRequests.prepare()` converts a
 valid NUT-18 P2PK requirement into a P2PK send operation before funds move.
 Coco reads a payment request's lock only from its NUT-10 option: a request locked
 only with `nutroot` is rejected with `PaymentRequestError` by `paymentRequests.parse()`
-and `prepare()` rather than paid with unlocked proofs.
+and `prepare()` rather than paid with unlocked proofs. Requests that specify
+`supportedMethods` (`sm`) remain inspectable via `parse()` with `payableMints: []`
+and are rejected with `PaymentRequestError` by `prepare()`.
 
 ### Cancelling a Prepared Send
 

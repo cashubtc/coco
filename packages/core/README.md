@@ -473,7 +473,9 @@ restart or deduplicate a later sweep against unresolved exchanges. See the [Swee
 
 `parse()` and `prepare()` reject a request locked only with `nutroot` with a `PaymentRequestError`,
 because Coco locks a payment only through the request's NUT-10 option. A request that carries both
-is paid through its NUT-10 lock.
+is paid through its NUT-10 lock. A request that specifies `supportedMethods` (`sm`) stays
+inspectable in `parse()` with `payableMints: []` and is rejected with `PaymentRequestError` by
+`prepare()`.
 
 ### QuoteApi
 

@@ -17,7 +17,8 @@ import { WalletBalancesApi } from './WalletBalancesApi.ts';
 import type { SweepReport } from '../models/Sweep.ts';
 import { ProofValidationError } from '../models/Error.ts';
 import { normalizeMintUrl } from '../utils.ts';
-import { DEFAULT_UNIT, normalizeUnit, normalizeUnitList } from '../amounts.ts';
+import { normalizeUnitList } from '../amounts.ts';
+import { normalizeKeysetUnit } from '../proofs/KeysetSelection.ts';
 
 export interface WalletRestoreOptions {
   /**
@@ -206,7 +207,7 @@ export class WalletApi {
     return keysets
       .map((keyset) => ({
         keyset,
-        unit: normalizeUnit(keyset.unit ?? DEFAULT_UNIT, { defaultUnit: DEFAULT_UNIT }),
+        unit: normalizeKeysetUnit(keyset.unit),
       }))
       .filter(({ unit }) => !unitFilter || unitFilter.has(unit));
   }

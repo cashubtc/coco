@@ -114,8 +114,6 @@ export class FakeBatchMint {
   }> = [];
   /** Whether the mint advertises NUT-20 quote locking. */
   nut20 = true;
-  /** `unavailable` answers info and keyset requests with HTTP 503. */
-  metadataBehavior: 'ok' | 'unavailable' = 'ok';
   private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
@@ -187,11 +185,6 @@ export class FakeBatchMint {
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
     const error = (code: number, detail: string) => json({ code, detail }, 400);
 
-    if (
-      this.metadataBehavior === 'unavailable' &&
-      (path === '/v1/info' || path === '/v1/keysets' || path.startsWith('/v1/keys'))
-    )
-      return json({ error: 'unavailable' }, 503);
     if (path === '/v1/info') return json(this.info());
     if (path === '/v1/keysets')
       return json({
