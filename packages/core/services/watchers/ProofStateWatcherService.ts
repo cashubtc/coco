@@ -253,7 +253,7 @@ export class ProofStateWatcherService {
         mintUrl,
         'proof_state',
         filters,
-        (payload) =>
+        (payload, meta) =>
           this.runIfActive(async () => {
             if (payload.state !== 'SPENT') return;
             const secret = secretByYHex.get(payload.Y);
@@ -268,6 +268,7 @@ export class ProofStateWatcherService {
               ]);
               if (this.running) await this.stopWatching(key);
             } catch (err) {
+              meta?.resetDeduplication?.();
               this.logger?.warn('Failed to apply Send proof observation', {
                 operationId: target.operationId,
                 mintUrl,

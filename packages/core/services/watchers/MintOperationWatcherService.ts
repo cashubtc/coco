@@ -1,6 +1,10 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
+import type {
+  SubscriptionDeliveryMeta,
+  SubscriptionManager,
+  UnsubscribeHandler,
+} from '@core/infra/SubscriptionManager.ts';
 import type { MintService } from '../MintService';
 import type {
   MintMethod,
@@ -420,7 +424,7 @@ export class MintOperationWatcherService {
                 candidate.quoteId,
           );
           if (record) {
-            await this.own(this.handleSubscriptionPayload(record, payload, meta?.persistedQuote));
+            await this.own(this.handleSubscriptionPayload(record, payload, meta));
           }
         },
       );
@@ -463,12 +467,12 @@ export class MintOperationWatcherService {
   private async handleSubscriptionPayload(
     record: QuoteWatchRecord,
     payload: MintMethodQuoteSnapshot,
-    persistedQuote?: MintQuote,
+    meta?: SubscriptionDeliveryMeta,
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
       const quote =
-        persistedQuote ??
+        meta?.persistedQuote ??
         (await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
           record.mintUrl,
           record.method,
@@ -479,6 +483,7 @@ export class MintOperationWatcherService {
         await this.stopWatching(toKey(record.mintUrl, record.method, record.quoteId));
       }
     } catch (error) {
+      meta?.resetDeduplication?.();
       this.logger?.error('Failed to persist mint quote update from remote update', {
         mintUrl: record.mintUrl,
         method: record.method,

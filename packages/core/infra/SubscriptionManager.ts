@@ -24,6 +24,11 @@ export interface SubscriptionDeliveryMeta {
   source: 'ws' | 'poll';
   /** Present when polling through QuoteLifecycle already persisted the canonical quote. */
   persistedQuote?: MintQuote;
+  /**
+   * Evict this observation's deduplication signature (if still current) so a subsequent poll
+   * or notification can retry after a transient downstream processing failure.
+   */
+  resetDeduplication?: () => void;
 }
 
 export type SubscriptionCallback<TPayload = unknown> = (
@@ -220,6 +225,8 @@ class MintSubscriptionChannel {
     if (!active) return;
 
     let deliveredPayload = payload;
+    let dedupKey: string | undefined;
+    let dedupSignature: string | undefined;
     const mintMethod = mintQuoteMethodForKind(active.kind);
     if (mintMethod) {
       const quote =
@@ -230,15 +237,20 @@ class MintSubscriptionChannel {
       const signature = mintQuoteNotificationSignature(quote);
       if (active.lastSignatures.get(quote.quote) === signature) return;
       active.lastSignatures.set(quote.quote, signature);
+      dedupKey = quote.quote;
+      dedupSignature = signature;
       deliveredPayload = quote;
     } else if (payload && typeof payload === 'object') {
       if (active.kind === 'proof_state') {
         const observation = payload as { Y?: unknown; state?: unknown; witness?: unknown };
+        const key = typeof observation.Y === 'string' ? observation.Y : '';
+        if (key && !active.filters.has(key)) return;
         if (observation.state !== undefined) {
-          const key = typeof observation.Y === 'string' ? observation.Y : '';
           const signature = JSON.stringify([observation.state, observation.witness ?? null]);
           if (active.lastSignatures.get(key) === signature) return;
           active.lastSignatures.set(key, signature);
+          dedupKey = key;
+          dedupSignature = signature;
         }
       } else {
         const observation = payload as {
@@ -248,8 +260,9 @@ class MintSubscriptionChannel {
           payment_preimage?: unknown;
           change?: unknown;
         };
+        const key = typeof observation.quote === 'string' ? observation.quote : '';
+        if (key && !active.filters.has(key)) return;
         if (observation.state !== undefined) {
-          const key = typeof observation.quote === 'string' ? observation.quote : '';
           const expiry = typeof observation.expiry === 'number' ? observation.expiry || null : null;
           const signature = JSON.stringify([
             observation.state,
@@ -259,24 +272,38 @@ class MintSubscriptionChannel {
           ]);
           if (active.lastSignatures.get(key) === signature) return;
           active.lastSignatures.set(key, signature);
+          dedupKey = key;
+          dedupSignature = signature;
         }
       }
     }
 
+    const resetDeduplication =
+      dedupKey !== undefined && dedupSignature !== undefined
+        ? () => {
+            if (active.lastSignatures.get(dedupKey) === dedupSignature) {
+              active.lastSignatures.delete(dedupKey);
+            }
+          }
+        : undefined;
+
     const meta: SubscriptionDeliveryMeta = {
       source,
       ...(pollMeta?.persistedQuote ? { persistedQuote: pollMeta.persistedQuote } : {}),
+      ...(resetDeduplication ? { resetDeduplication } : {}),
     };
     for (const cb of [...active.callbacks]) {
       try {
-        Promise.resolve(cb(deliveredPayload, meta)).catch((err) =>
+        Promise.resolve(cb(deliveredPayload, meta)).catch((err) => {
+          resetDeduplication?.();
           this.deps.logger?.error('Subscription callback error', {
             mintUrl: this.mintUrl,
             subId,
             err,
-          }),
-        );
+          });
+        });
       } catch (err) {
+        resetDeduplication?.();
         this.deps.logger?.error('Subscription callback error', {
           mintUrl: this.mintUrl,
           subId,

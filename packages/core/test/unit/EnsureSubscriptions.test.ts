@@ -29,12 +29,12 @@ class ControlledSocket implements WebSocketLike {
   emit(type: WebSocketEvent, event: unknown = {}): void {
     for (const listener of this.listeners.get(type) ?? []) listener(event);
   }
-  notify(subId: string, state = 'SPENT'): void {
+  notify(subId: string, state = 'SPENT', Y = 'proof'): void {
     this.emit('message', {
       data: JSON.stringify({
         jsonrpc: '2.0',
         method: 'subscribe',
-        params: { subId, payload: { Y: 'proof', state } },
+        params: { subId, payload: { Y, state } },
       }),
     });
   }
@@ -537,7 +537,7 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     await first.unsubscribe();
     await repair;
     sockets[1]!.emit('open');
-    sockets[1]!.notify(second.subId);
+    sockets[1]!.notify(second.subId, 'SPENT', 'shared');
     expect(firstPayloads).toEqual([]);
     expect(secondPayloads).toHaveLength(1);
     expect(sockets[1]!.requests.map((r) => r.method)).toEqual(['subscribe']);

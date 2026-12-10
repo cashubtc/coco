@@ -383,4 +383,103 @@ describe('SubscriptionManager', () => {
     await second.unsubscribe();
     expect(sockets[0]!.closed).toBe(true);
   });
+
+  it('drops live WebSocket observations for retired batch filters on proof and melt subscriptions', async () => {
+    const sockets: ControlledSocket[] = [];
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter(),
+        wsFactory: () => {
+          const socket = new ControlledSocket();
+          sockets.push(socket);
+          return socket;
+        },
+        logger: new NullLogger(),
+      }),
+    );
+
+    const proofEvents: Array<{ Y: string; state: string }> = [];
+    const meltEvents: Array<{ quote: string; state: string }> = [];
+    const proofBatch = await manager.subscribeBatch<{ Y: string; state: string }>(
+      mintUrl,
+      'proof_state',
+      ['y1', 'y2'],
+      (payload) => {
+        proofEvents.push(payload);
+      },
+    );
+    const meltBatch = await manager.subscribeBatch<{ quote: string; state: string }>(
+      mintUrl,
+      'bolt11_melt_quote',
+      ['q1', 'q2'],
+      (payload) => {
+        meltEvents.push(payload);
+      },
+    );
+    const socket = sockets[0]!;
+    socket.emit('open');
+
+    await proofBatch.removeFilter('y1');
+    await meltBatch.removeFilter('q1');
+
+    // Original socket stays subscribed to both filters, but retired filters must be dropped immediately.
+    socket.notify(proofBatch.subId, { Y: 'y1', state: 'SPENT' });
+    socket.notify(proofBatch.subId, { Y: 'y2', state: 'SPENT' });
+    socket.notify(meltBatch.subId, { quote: 'q1', state: 'PAID' });
+    socket.notify(meltBatch.subId, { quote: 'q2', state: 'PAID' });
+
+    expect(proofEvents).toEqual([{ Y: 'y2', state: 'SPENT' }]);
+    expect(meltEvents).toEqual([{ quote: 'q2', state: 'PAID' }]);
+
+    await proofBatch.unsubscribe();
+    await meltBatch.unsubscribe();
+  });
+
+  it('retries polling observations after callback failure or explicit resetDeduplication', async () => {
+    let proofPolls = 0;
+    const checkProofStates = mock(async (_url: string, ys: string[]) => {
+      proofPolls++;
+      return ys.map((Y) => ({ Y, state: 'SPENT' }));
+    });
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter({
+          checkProofStates: checkProofStates as unknown as MintAdapter['checkProofStates'],
+        }),
+        options: { fastPollingIntervalMs: 5 },
+        logger: new NullLogger(),
+      }),
+    );
+
+    let resetAttempts = 0;
+    const resetSub = await manager.subscribe<{ Y: string; state: string }>(
+      mintUrl,
+      'proof_state',
+      ['y-reset'],
+      (_payload, meta) => {
+        resetAttempts++;
+        if (resetAttempts === 1) meta?.resetDeduplication?.();
+      },
+    );
+
+    await waitFor(() => resetAttempts >= 2 && proofPolls >= 3);
+    // Retried once after resetDeduplication(), then deduplicated once processing succeeded.
+    expect(resetAttempts).toBe(2);
+    await resetSub.unsubscribe();
+
+    let throwAttempts = 0;
+    const throwSub = await manager.subscribe<{ Y: string; state: string }>(
+      mintUrl,
+      'proof_state',
+      ['y-throw'],
+      async () => {
+        throwAttempts++;
+        if (throwAttempts === 1) throw new Error('transient repository error');
+      },
+    );
+
+    await waitFor(() => throwAttempts >= 2);
+    expect(throwAttempts).toBe(2);
+    await throwSub.unsubscribe();
+  });
 });
