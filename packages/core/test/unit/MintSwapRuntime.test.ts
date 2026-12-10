@@ -106,6 +106,20 @@ describe('Mint Swap Manager runtime', () => {
     });
   }
 
+  it('prepares on keysets that older releases stored without a unit', async () => {
+    const { repo, manager, fixture } = await setup({ automatic: false });
+    for (const mintUrl of [fixture.parent.sourceMintUrl, fixture.parent.destinationMintUrl])
+      for (const keyset of await repo.keysetRepository.getKeysetsByMintUrl(mintUrl))
+        await repo.keysetRepository.updateKeyset({ ...keyset, unit: '' });
+
+    const prepared = await manager.ops.mintSwap.prepare({
+      ...fixture.parent,
+      destinationAmount: { amount: '8', unit: 'sat' },
+    });
+
+    expect(prepared.state).toBe('prepared');
+  });
+
   for (const paid of [true, false]) {
     it(`recovers PENDING to ${paid ? 'PAID' : 'UNPAID'} on restart with default processing`, async () => {
       const { repo, fixture, manager } = await setup({

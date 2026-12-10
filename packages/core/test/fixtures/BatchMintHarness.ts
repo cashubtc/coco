@@ -30,6 +30,8 @@ export async function createBatchMintHarness(
     mint?: FakeBatchMint;
     /** NUT-29 settings the mint advertises when it is added. */
     nut29?: FakeBatchMint['nut29'];
+    /** The Wallet Seed. Harnesses that share a mint need distinct seeds to keep their outputs apart. */
+    seed?: Uint8Array;
   } = {},
 ) {
   const mint = options.mint ?? new FakeBatchMint();
@@ -39,7 +41,7 @@ export async function createBatchMintHarness(
   const coco = await initializeCoco({
     repo,
     plugins: options.plugins,
-    seedGetter: async () => new Uint8Array(64).fill(5),
+    seedGetter: async () => options.seed ?? new Uint8Array(64).fill(5),
     requestRateLimit: { disabled: true },
     subscriptions: { slowPollingIntervalMs: 10, fastPollingIntervalMs: 10 },
     watchers: {

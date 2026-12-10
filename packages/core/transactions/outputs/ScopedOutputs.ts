@@ -9,6 +9,7 @@ import {
 import { normalizeUnit } from '@core/amounts.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
+import { normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 import type { CounterRepository, KeysetRepository } from '@core/repositories';
 import { normalizeMintUrl, serializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 
@@ -96,7 +97,7 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     if (
       !keyset ||
       !keyset.active ||
-      normalizeUnit(keyset.unit) !== normalizeUnit(unit) ||
+      normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit) ||
       normalizeUnit(activeKeys.unit) !== normalizeUnit(unit) ||
       JSON.stringify(Object.entries(keyset.keypairs).sort()) !==
         JSON.stringify(Object.entries(activeKeys.keys).sort())
