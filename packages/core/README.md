@@ -429,6 +429,16 @@ automatic claims for it. Enabled watchers finish local setup for the exact quote
 for Mint Swap recovery. Setup failures are logged and the command does not wait for remote
 acknowledgement. Recovery leaves the mint untrusted.
 
+Outside Sweep, Coco never loads a mint's keysets inside an operation. When any mint request fails
+with a keyset rejection (NUT-00 codes 12000–12999), Coco immediately marks that mint's cached
+metadata stale and invalidates its cached Wallet Instance so the next operation refreshes metadata
+regardless of the normal 5-minute TTL. Initial submission also checks saved output keysets before
+marking an operation `executing`: a prepared Send, Receive or Melt with a confirmed-inactive output
+keyset rejects with `OutputKeysetInactiveError` while staying `prepared` and cancellable (one-shot
+`send()` and `receive()` cancel automatically); a standalone Mint with a retired output keyset or
+an initial 12001–12003 rejection transitions to `failed` so a fresh operation can claim the quote on
+an active keyset.
+
 ### WalletApi
 
 - `receive(token: Token | string): Promise<void>`

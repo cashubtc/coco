@@ -10,7 +10,15 @@ export interface ScopedMintMetadata {
   assertCanMelt(mintUrl: string, method: string, unit: string): Promise<void>;
   assertTrusted(mintUrl: string): Promise<void>;
   assertSupports(mintUrl: string, nuts: readonly (7 | 9 | 20)[]): Promise<void>;
-  applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult>;
+  applyObservation(
+    observation: MintMetadataObservation,
+    options?: { force?: boolean },
+  ): Promise<MintMetadataApplyResult>;
+  /**
+   * The given keyset IDs that committed metadata explicitly marks inactive. A keyset without a
+   * stored record is not reported: missing metadata is not evidence of retirement.
+   */
+  findInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<string[]>;
 }
 
 /** Cache persistence shared by owning transactions; remote metadata cannot change mint trust. */
@@ -66,10 +74,27 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
     }
   }
 
-  async applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult> {
+  async findInactiveKeysets(mintUrl: string, keysetIds: readonly string[]): Promise<string[]> {
+    const inactive: string[] = [];
+    for (const id of new Set(keysetIds)) {
+      if ((await this.keysets.getKeysetById(mintUrl, id))?.active === false) inactive.push(id);
+    }
+    return inactive;
+  }
+
+  async applyObservation(
+    observation: MintMetadataObservation,
+    options?: { force?: boolean },
+  ): Promise<MintMetadataApplyResult> {
     const current = await this.mints.findMintByUrl(observation.mintUrl);
-    // Request timestamps have second precision, so keep the first commit on ties.
-    if (current && current.updatedAt >= observation.observedAt) {
+    // Request timestamps have second precision, so keep the first commit on ties unless the
+    // caller forced a refresh (for example, after a keyset rejection invalidated the cache).
+    if (
+      current &&
+      (options?.force
+        ? current.updatedAt > observation.observedAt
+        : current.updatedAt >= observation.observedAt)
+    ) {
       return {
         applied: false,
         metadata: {

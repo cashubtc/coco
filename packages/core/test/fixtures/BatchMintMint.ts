@@ -78,9 +78,14 @@ export type MintRejection = { code: number; detail?: string };
  * script its rejection.
  */
 export class FakeBatchMint {
-  readonly keysets = ['sat', 'usd'].map((unit) => {
+  readonly keysets: Array<{
+    unit: string;
+    keys: ReturnType<typeof createNewMintKeys>;
+    active: boolean;
+    feePpk?: number;
+  }> = ['sat', 'usd'].map((unit) => {
     const keys = createNewMintKeys(10, keysetSeed(unit), { unit });
-    return { unit, keys };
+    return { unit, keys, active: true };
   });
   readonly quotes = new Map<string, FakeMintQuote>();
   readonly signed = new Map<string, { id: string; amount: number; C_: string }>();
@@ -111,6 +116,10 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** Rejections for the next restore requests, in order. */
+  readonly restoreRejections: MintRejection[] = [];
+  /** Rejections for the next proof-state check requests, in order. */
+  readonly checkstateRejections: MintRejection[] = [];
   /** Further `/v1/keysets` entries the mint advertises without serving keys for them. */
   readonly advertisedKeysets: Array<{
     id: string;
@@ -137,7 +146,15 @@ export class FakeBatchMint {
   }
 
   keysetId(unit = 'sat'): string {
-    return this.keysets.find((keyset) => keyset.unit === unit)!.keys.keysetId;
+    return this.keysets.find((keyset) => keyset.unit === unit && keyset.active)!.keys.keysetId;
+  }
+
+  rotateSatKeyset(): void {
+    this.keysets.find((keyset) => keyset.unit === 'sat' && keyset.active)!.active = false;
+    const keys = createNewMintKeys(10, new Uint8Array(32).fill(this.keysets.length), {
+      unit: 'sat',
+    });
+    this.keysets.push({ unit: 'sat', keys, active: true });
   }
 
   addQuote(
@@ -195,11 +212,11 @@ export class FakeBatchMint {
     if (path === '/v1/keysets')
       return json({
         keysets: [
-          ...this.keysets.map(({ unit, keys }) => ({
+          ...this.keysets.map(({ unit, keys, active, feePpk }) => ({
             id: keys.keysetId,
             unit,
-            active: true,
-            input_fee_ppk: 0,
+            active,
+            input_fee_ppk: feePpk ?? 0,
           })),
           ...this.advertisedKeysets,
         ],
@@ -242,6 +259,8 @@ export class FakeBatchMint {
     if (path === '/v1/swap') {
       const rejection = this.swapRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
+      if (this.hasInactiveOutput(body.outputs as WireOutput[]))
+        return error(12002, 'Keyset is inactive');
       const signatures = this.sign(body.outputs as WireOutput[]);
       for (const Y of computeYHexForSecrets(
         (body.inputs as Array<{ secret: string }>).map(({ secret }) => secret),
@@ -264,6 +283,8 @@ export class FakeBatchMint {
     if (mintMatch) {
       const rejection = this.mintRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
+      if (this.hasInactiveOutput(body.outputs as WireOutput[]))
+        return error(12002, 'Keyset is inactive');
       const result = this.issue(mintMatch[1] as Method, {
         quotes: [body.quote],
         // Reusable quotes mint the outputs' total, as NUT-04 requests carry no amount for them.
@@ -280,6 +301,8 @@ export class FakeBatchMint {
       return 'code' in result ? error(result.code, result.detail) : json(result);
     }
     if (path === '/v1/restore') {
+      const rejection = this.restoreRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       if (this.restoreBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
       let outputs = (body.outputs as WireOutput[]).filter((output) => this.signed.has(output.B_));
       if (this.restoreBehavior === 'none') outputs = [];
@@ -291,6 +314,8 @@ export class FakeBatchMint {
       return json(this.restoreResponse ? this.restoreResponse(response) : response);
     }
     if (path === '/v1/checkstate') {
+      const rejection = this.checkstateRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       return json({
         states: (body.Ys as string[]).map((Y) => ({
           Y,
@@ -334,6 +359,12 @@ export class FakeBatchMint {
     if (behavior === 'issue-then-drop') throw new TypeError('connection reset');
     if (behavior === 'short') result.signatures.pop();
     return json(result);
+  }
+
+  private hasInactiveOutput(outputs: WireOutput[]): boolean {
+    return outputs.some((output) =>
+      this.keysets.some((keyset) => keyset.keys.keysetId === output.id && !keyset.active),
+    );
   }
 
   /** Validate the complete request first, then issue atomically. */

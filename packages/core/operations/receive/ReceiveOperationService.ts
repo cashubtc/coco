@@ -13,12 +13,13 @@ import type { P2pkSigner } from '@core/keypairs/P2pkSigner.ts';
 import type { Logger } from '@core/logging/Logger.ts';
 import {
   MintOperationError,
+  OutputKeysetInactiveError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
   UnknownMintError,
 } from '@core/models/Error.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import { assertSubmittableOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import { prepareProofsForReceiving } from '@core/proofs/ProofPreparation.ts';
 import type { MintService } from '@core/services/MintService.ts';
 import { decodeTokenWithKeysets } from '@core/tokens/TokenDecoding.ts';
@@ -181,7 +182,15 @@ export class ReceiveOperationService {
   }
 
   async receive(token: Token | string): Promise<void> {
-    await this.execute(await this.prepare(await this.init(token)));
+    const prepared = await this.prepare(await this.init(token));
+    try {
+      await this.execute(prepared);
+    } catch (error) {
+      if (error instanceof OutputKeysetInactiveError) {
+        await this.rollback(prepared.id, error.message).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   async execute(operationOrId: ReceiveOperation | string): Promise<FinalizedReceiveOperation> {
@@ -195,7 +204,19 @@ export class ReceiveOperationService {
           `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
         );
       // Metadata loading can fail without turning a never-submitted operation into executing.
-      const remote = await this.openRemote(current);
+      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(
+        current.mintUrl,
+        (publish) => publications.push(publish),
+      );
+      assertSubmittableOutputKeysets(
+        'receive',
+        id,
+        current.mintUrl,
+        metadata.keysets,
+        current.unit,
+        current.outputData,
+      );
+      const remote = this.deps.remote.open(metadata, current.unit);
       const executingInput = {
         operationId: id,
         updatedAt: Date.now(),

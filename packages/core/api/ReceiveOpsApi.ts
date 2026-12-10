@@ -62,6 +62,10 @@ export class ReceiveOpsApi {
    *
    * Accepts either a prepared operation object or its ID. The latest operation
    * state is always reloaded before execution.
+   *
+   * A Receive whose saved outputs use a keyset that stored mint metadata marks inactive is
+   * refused before submission with `OutputKeysetInactiveError`, leaving the operation `prepared`
+   * and cancellable. Cancel it and prepare a new Receive to claim the token on an active keyset.
    */
   async execute(operationOrId: ReceiveOperation | string): Promise<FinalizedReceiveOperation> {
     const operation = await this.resolveOperation(operationOrId);

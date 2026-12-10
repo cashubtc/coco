@@ -51,7 +51,7 @@ import {
   prepareMelt,
   releaseMeltAfterNonPayment,
 } from './MeltTransitions.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import { assertSubmittableOutputKeysets, createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 type MeltOperationQueries = Pick<
@@ -178,9 +178,10 @@ export class MeltOperationService {
     operationId: string,
     options: { feeIndex?: number },
   ): Promise<PreparedMeltOperation> {
+    // Refresh metadata outside the mint lock so mint:updated listeners never deadlock on it.
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
     const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
     try {
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
       const activeKeys = createKeyChain(quote.mintUrl, quote.unit, metadata.keysets)
         .getCheapestKeyset()
         .toMintKeys();
@@ -251,6 +252,16 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
+      assertSubmittableOutputKeysets(
+        'melt',
+        operationId,
+        current.mintUrl,
+        metadata.keysets,
+        current.unit,
+        current.changeOutputData,
+        current.swapOutputData,
+      );
       const authorizationNow = Date.now();
       const authorization = await this.runChecked(
         operationId,

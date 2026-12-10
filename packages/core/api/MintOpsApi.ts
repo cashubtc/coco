@@ -75,6 +75,10 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Executes or resumes a mint operation and returns its latest persisted state.
    *
+   * A pending standalone Mint whose saved output keyset is confirmed inactive—or whose initial
+   * submission is rejected with a definitive keyset error (NUT-00 12001–12003)—transitions to
+   * `failed`, releasing the quote so a fresh Mint Operation can claim it on an active keyset.
+   * Once execution has been submitted ambiguously, recovery retains the exact committed request.
    * Concurrent calls join active local execution, while terminal outcomes are returned as-is.
    */
   async execute(operationOrId: MintOperation | string): Promise<MintOperation> {

@@ -14,6 +14,7 @@ import {
   type PendingOrLaterOperation,
 } from '@core/operations/mint/MintOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -73,7 +74,10 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
         method: input.method,
         quoteId: quote.quoteId,
       });
-      const sibling = facts.standaloneOperations.find((op) => op.id !== input.operationId);
+      // A failed Mint Operation provably issued nothing, so it leaves the quote claimable.
+      const sibling = facts.standaloneOperations.find(
+        (op) => op.id !== input.operationId && op.state !== 'failed',
+      );
       if (sibling)
         throw new Error(
           `Mint quote ${quote.quoteId} is already tracked by operation ${sibling.id} in state ${sibling.state}`,
@@ -125,7 +129,12 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
   },
 );
 
-/** Ordinary issuance still requires current trust before reserving paid quote value. */
+/**
+ * Ordinary issuance requires current trust before reserving paid quote value. If committed mint
+ * metadata explicitly marks the saved output keyset inactive while the quote is still claimable,
+ * fail the pending operation so a fresh operation can claim the quote on an active keyset. When
+ * the quote already reports full issuance, advance to restore-only executing with outputs intact.
+ */
 export const beginMintExecution = defineTransition<
   BeginMintExecutionInput,
   BeginMintExecutionResult
@@ -133,7 +142,33 @@ export const beginMintExecution = defineTransition<
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  return tx.perform(reserveMintQuoteForExecution, input);
+  const quoteStatus = await getMintQuoteReservationStatus(tx, operation);
+  if (quoteStatus === 'waiting') return { operation, changed: false };
+  assertMintOutputPlan(operation);
+  const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+    operation.mintUrl,
+    getOutputKeysetIds(operation.outputData),
+  );
+  if (inactiveKeysetIds.length > 0) {
+    if (quoteStatus === 'claimable') {
+      return tx.perform(failMint, {
+        operationId: operation.id,
+        expectedState: 'pending',
+        failure: {
+          reason: `Output keyset ${inactiveKeysetIds.join(', ')} is inactive`,
+          code: 'output_keyset_inactive',
+          retryable: true,
+          observedAt: input.now,
+        },
+        now: input.now,
+      });
+    }
+    // Never fail an already-issued quote: advance to executing with its saved outputs intact so
+    // recovery can restore them without submitting a new issuance on the retired keyset.
+    const started = await markMintExecuting(tx, operation, input.now);
+    return { ...started, restoreOnly: true };
+  }
+  return markMintExecuting(tx, operation, input.now);
 });
 
 /**
@@ -147,6 +182,31 @@ export const reserveMintQuoteForExecution = defineTransition<
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
+  if ((await getMintQuoteReservationStatus(tx, operation)) === 'waiting')
+    return { operation, changed: false };
+  assertMintOutputPlan(operation);
+  return markMintExecuting(tx, operation, input.now);
+});
+
+async function markMintExecuting(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+  now: number,
+): Promise<BeginMintExecutionResult> {
+  const executing: ExecutingMintOperation = {
+    ...operation,
+    state: 'executing',
+    updatedAt: now,
+    error: undefined,
+  };
+  await tx.mintOperations.update(executing);
+  return { operation: executing, changed: true };
+}
+
+async function getMintQuoteReservationStatus(
+  tx: CoreTransaction,
+  operation: PendingMintOperation,
+): Promise<'waiting' | 'claimable' | 'complete'> {
   const quote = await tx.mintQuotes.getMintQuote(
     operation.mintUrl,
     operation.method,
@@ -159,18 +219,9 @@ export const reserveMintQuoteForExecution = defineTransition<
   const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, operation.amount));
   if (assessment.status === 'invalid')
     throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
-  if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting')
-    return { operation, changed: false };
-  assertMintOutputPlan(operation);
-  const executing: ExecutingMintOperation = {
-    ...operation,
-    state: 'executing',
-    updatedAt: input.now,
-    error: undefined,
-  };
-  await tx.mintOperations.update(executing);
-  return { operation: executing, changed: true };
-});
+  if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting') return 'waiting';
+  return assessment.status;
+}
 
 /** Exact output proofs and finalized issuance commit together. Remote accounting is not fabricated. */
 export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintResult>(

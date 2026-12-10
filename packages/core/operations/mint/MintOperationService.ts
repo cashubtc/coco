@@ -12,14 +12,16 @@ import type {
   PendingOrLaterOperation,
 } from './MintOperation';
 import { getOutputProofSecrets, hasPendingData, isTerminalOperation } from './MintOperation';
-import type { MintMethod, PendingMintCheckResult } from './MintMethodHandler';
+import type { MintExecutionResult, MintMethod, PendingMintCheckResult } from './MintMethodHandler';
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
+import type { DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
 import { generateSubId, normalizeMintUrl } from '../../utils';
 import {
+  MintOperationError,
   OperationInProgressError,
   ProofValidationError,
   UnknownMintError,
@@ -47,8 +49,19 @@ import {
   deferMintRecovery,
 } from './MintTransitions.ts';
 import type { PrepareMintResult } from './MintTransitionTypes.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import {
+  assertActiveOutputKeysets,
+  createKeyChain,
+  findInactiveKeysetIds,
+  getOutputKeysetIds,
+} from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
+
+/**
+ * NUT-00 keyset errors that prove an initial mint submission issued nothing (ADR-0018):
+ * 12001 unknown keyset, 12002 keyset inactive, 12003 keyset unit mismatch.
+ */
+const DEFINITIVE_INITIAL_KEYSET_REJECTION_CODES = new Set([12001, 12002, 12003]);
 
 export interface ClaimMintQuoteOptions {
   autoClaimRemaining?: boolean;
@@ -153,23 +166,40 @@ export class MintOperationService {
     return this.recoveryLock !== null;
   }
 
-  async prepare(quoteRef: MintQuoteRef, requestedAmount: Amount): Promise<PendingMintOperation> {
+  async prepare(
+    quoteRef: MintQuoteRef,
+    requestedAmount: Amount,
+    deferMetadata?: DeferPublication,
+  ): Promise<PendingMintOperation> {
     await this.assertCanResolve(quoteRef);
     const quote = await this.dependencies.quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
-    // Serializes same-mint preparation, including the metadata refresh. Not required for correctness.
-    const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
-    let result: PrepareMintResult;
-    try {
-      const amount = Amount.from(requestedAmount);
-      const handler = this.dependencies.handlerProvider.get(quote.method);
-      await handler.validateQuoteForPrepare?.(quote as any);
+    const amount = Amount.from(requestedAmount);
+    const handler = this.dependencies.handlerProvider.get(quote.method);
+    await handler.validateQuoteForPrepare?.(quote as any);
+    // Refresh metadata outside the mint lock so mint:updated listeners never deadlock on it.
+    if (deferMetadata) {
+      await this.dependencies.mintService.assertMethodUnitSupported(
+        quote.mintUrl,
+        4,
+        quote.method,
+        quote.method === 'onchain' ? quote.unit : { amount, unit: quote.unit },
+        deferMetadata,
+      );
+    } else {
       await this.dependencies.mintService.assertMethodUnitSupported(
         quote.mintUrl,
         4,
         quote.method,
         quote.method === 'onchain' ? quote.unit : { amount, unit: quote.unit },
       );
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
+    }
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+      quote.mintUrl,
+      deferMetadata,
+    );
+    const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
+    let result: PrepareMintResult;
+    try {
       const activeKeys = createKeyChain(quote.mintUrl, quote.unit, metadata.keysets)
         .getCheapestKeyset()
         .toMintKeys();
@@ -258,8 +288,14 @@ export class MintOperationService {
     }
   }
 
-  private async executeReadyOperation(operationId: string): Promise<MintOperation> {
+  private async executeReadyOperation(
+    operationId: string,
+    deferMetadata?: DeferPublication,
+  ): Promise<MintOperation> {
     const releaseLock = await this.acquireOperationLockAfterWait(operationId);
+    const metadataPublications: Array<() => Promise<void>> = [];
+    const defer: DeferPublication =
+      deferMetadata ?? ((publish) => metadataPublications.push(publish));
     try {
       const operation = await this.dependencies.mintOperationQueries.getById(operationId);
       if (operation && isTerminalOperation(operation)) {
@@ -276,10 +312,36 @@ export class MintOperationService {
         throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);
       }
 
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+        operation.mintUrl,
+        defer,
+      );
+      if (
+        findInactiveKeysetIds(metadata.keysets, getOutputKeysetIds(operation.outputData)).length ===
+        0
+      ) {
+        assertActiveOutputKeysets(
+          operation.mintUrl,
+          metadata.keysets,
+          operation.unit,
+          operation.outputData,
+        );
+      }
+
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
         tx.perform(beginMintExecution, { operationId, now }),
       );
+      if (authorization.operation.state === 'failed') {
+        if (authorization.changed) {
+          await this.publishCommittedEvent('mint-op:failed', {
+            mintUrl: authorization.operation.mintUrl,
+            operationId: authorization.operation.id,
+            operation: authorization.operation,
+          });
+        }
+        return authorization.operation;
+      }
       if (!authorization.changed || authorization.operation.state !== 'executing')
         return authorization.operation;
       const executing = authorization.operation;
@@ -290,19 +352,43 @@ export class MintOperationService {
         operation: executing,
       });
 
-      try {
-        const handler = this.dependencies.handlerProvider.get(executing.method);
-        const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-          executing.mintUrl,
-          executing.unit,
-        );
-        const result = await handler.execute({
-          mintAdapter: this.dependencies.mintAdapter,
-          logger: this.dependencies.logger,
-          operation: executing as any,
-          wallet,
-        });
+      let result: MintExecutionResult;
+      if (authorization.restoreOnly) {
+        result = { status: 'ALREADY_ISSUED' };
+      } else {
+        // Only a definitive keyset rejection of the initial mint request proves non-issuance
+        // (ADR-0018); errors during post-issuance Restore must keep the operation recoverable.
+        try {
+          const handler = this.dependencies.handlerProvider.get(executing.method);
+          const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+            executing.mintUrl,
+            executing.unit,
+            defer,
+          );
+          result = await handler.execute({
+            mintAdapter: this.dependencies.mintAdapter,
+            logger: this.dependencies.logger,
+            operation: executing as any,
+            wallet,
+          });
+        } catch (e) {
+          if (
+            e instanceof MintOperationError &&
+            DEFINITIVE_INITIAL_KEYSET_REJECTION_CODES.has(e.code)
+          ) {
+            return await this.failOperation(executing, e.message, {
+              code: String(e.code),
+              retryable: true,
+            });
+          }
+          await this.tryRecoverExecutingOperation(executing);
+          const current = await this.dependencies.mintOperationQueries.getById(operationId);
+          if (current && isTerminalOperation(current)) return current;
+          throw e;
+        }
+      }
 
+      try {
         switch (result.status) {
           case 'ISSUED':
             return await this.finalizeIssuedOperation(executing, result.proofs);
@@ -313,6 +399,10 @@ export class MintOperationService {
             );
           case 'FAILED':
             throw new Error(result.error ?? 'Mint execution failed');
+          default: {
+            const exhaustive: never = result;
+            throw new Error(`Unexpected mint execution result: ${String(exhaustive)}`);
+          }
         }
       } catch (e) {
         await this.tryRecoverExecutingOperation(executing);
@@ -326,6 +416,7 @@ export class MintOperationService {
       }
     } finally {
       releaseLock();
+      for (const publish of metadataPublications) await publish();
     }
   }
 
@@ -609,6 +700,8 @@ export class MintOperationService {
     const releaseQuoteLock = await this.mintScopedLock.acquire(
       mintQuoteLockKey({ mintUrl, method, quoteId }),
     );
+    const metadataPublications: Array<() => Promise<void>> = [];
+    const deferMetadata: DeferPublication = (publish) => metadataPublications.push(publish);
     try {
       const quote = await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
       if (!quote) {
@@ -624,7 +717,7 @@ export class MintOperationService {
         const completed: MintOperation[] = [];
         for (const operation of siblings) {
           if (operation.state === 'pending') {
-            completed.push(await this.executeReadyOperation(operation.id));
+            completed.push(await this.executeReadyOperation(operation.id, deferMetadata));
           }
         }
         return completed;
@@ -651,11 +744,18 @@ export class MintOperationService {
       }
 
       const claimed: MintOperation[] = [];
+      let committedAmount = Amount.zero();
       for (const operation of selected) {
-        claimed.push(await this.executeReadyOperation(operation.id));
+        const executed = await this.executeReadyOperation(operation.id, deferMetadata);
+        claimed.push(executed);
+        // A failed operation provably issued nothing and released its quote value, so remaining
+        // auto-claim can immediately prepare and execute a replacement on the active keyset.
+        if (executed.state !== 'failed') {
+          committedAmount = committedAmount.add(operation.amount);
+        }
       }
 
-      const remaining = claimable.subtract(selectedAmount);
+      const remaining = claimable.subtract(committedAmount);
       if (autoClaimRemaining && !remaining.isZero()) {
         const refreshedQuote =
           (await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId)) ?? quote;
@@ -669,8 +769,12 @@ export class MintOperationService {
             : currentAssessment.claimAmount;
 
           if (!autoClaimAmount.isZero()) {
-            const autoClaim = await this.createAutoClaimOperation(refreshedQuote, autoClaimAmount);
-            claimed.push(await this.executeReadyOperation(autoClaim.id));
+            const autoClaim = await this.createAutoClaimOperation(
+              refreshedQuote,
+              autoClaimAmount,
+              deferMetadata,
+            );
+            claimed.push(await this.executeReadyOperation(autoClaim.id, deferMetadata));
           }
         }
       }
@@ -678,6 +782,7 @@ export class MintOperationService {
       return claimed;
     } finally {
       releaseQuoteLock();
+      for (const publish of metadataPublications) await publish();
     }
   }
 
@@ -740,6 +845,8 @@ export class MintOperationService {
     initialQuote: MintQuote,
   ): Promise<MintOperation> {
     const releaseQuoteLock = await this.mintScopedLock.acquire(mintQuoteLockKey(operation));
+    const metadataPublications: Array<() => Promise<void>> = [];
+    const deferMetadata: DeferPublication = (publish) => metadataPublications.push(publish);
     try {
       const current = await this.dependencies.mintOperationQueries.getById(operation.id);
       if (!current || current.state !== 'pending') {
@@ -774,19 +881,22 @@ export class MintOperationService {
         return pending;
       }
 
-      return this.executeReadyOperation(pending.id);
+      return await this.executeReadyOperation(pending.id, deferMetadata);
     } finally {
       releaseQuoteLock();
+      for (const publish of metadataPublications) await publish();
     }
   }
 
   private async createAutoClaimOperation(
     quote: MintQuote,
     amount: Amount,
+    deferMetadata?: DeferPublication,
   ): Promise<PendingMintOperation> {
     return this.prepare(
       { mintUrl: quote.mintUrl, method: quote.method, quoteId: quote.quoteId },
       amount,
+      deferMetadata,
     );
   }
 
@@ -872,13 +982,22 @@ export class MintOperationService {
     return result.operation;
   }
 
-  private async failOperation(op: ExecutingMintOperation, error: string): Promise<void> {
+  private async failOperation(
+    op: ExecutingMintOperation,
+    error: string,
+    options?: { code?: string; retryable?: boolean },
+  ): Promise<MintOperation> {
     const now = Date.now();
     const result = await this.runChecked(op.id, (tx) =>
       tx.perform(failMint, {
         operationId: op.id,
         expectedState: 'executing',
-        failure: { reason: error, observedAt: now },
+        failure: {
+          reason: error,
+          ...(options?.code ? { code: options.code } : {}),
+          ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
+          observedAt: now,
+        },
         now,
       }),
     );
@@ -888,6 +1007,7 @@ export class MintOperationService {
         operationId: op.id,
         operation: result.operation,
       });
+    return result.operation;
   }
 
   private async deferRecovery(op: ExecutingMintOperation, error?: string): Promise<void> {
