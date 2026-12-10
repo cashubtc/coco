@@ -6,6 +6,8 @@ import {
   PaymentRequestTransportType,
   type NUT10Option,
   type P2PKOptions,
+  type PaymentRequestPayload,
+  type Proof,
   type Token,
 } from '@cashu/cashu-ts';
 import { PaymentRequestError } from '../models/Error';
@@ -146,6 +148,41 @@ export type {
   Transport,
 };
 
+// Exhaustive allowlist of Proof wire keys so a @cashu/cashu-ts upgrade that adds or removes
+// a Proof field fails typecheck here instead of silently diverging from the wire shape.
+const WIRE_PROOF_KEYS: Record<keyof Proof, true> = {
+  id: true,
+  amount: true,
+  secret: true,
+  C: true,
+  dleq: true,
+  p2pk_e: true,
+  witness: true,
+};
+
+function toWireProof(proof: Proof): Proof {
+  const wireProof = {} as Record<keyof Proof, unknown>;
+  for (const key of Object.keys(WIRE_PROOF_KEYS) as Array<keyof Proof>) {
+    if (proof[key] != null) {
+      wireProof[key] = proof[key];
+    }
+  }
+  return wireProof as Proof;
+}
+
+function buildHttpPaymentRequestPayload(
+  token: Token,
+  request: Pick<ResolvedPaymentRequest, 'paymentRequest' | 'unit'>,
+): PaymentRequestPayload {
+  return {
+    ...(request.paymentRequest.id != null ? { id: request.paymentRequest.id } : {}),
+    ...(token.memo != null ? { memo: token.memo } : {}),
+    mint: token.mint,
+    unit: token.unit || request.unit,
+    proofs: token.proofs.map(toWireProof),
+  };
+}
+
 export class PaymentRequestService {
   private readonly sendOperationService: SendOperationService;
   private readonly balanceQueries: BalanceQueries;
@@ -255,10 +292,11 @@ export class PaymentRequestService {
         const { operation, token } = await this.sendOperationService.execute(
           transaction.sendOperation,
         );
+        const payload = buildHttpPaymentRequestPayload(token, transaction.request);
         const response = await fetch(transaction.request.transport.url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSONInt.stringify(token),
+          body: JSONInt.stringify(payload),
         });
         this.logger?.debug('HTTP payment request completed', {
           mintUrl: transaction.sendOperation.mintUrl,
