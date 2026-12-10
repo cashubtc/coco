@@ -249,11 +249,11 @@ export class ProofStateWatcherService {
         watchable.map((target) => target.secret),
       );
       const filters = [...secretByYHex.keys()];
-      const { unsubscribe } = await this.subs.subscribe<ProofStateNotification>(
+      const subscription = await this.subs.subscribeBatch<ProofStateNotification>(
         mintUrl,
         'proof_state',
         filters,
-        (payload) =>
+        (payload, meta) =>
           this.runIfActive(async () => {
             if (payload.state !== 'SPENT') return;
             const secret = secretByYHex.get(payload.Y);
@@ -268,6 +268,7 @@ export class ProofStateWatcherService {
               ]);
               if (this.running) await this.stopWatching(key);
             } catch (err) {
+              meta?.resetDeduplication?.();
               this.logger?.warn('Failed to apply Send proof observation', {
                 operationId: target.operationId,
                 mintUrl,
@@ -282,19 +283,26 @@ export class ProofStateWatcherService {
         (target) => this.targetsByProofKey.get(toKey(mintUrl, target.secret)) === target,
       );
       if (!this.running || active.length === 0) {
-        await unsubscribe();
+        await subscription.unsubscribe();
         return;
       }
-      let unsubscribing: Promise<void> | undefined;
-      const remaining = new Set(active.map((target) => yHexBySecret.get(target.secret)!));
-      const unsubscribeOnce = () => (unsubscribing ??= unsubscribe());
+      // Install cleanup handles synchronously before yielding to stale-filter removal so
+      // concurrent finalization/untrust calls during those awaits find and release them.
+      const activeYs = new Set<string>();
       for (const target of active) {
         const key = toKey(mintUrl, target.secret);
         const y = yHexBySecret.get(target.secret)!;
-        this.unsubscribeByKey.set(key, async () => {
-          remaining.delete(y);
-          if (remaining.size === 0) await unsubscribeOnce();
-        });
+        activeYs.add(y);
+        this.unsubscribeByKey.set(key, () => subscription.removeFilter(y));
+      }
+      for (const y of filters) {
+        if (!activeYs.has(y)) await subscription.removeFilter(y);
+      }
+      for (const target of active) {
+        const key = toKey(mintUrl, target.secret);
+        if (!this.running || this.targetsByProofKey.get(key) !== target) {
+          await this.stopWatching(key);
+        }
       }
     } finally {
       for (const target of watchable) {

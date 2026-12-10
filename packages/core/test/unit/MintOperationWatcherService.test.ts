@@ -190,7 +190,24 @@ describe('MintOperationWatcherService', () => {
     options?: MintOperationWatcherOptions;
   } = {}): MintOperationWatcherService =>
     new MintOperationWatcherService(
-      subscribe,
+      {
+        subscribeBatch: async (url, kind, filters, next) => {
+          const remaining = new Set(filters);
+          const sub = await subscribe(url, kind, remaining, next);
+          let stopping: Promise<void> | undefined;
+          return {
+            subId: sub.subId,
+            unsubscribe: sub.unsubscribe,
+            removeFilter: async (filter: string) => {
+              remaining.delete(filter);
+              if (remaining.size === 0) {
+                stopping ??= Promise.resolve().then(() => sub.unsubscribe());
+                await stopping;
+              }
+            },
+          };
+        },
+      },
       mintService,
       mintOperations,
       quoteLifecycle,
@@ -1367,7 +1384,17 @@ describe('MintOperationWatcherService', () => {
     const logger = new NullLogger();
     logger.error = error;
     const watcher = new MintOperationWatcherService(
-      subscribe,
+      {
+        subscribeBatch: async (url, kind, filters, next) => {
+          const remaining = new Set(filters);
+          const sub = await subscribe(url, kind, remaining, next);
+          return {
+            subId: sub.subId,
+            unsubscribe: sub.unsubscribe,
+            removeFilter: async () => {},
+          };
+        },
+      },
       { isTrustedMint: mock(async () => true) } as unknown as MintService,
       { getPendingOperations: mock(async () => []) } as unknown as MintOperationService,
       makeQuoteLifecycle(),
@@ -1386,6 +1413,48 @@ describe('MintOperationWatcherService', () => {
 
     expect(error).toHaveBeenCalledTimes(1);
     expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  it('skips redundant persistence when polling already persisted the quote, while still retiring complete quotes', async () => {
+    const completeQuote: MintQuote<'bolt11'> = {
+      ...makeBolt11Quote(),
+      state: 'ISSUED',
+      amountPaid: Amount.from(10),
+      amountIssued: Amount.from(10),
+    };
+    const recordWatchedMintQuoteSnapshot = mock(async () => completeQuote);
+    const watcher = makeWatcher({
+      quoteLifecycle: makeQuoteLifecycle({ recordWatchedMintQuoteSnapshot }),
+    });
+    await watcher.start();
+
+    await bus.emit('mint-quote:updated', {
+      mintUrl,
+      method: 'bolt11',
+      quoteId,
+      quote: makeBolt11Quote(),
+    });
+    await waitForSubscribeCalls(1);
+
+    await (callback as any)(
+      {
+        method: 'bolt11',
+        quote: quoteId,
+        request: 'lnbc1test',
+        amount: Amount.from(10),
+        unit: 'sat',
+        expiry: null,
+        state: 'ISSUED',
+        amount_paid: Amount.from(10),
+        amount_issued: Amount.from(10),
+        updated_at: null,
+      },
+      { source: 'poll', persistedQuote: completeQuote },
+    );
+
+    expect(recordWatchedMintQuoteSnapshot).not.toHaveBeenCalled();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    await watcher.stop();
   });
 
   it('acquires one subscription per quote when many pending operations share it', async () => {

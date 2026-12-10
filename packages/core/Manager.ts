@@ -49,7 +49,6 @@ import {
 import {
   SubscriptionManager,
   type WebSocketFactory,
-  PollingTransport,
   MintAdapter,
   MintRequestProvider,
   MeltBolt11Handler,
@@ -406,7 +405,7 @@ export class Manager {
     this.subscriptions = this.createSubscriptionManager(webSocketFactory, subscriptions);
     if (!watchers?.mintOperationWatcher?.disabled) {
       this.mintOperationWatcher = new MintOperationWatcherService(
-        SubscriptionManager.forMintQuoteWatcher(this.subscriptions),
+        this.subscriptions,
         this.mintService,
         this.mintOperationService,
         this.quoteLifecycle,
@@ -582,7 +581,7 @@ export class Manager {
     await this.meltQuoteWatcher?.stop();
     await this.mintOperationProcessor?.stop();
     await this.pluginHost.dispose();
-    this.subscriptions.closeAll();
+    this.subscriptions.dispose();
   }
 
   off<E extends keyof CoreEvents>(
@@ -743,35 +742,23 @@ export class Manager {
     subscriptionOptions?: CocoConfig['subscriptions'],
   ): SubscriptionManager {
     const wsLogger = this.getChildLogger('SubscriptionManager');
-    // Detect global WebSocket if available, otherwise require injected factory
+    // Detect global WebSocket if available, otherwise fall back to polling-only mode.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const hasGlobalWs = typeof (globalThis as any).WebSocket !== 'undefined';
     const defaultFactory: WebSocketFactory | undefined = hasGlobalWs
       ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (url: string) => new (globalThis as any).WebSocket(url)
       : undefined;
-    const wsFactoryToUse = webSocketFactory ?? defaultFactory;
-    const options = {
-      slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
-      fastPollingIntervalMs: subscriptionOptions?.fastPollingIntervalMs ?? 5000,
-    };
-    if (!wsFactoryToUse) {
-      // Fallback to polling transport when WS is unavailable
-      const polling = new PollingTransport(
-        this.mintAdapter,
-        { intervalMs: options.fastPollingIntervalMs },
-        wsLogger,
-        this.quoteLifecycle,
-      );
-      return new SubscriptionManager(polling, this.mintAdapter, wsLogger, options);
-    }
-    return new SubscriptionManager(
-      wsFactoryToUse,
-      this.mintAdapter,
-      wsLogger,
-      options,
-      this.quoteLifecycle,
-    );
+    return new SubscriptionManager({
+      mintAdapter: this.mintAdapter,
+      wsFactory: webSocketFactory ?? defaultFactory,
+      mintQuotePolling: this.quoteLifecycle,
+      logger: wsLogger,
+      options: {
+        slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
+        fastPollingIntervalMs: subscriptionOptions?.fastPollingIntervalMs ?? 5000,
+      },
+    });
   }
 
   private buildCoreServices(

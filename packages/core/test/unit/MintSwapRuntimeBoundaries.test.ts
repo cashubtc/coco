@@ -17,7 +17,6 @@ import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { PollingTransport } from '../../infra/PollingTransport.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { MintSwapOperation } from '../../operations/mintSwap/MintSwapOperation.ts';
@@ -168,15 +167,13 @@ describe('Mint Swap real runtime boundaries', () => {
     );
     spyOn(Manager.prototype as unknown as Runtime, 'createSubscriptionManager').mockImplementation(
       function (this: Runtime) {
-        return new SubscriptionManager(
-          new PollingTransport(
-            this.mintAdapter,
-            { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
-            undefined,
-            this.quoteLifecycle,
-          ),
-          this.mintAdapter,
-        );
+        return new SubscriptionManager({
+          mintAdapter: this.mintAdapter,
+          mintQuotePolling: this.quoteLifecycle,
+          options: {
+            fastPollingIntervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000,
+          },
+        });
       },
     );
     if (!initialize) {
@@ -925,20 +922,23 @@ describe('Mint Swap real runtime boundaries', () => {
     await manager.mint.untrustMint(fixture.parent.sourceMintUrl);
     await manager.mint.untrustMint(fixture.parent.destinationMintUrl);
     const subscriptions = manager.subscriptions as unknown as {
-      subscriptions: Map<string, { mintUrl: string; filters: string[] }>;
+      channels: Map<
+        string,
+        { subscriptions: Map<string, { mintUrl: string; filters: Set<string> }> }
+      >;
     };
-    const active = [...subscriptions.subscriptions.values()];
+    const active = [...subscriptions.channels.values()].flatMap((channel) => [
+      ...channel.subscriptions.values(),
+    ]);
     expect(
       active.some(
-        (sub) =>
-          sub.mintUrl === fixture.parent.sourceMintUrl && sub.filters.includes('source-quote'),
+        (sub) => sub.mintUrl === fixture.parent.sourceMintUrl && sub.filters.has('source-quote'),
       ),
     ).toBe(true);
     expect(
       active.some(
         (sub) =>
-          sub.mintUrl === fixture.parent.destinationMintUrl &&
-          sub.filters.includes('destination-quote'),
+          sub.mintUrl === fixture.parent.destinationMintUrl && sub.filters.has('destination-quote'),
       ),
     ).toBe(true);
     const observed = await runtime.quoteLifecycle.checkMintQuotesForPolling('bolt11', [

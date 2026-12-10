@@ -271,16 +271,20 @@ describe('SendOperationService', () => {
 
       let notifySpent!: () => Promise<void>;
       const subscriptions = {
-        subscribe: async (
+        subscribeBatch: async (
           _mintUrl: string,
           _kind: string,
-          filters: string[],
+          filters: readonly string[],
           callback: SubscriptionCallback<{ Y: string; state: 'SPENT' }>,
         ) => {
           notifySpent = async () => {
             await callback({ Y: filters[0]!, state: 'SPENT' });
           };
-          return { subId: 'event-order-sub', unsubscribe: async () => {} };
+          return {
+            subId: 'event-order-sub',
+            removeFilter: async () => {},
+            unsubscribe: async () => {},
+          };
         },
       };
       const watcher = new ProofStateWatcherService(

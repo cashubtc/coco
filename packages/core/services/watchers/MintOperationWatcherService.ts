@@ -1,6 +1,10 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
+import type {
+  SubscriptionDeliveryMeta,
+  SubscriptionManager,
+  UnsubscribeHandler,
+} from '@core/infra/SubscriptionManager.ts';
 import type { MintService } from '../MintService';
 import type {
   MintMethod,
@@ -92,7 +96,7 @@ export class MintOperationWatcherService {
   private offUntrusted?: () => void;
 
   constructor(
-    private readonly subscribe: ReturnType<typeof SubscriptionManager.forMintQuoteWatcher>,
+    private readonly subs: Pick<SubscriptionManager, 'subscribeBatch'>,
     mintService: MintService,
     mintOperations: MintOperationService,
     quoteLifecycle: QuoteLifecycle,
@@ -380,7 +384,6 @@ export class MintOperationWatcherService {
   }
 
   private async startBatch(batch: QuoteWatchRecord[]): Promise<void> {
-    let unsubscribe: UnsubscribeHandler | undefined;
     const active: QuoteWatchRecord[] = [];
     try {
       for (const record of batch) {
@@ -409,31 +412,24 @@ export class MintOperationWatcherService {
       const records = active.filter((record) => this.current(record));
       if (!records.length) return;
       const first = records[0]!;
-      const remaining = new Set(records.map((record) => record.quoteId));
-      const subscription = await this.subscribe<MintMethodQuoteSnapshot>(
+      const subscription = await this.subs.subscribeBatch<MintMethodQuoteSnapshot>(
         first.mintUrl,
         first.subscriptionKind,
-        remaining,
-        async (payload) => {
+        records.map((record) => record.quoteId),
+        async (payload, meta) => {
           const record = records.find(
             (candidate) =>
               this.current(candidate) &&
               this.getPolicy(candidate.method)?.getPayloadQuoteId(payload as never) ===
                 candidate.quoteId,
           );
-          if (record) await this.own(this.handleSubscriptionPayload(record, payload));
+          if (record) {
+            await this.own(this.handleSubscriptionPayload(record, payload, meta));
+          }
         },
       );
-      unsubscribe = subscription.unsubscribe;
-      let stopping: Promise<void> | undefined;
       for (const record of records) {
-        record.stop = async () => {
-          remaining.delete(record.quoteId);
-          if (!remaining.size) {
-            stopping ??= Promise.resolve().then(() => unsubscribe?.());
-            await stopping;
-          }
-        };
+        record.stop = () => subscription.removeFilter(record.quoteId);
       }
       for (const record of records) if (!this.current(record)) await record.stop?.();
     } catch (error) {
@@ -471,19 +467,23 @@ export class MintOperationWatcherService {
   private async handleSubscriptionPayload(
     record: QuoteWatchRecord,
     payload: MintMethodQuoteSnapshot,
+    meta?: SubscriptionDeliveryMeta,
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
-      const quote = await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
-        record.mintUrl,
-        record.method,
-        payload,
-      );
+      const quote =
+        meta?.persistedQuote ??
+        (await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
+          record.mintUrl,
+          record.method,
+          payload,
+        ));
       if (this.current(record) && assessMintQuoteClaimability(quote).status === 'complete') {
         this.interests.remove(quoteWatchKey(record), canonicalQuoteOwner);
         await this.stopWatching(toKey(record.mintUrl, record.method, record.quoteId));
       }
     } catch (error) {
+      meta?.resetDeduplication?.();
       this.logger?.error('Failed to persist mint quote update from remote update', {
         mintUrl: record.mintUrl,
         method: record.method,

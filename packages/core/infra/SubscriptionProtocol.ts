@@ -13,6 +13,20 @@ export type SubscriptionKind =
   | 'onchain_melt_quote'
   | 'proof_state';
 
+const SUPPORTED_SUBSCRIPTION_KINDS = new Set<SubscriptionKind>([
+  'bolt11_mint_quote',
+  'onchain_mint_quote',
+  'bolt12_mint_quote',
+  'bolt11_melt_quote',
+  'bolt12_melt_quote',
+  'onchain_melt_quote',
+  'proof_state',
+]);
+
+export function isSupportedSubscriptionKind(kind: unknown): kind is SubscriptionKind {
+  return typeof kind === 'string' && SUPPORTED_SUBSCRIPTION_KINDS.has(kind as SubscriptionKind);
+}
+
 const mintQuoteMethods: Partial<Record<SubscriptionKind, DefaultSupportedMintQuoteMethod>> = {
   bolt11_mint_quote: 'bolt11',
   bolt12_mint_quote: 'bolt12',

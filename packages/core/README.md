@@ -508,8 +508,9 @@ WebSocket and polling. For BOLT11, BOLT12 and on-chain quotes, `amount_paid`, `a
 and any numeric quote `amount` are cashu-ts `Amount` values. For example, use
 `quote.amount_paid.isZero()` when migrating a BOLT12 or on-chain callback from numeric comparison.
 A complete legacy BOLT11 quote supplies its counters through its fixed amount and state.
-Repeated identical observations are suppressed. A newer `updated_at` reaches the callback even
-when accounting is unchanged.
+Repeated identical observations are suppressed across both WebSocket and polling. A newer
+`updated_at` reaches the callback even when accounting is unchanged. When the last subscription
+for a mint unsubscribes, its idle transport channel (socket and poller) closes automatically.
 
 ## Core events
 
