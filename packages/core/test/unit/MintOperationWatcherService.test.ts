@@ -11,7 +11,6 @@ import {
   MintOperationWatcherService,
   type MintOperationWatcherOptions,
 } from '../../services/watchers/MintOperationWatcherService.ts';
-import type { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { MintService } from '../../services/MintService.ts';
 import type { MintOperationService } from '../../operations/mint/MintOperationService.ts';
 import type {
@@ -166,13 +165,16 @@ describe('MintOperationWatcherService', () => {
 
   const makeQuoteLifecycle = (
     overrides: Partial<
-      Pick<QuoteLifecycle, 'getPendingMintQuotes' | 'getMintQuote' | 'recordMintQuoteSnapshot'>
+      Pick<
+        QuoteLifecycle,
+        'getPendingMintQuotes' | 'getMintQuote' | 'recordWatchedMintQuoteSnapshot'
+      >
     > = {},
   ): QuoteLifecycle =>
     ({
       getPendingMintQuotes: mock(async () => []),
       getMintQuote: mock(async () => null),
-      recordMintQuoteSnapshot: mock(async () => makeBolt11Quote()),
+      recordWatchedMintQuoteSnapshot: mock(async () => makeBolt11Quote()),
       ...overrides,
     }) as unknown as QuoteLifecycle;
 
@@ -188,7 +190,7 @@ describe('MintOperationWatcherService', () => {
     options?: MintOperationWatcherOptions;
   } = {}): MintOperationWatcherService =>
     new MintOperationWatcherService(
-      { subscribe } as unknown as SubscriptionManager,
+      subscribe,
       mintService,
       mintOperations,
       quoteLifecycle,
@@ -205,7 +207,7 @@ describe('MintOperationWatcherService', () => {
       async (
         _mintUrl: string,
         _kind: string,
-        _filters: string[],
+        _filters: ReadonlySet<string>,
         next: (payload: MintQuoteBolt11Response | MintQuoteOnchainResponse | any) => Promise<void>,
       ) => {
         callback = next;
@@ -296,7 +298,7 @@ describe('MintOperationWatcherService', () => {
     await watcher.registerInterest({ mintUrl, method: 'bolt11', quoteId, owner });
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
-    expect(subscribe.mock.calls[0]![2]).toEqual([quoteId, 'second']);
+    expect(subscribe.mock.calls[0]![2]).toEqual(new Set([quoteId, 'second']));
     await watcher.removeInterest(owner);
     expect(unsubscribe).not.toHaveBeenCalled();
     await watcher.stop();
@@ -378,13 +380,13 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt11_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'onchain_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -404,7 +406,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'onchain_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -424,7 +426,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt12_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -444,7 +446,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt12_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -464,7 +466,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'onchain_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -488,7 +490,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt11_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -508,7 +510,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'onchain_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -532,7 +534,7 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt11_mint_quote',
-      [quoteId],
+      new Set([quoteId]),
       expect.any(Function),
     );
 
@@ -544,7 +546,7 @@ describe('MintOperationWatcherService', () => {
     const observePendingOperation = mock(async () => {
       throw new Error('should not re-check');
     });
-    const recordMintQuoteSnapshot = mock(
+    const recordWatchedMintQuoteSnapshot = mock(
       async (_mintUrl: string, _method: string, quote: MintQuoteBolt11Response) => ({
         mintUrl,
         method: 'bolt11' as const,
@@ -576,7 +578,7 @@ describe('MintOperationWatcherService', () => {
         getOperation,
       } as unknown as MintOperationService,
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -609,7 +611,7 @@ describe('MintOperationWatcherService', () => {
 
     expect(getOperation).not.toHaveBeenCalled();
     expect(observePendingOperation).not.toHaveBeenCalled();
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'bolt11',
       expect.objectContaining({
@@ -626,11 +628,11 @@ describe('MintOperationWatcherService', () => {
 
   it('records expired unpaid subscription updates and keeps watching', async () => {
     const operation = makePendingOperation();
-    const recordMintQuoteSnapshot = mock(async () => makeBolt11Quote());
+    const recordWatchedMintQuoteSnapshot = mock(async () => makeBolt11Quote());
 
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -656,7 +658,7 @@ describe('MintOperationWatcherService', () => {
       state: 'UNPAID',
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'bolt11',
       expect.objectContaining({ quote: quoteId, state: 'UNPAID' }),
@@ -668,7 +670,7 @@ describe('MintOperationWatcherService', () => {
 
   it('stops on issued accounting even when the compatibility state contradicts it', async () => {
     const operation = makePendingOperation();
-    const recordMintQuoteSnapshot = mock(
+    const recordWatchedMintQuoteSnapshot = mock(
       async (_mintUrl: string, _method: string, quote: MintQuoteBolt11Response) => ({
         mintUrl,
         method: 'bolt11' as const,
@@ -696,7 +698,7 @@ describe('MintOperationWatcherService', () => {
         getOperation: mock(async () => operation),
       } as unknown as MintOperationService,
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -725,7 +727,7 @@ describe('MintOperationWatcherService', () => {
       updated_at: 21,
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'bolt11',
       expect.objectContaining({
@@ -742,12 +744,12 @@ describe('MintOperationWatcherService', () => {
 
   it('keeps watching after invalid issuance accounting', async () => {
     const operation = makePendingOperation();
-    const recordMintQuoteSnapshot = mock(async () => {
+    const recordWatchedMintQuoteSnapshot = mock(async () => {
       throw new Error('Invalid Mint Quote Accounting');
     });
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -776,7 +778,7 @@ describe('MintOperationWatcherService', () => {
       updated_at: 21,
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledTimes(1);
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledTimes(1);
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.stop();
@@ -811,11 +813,11 @@ describe('MintOperationWatcherService', () => {
 
   it('records complete onchain subscription payloads', async () => {
     const operation = makeOnchainOperation();
-    const recordMintQuoteSnapshot = mock(async () => makeOnchainQuote());
+    const recordWatchedMintQuoteSnapshot = mock(async () => makeOnchainQuote());
 
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -842,7 +844,7 @@ describe('MintOperationWatcherService', () => {
       amount_issued: Amount.zero(),
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'onchain',
       expect.objectContaining({
@@ -858,11 +860,11 @@ describe('MintOperationWatcherService', () => {
 
   it('keeps watching after a BOLT12 update with no-expiry sentinel', async () => {
     const quote = makeBolt12Quote();
-    const recordMintQuoteSnapshot = mock(async () => quote);
+    const recordWatchedMintQuoteSnapshot = mock(async () => quote);
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
         getPendingMintQuotes: mock(async () => [quote]),
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false },
     });
@@ -883,7 +885,7 @@ describe('MintOperationWatcherService', () => {
       amount_issued: Amount.zero(),
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'bolt12',
       expect.objectContaining({ quote: quoteId, expiry: 0 }),
@@ -895,11 +897,11 @@ describe('MintOperationWatcherService', () => {
 
   it('records BOLT12 accounting and keeps watching after expiry', async () => {
     const quote = makeBolt12Quote(Math.floor(Date.now() / 1000) - 1);
-    const recordMintQuoteSnapshot = mock(async () => quote);
+    const recordWatchedMintQuoteSnapshot = mock(async () => quote);
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
         getPendingMintQuotes: mock(async () => [quote]),
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false },
     });
@@ -920,7 +922,7 @@ describe('MintOperationWatcherService', () => {
       amount_issued: Amount.zero(),
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'bolt12',
       expect.objectContaining({ quote: quoteId, expiry: quote.expiry }),
@@ -932,11 +934,11 @@ describe('MintOperationWatcherService', () => {
 
   it('passes incomplete onchain payloads to canonical validation without stopping the watch', async () => {
     const operation = makeOnchainOperation();
-    const recordMintQuoteSnapshot = mock(async () => makeOnchainQuote());
+    const recordWatchedMintQuoteSnapshot = mock(async () => makeOnchainQuote());
 
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -961,7 +963,7 @@ describe('MintOperationWatcherService', () => {
       amount_paid: Amount.from(10),
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'onchain',
       expect.objectContaining({ quote: quoteId }),
@@ -973,11 +975,11 @@ describe('MintOperationWatcherService', () => {
 
   it('passes incomplete onchain payloads after expiry to canonical validation', async () => {
     const operation = makeOnchainOperation();
-    const recordMintQuoteSnapshot = mock(async () => makeOnchainQuote());
+    const recordWatchedMintQuoteSnapshot = mock(async () => makeOnchainQuote());
 
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -1001,7 +1003,7 @@ describe('MintOperationWatcherService', () => {
       expiry: Math.floor(Date.now() / 1000) - 1,
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledWith(
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledWith(
       mintUrl,
       'onchain',
       expect.objectContaining({ quote: quoteId }),
@@ -1013,11 +1015,11 @@ describe('MintOperationWatcherService', () => {
 
   it('does not stop onchain quote watching when amount_paid equals amount_issued', async () => {
     const operation = makeOnchainOperation();
-    const recordMintQuoteSnapshot = mock(async () => makeOnchainQuote());
+    const recordWatchedMintQuoteSnapshot = mock(async () => makeOnchainQuote());
 
     const watcher = makeWatcher({
       quoteLifecycle: makeQuoteLifecycle({
-        recordMintQuoteSnapshot,
+        recordWatchedMintQuoteSnapshot,
       }),
       options: { watchExistingPendingOnStart: false, watchExistingPendingQuotesOnStart: false },
     });
@@ -1044,7 +1046,7 @@ describe('MintOperationWatcherService', () => {
       amount_issued: Amount.from(10),
     });
 
-    expect(recordMintQuoteSnapshot).toHaveBeenCalledTimes(1);
+    expect(recordWatchedMintQuoteSnapshot).toHaveBeenCalledTimes(1);
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.stop();
@@ -1365,7 +1367,7 @@ describe('MintOperationWatcherService', () => {
     const logger = new NullLogger();
     logger.error = error;
     const watcher = new MintOperationWatcherService(
-      { subscribe } as unknown as SubscriptionManager,
+      subscribe,
       { isTrustedMint: mock(async () => true) } as unknown as MintService,
       { getPendingOperations: mock(async () => []) } as unknown as MintOperationService,
       makeQuoteLifecycle(),
@@ -1399,7 +1401,7 @@ describe('MintOperationWatcherService', () => {
 
     await watcher.start();
     expect(subscribe).toHaveBeenCalledTimes(1);
-    expect(subscribe.mock.calls[0]?.[2]).toEqual([quoteId]);
+    expect(subscribe.mock.calls[0]?.[2]).toEqual(new Set([quoteId]));
 
     await watcher.stop();
     expect(unsubscribe).toHaveBeenCalledTimes(subscribe.mock.calls.length);

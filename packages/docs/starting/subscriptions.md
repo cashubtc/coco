@@ -83,7 +83,7 @@ disposal starts; a disposed Coco Session cannot be restarted.
 ## Migration from pause and resume
 
 `Manager.pauseSubscriptions()` and `Manager.resumeSubscriptions()` have been removed, along with
-`SubscriptionManager.pause()` / `resume()` (also reachable through plugin `ServiceMap.subscriptions`)
+`SubscriptionManager.pause()` / `resume()`
 and the `subscriptions:paused` / `subscriptions:resumed` events. There is no deprecation shim or
 replacement lifecycle event: initiating repair does not establish readiness.
 
@@ -98,9 +98,11 @@ grace period) leaves polling and enabled background work running, subject to OS 
 `ensureSubscriptions()` never suspends them. There is no per-owner runtime toggle or global pause for transports and plugin registrations.
 Final `dispose()` ends the Coco Session, so it is not temporary suspension.
 
-Keep app-owned foreground catch-up separate and in the order your app requires. Plugin start/sync,
-explicit quote refresh or operation recovery, and `requeuePaidMintQuotes()` are not performed by
-`ensureSubscriptions()`. Its completion is not a barrier before which those tasks are synchronized.
+Keep app-owned foreground catch-up separate and in the order your app requires. Plugin start/sync
+and explicit quote refresh or operation recovery are not performed by `ensureSubscriptions()`.
+Its completion is not a barrier before which those tasks are synchronized. The removed
+`requeuePaidMintQuotes()` has no direct replacement; see
+[Mint requeue removal](../pages/watchers-processors.md#mint-requeue-removal).
 See the [fixed-owner migration](../pages/watchers-processors.md#fixed-owner-migration).
 
 The old resume path unconditionally ran standalone Mint and Batch Mint recovery. Repair deliberately
@@ -111,8 +113,8 @@ await coco.ops.mint.recovery.run();
 await coco.ops.mint.batch.recovery.run();
 ```
 
-Startup recovery in `initializeCoco()` remains unchanged. Plugins can initiate the same networking
-repair with `await ctx.services.subscriptions.ensureSubscriptions()`. Injected `RealTimeTransport`
+Startup recovery in `initializeCoco()` remains unchanged. The app owns networking
+repair and plugin synchronization. Injected `RealTimeTransport`
 implementations must replace `pause()` / `resume()` with synchronous `ensure(): void`: initiate local
 repair, preserve polling interests, fence retired callbacks, and emit `open` for each fresh connection
 so current registrations can be replayed. Replayed subscriptions must not duplicate polling tasks.

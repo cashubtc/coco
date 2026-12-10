@@ -1,22 +1,8 @@
 # Contributing to coco
 
-We want to make it easy to contribute to coco.
-
-The kinds of changes that are usually a good fit:
-
-- Bug fixes
-- Adapter improvements
-- Better tests and reproducible fixtures
-- Type safety or API ergonomics improvements
-- Documentation updates and examples
-- Performance or reliability fixes
-
-If you want to add a new public API, change protocol behavior, or introduce a new
-package, please start with an issue or design discussion first. Small fixes can go
-straight to a pull request.
-
-If you are unsure whether a change is in scope, open an issue with the problem you
-want to solve and the approach you have in mind.
+Small fixes can go straight to a pull request. Start with an issue or design discussion for new
+packages, adapters or public APIs, significant changes to existing APIs, protocol changes, and
+large refactors. If scope is unclear, describe the problem and proposed approach in an issue.
 
 ## Developing coco
 
@@ -24,18 +10,12 @@ The affected package's `package.json`, root scripts and tool configuration own c
 compiler settings and coverage requirements. If prose disagrees, follow executable configuration and
 flag or fix the prose.
 
-- Use Bun for workspace installation and scripts; use the version configured in the relevant
-  [CI workflow](.github/workflows).
+- Use Bun for workspace installation and scripts. For compatible Node and Bun versions, see the
+  relevant [CI workflow](.github/workflows).
 - Install dependencies from the repo root:
 
   ```bash
   bun install
-  ```
-
-- If you plan to run IndexedDB browser tests locally, install Playwright browsers:
-
-  ```bash
-  bun --cwd packages/indexeddb playwright install chromium
   ```
 
 - Before running Cocod commands, follow its [development setup](packages/cocod/README.md#development)
@@ -47,6 +27,7 @@ flag or fix the prose.
   repositories, and tests
 - `packages/react` - React hooks and providers for the core package
 - `packages/adapter-tests` - shared contract test helpers for storage adapters
+- `packages/sql-storage` - shared SQL repositories and schema for the SQLite adapters
 - `packages/indexeddb` - IndexedDB adapter for web environments
 - `packages/expo-sqlite` - Expo SQLite adapter for React Native and Expo apps
 - `packages/sqlite3` - `better-sqlite3` adapter for Node.js
@@ -60,7 +41,6 @@ flag or fix the prose.
 From the repository root:
 
 ```bash
-bun install
 bun run build
 bun run typecheck
 bun run docs:dev
@@ -75,8 +55,8 @@ bun run --filter='@cashu/coco-react' lint
 bun run --filter='cocod' test
 ```
 
-The plain `test` script in core and the SQL adapters also picks up `integration.test.ts`, which fails
-with `MINT_URL is not set` unless a mint is running. Use `test:integration` below for those suites.
+The plain `test` scripts in core and the SQLite adapters include mint-backed tests.
+Use the integration runner below to provision their mints.
 
 Run the smallest relevant test set for your change. If you touch shared logic,
 running `bun run build`, `bun run typecheck`, and the affected package tests is a
@@ -107,47 +87,58 @@ Run what your change can affect and leave the rest to CI, which selects workflow
 | `packages/cocod`                            | `bun run --filter='cocod' test`       |
 | Docs only                                   | Nothing                               |
 
-Every package does not mean every environment: custom-unit runs and the auth suite
-(`scripts/auth_mint/test-auth-integration.sh`) are separate.
+Custom-unit runs and the auth suite (`scripts/auth_mint/test-auth-integration.sh`) run separately.
 
-The runner executes each package's `integration.test.ts`, so import any new integration test file from
-that entry file or it will not run.
+The runner builds test dependencies and starts each mint on a free port. Run one suite invocation
+at a time per worktree because concurrent builds share output files. Separate worktrees can run in
+parallel. If a run is killed with `SIGKILL`, list its leftover containers with
+`docker ps --filter name=cdk-mint-`.
+
+To run the core entry file against two existing test mints with distinct seeds, supply both URLs:
+
+```bash
+bun run build:test:core
+MINT_URL=http://localhost:3338 MINT_URL_2=http://localhost:3339 \
+  bun test packages/core/test/integration/integration.test.ts
+```
+
+#### IndexedDB browser tests
+
+The local runner uses Chromium and starts the test mint. On Linux systems missing Chromium's
+shared libraries, add `--with-deps` to the install command.
+
+```bash
+bun --cwd packages/indexeddb playwright install chromium
+bun run test:integration indexeddb
+```
+
+To match CI on Linux, install all three browsers and their system dependencies:
+
+```bash
+bun --cwd packages/indexeddb playwright install --with-deps chromium firefox webkit
+CI=1 bun run test:integration indexeddb
+```
 
 #### Writing an integration test
 
 Choose the public API boundary and storage coverage separately. Add portable wallet behavior to
 `packages/adapter-tests/src/integration.ts` when it should run across adapters, using the harness's
 repository factory. Use a core-only suite when the intended coverage is core-specific, and explain
-that scope. Needing fresh funding or multiple Coco Sessions does not itself justify core-only
-placement. `packages/core/test/integration/SweepIntegration.test.ts` is a reference for funding and
-session lifecycle, not a rule for where to put a new test.
+that scope. Tests that need fresh funding or multiple Coco Sessions can use the shared harness.
 
-- Read `MINT_URL` from the environment and go through `initializeCoco`, `ops.*`, `wallet` and
-  `history` rather than services.
-- Fund the wallet with a real mint operation (see `fund` in `SweepIntegration.test.ts` or `mintAmount` in
-  `integration.ts`) and assert balances, operation states and history.
+- Use the harness's mint URL and custom unit for portable tests. Standalone suites read
+  `MINT_URL` and `CUSTOM_UNIT` (in the browser, `import.meta.env.VITE_MINT_URL` and
+  `import.meta.env.VITE_CUSTOM_UNIT`). Exercise `initializeCoco`, `ops.*`, `wallet` and `history`.
+- Fund the wallet with a real mint operation (see `mintAmount` in the shared harness). Assert
+  balances, operation states and history, using the selected unit for amounts and fees.
 - Disable the watchers and processors in the `initializeCoco` config unless the test is about them, and
   `dispose()` every Manager in `afterEach`.
 - Create a fresh seed per test. Tests share one mint, so do not depend on its prior state.
-- Respect `CUSTOM_UNIT` when amounts or fees are asserted, as `SweepIntegration.test.ts` does.
-- Before you open the PR, use the selection table above to choose the applicable package suites. Run
-  `bun run test:integration <package> -t '<your test name>'` for each selected package and confirm the
-  intended tests execute with a nonzero pass count. A file that `integration.test.ts` does not import
-  is silently skipped.
-
-The `indexeddb` tests also need Playwright browsers. The runner stops and prints the install command
-if they are missing, rather than installing them for you.
-
-Each run builds the packages, starts its own mint container on a free port, and removes only that
-container when it exits, so separate worktrees can run at the same time. Run one at a time per
-worktree, because concurrent runs in one checkout overwrite each other's builds. A run killed with
-`SIGKILL` leaves its container behind; `docker ps --filter name=cdk-mint-` lists them.
-
-To use a mint you already started, skip the script:
-
-```bash
-MINT_URL=http://localhost:3338 bun test packages/core/test/integration/integration.test.ts
-```
+- For core and the SQLite adapters, import new integration suites from the package's
+  `integration.test.ts`. The runner selects that file explicitly. IndexedDB's
+  [Vitest configuration](packages/indexeddb/vitest.config.ts) discovers `src/test/**/*.test.ts`.
+- Run `bun run test:integration <package> -t '<your test name>'` for each applicable package in
+  the table above and confirm the intended test runs and passes.
 
 ### Running a single test
 
@@ -156,26 +147,6 @@ bun run --filter='@cashu/coco-core' test -- test/unit/Manager.test.ts
 bun run --filter='@cashu/coco-core' test -- -t "initializeCoco" test/unit/Manager.test.ts
 bun run test:integration sqlite3 -t 'melt quote'
 ```
-
-## Workflow expectations
-
-### Start small and stay focused
-
-- Keep pull requests narrow and easy to review
-- Prefer one logical change per PR
-- Update docs when public behavior changes
-- Do not edit generated `dist/` output
-
-### Issue first for larger changes
-
-Please open an issue before spending time on:
-
-- new packages or adapters
-- significant public API changes
-- protocol behavior changes
-- large refactors
-
-This helps us agree on direction before implementation.
 
 ## Security fixes
 
@@ -212,19 +183,12 @@ expectations may lead to contribution restrictions.
 
 ## Pull request expectations
 
-- Explain the problem and why your change is the right fix
-- Include the verification steps you ran
-- Keep descriptions short and concrete
-- Fill in the Tests section of the PR template: name the integration tests you added and justify each
-  unit test
+- Keep each PR to one logical change and mention follow-up work separately
+- Explain the problem and fix briefly
+- Update documentation when public behavior changes and leave generated `dist/` files out of the diff
+- In the PR template's Tests section, report verification, name the integration tests you added
+  and justify each unit test
 - Add screenshots when a PR changes UI or docs visuals
-- Mention follow-up work instead of bundling unrelated fixes into the same PR
-
-If your change affects a published package, add a changeset:
-
-```bash
-bunx changeset
-```
 
 Use concise, conventional commit-style titles, and prefer adding a scope when the
 affected package or area is clear:
@@ -263,21 +227,14 @@ combines both, so integration coverage counts. Core unit and integration coverag
 other workspace packages imported by the tests. Adapter behavior can still be exercised by core
 tests; adapter coverage belongs in separate adapter reports.
 
-- Put tests under `test/unit` or `test/integration`
-- Name test files `*.test.ts`
-- Prefer Bun `mock()` for spies and doubles
-
-For browser coverage in `packages/indexeddb`, run:
-
-```bash
-CI=1 bun run --filter='@cashu/coco-indexeddb' test:browser
-```
+Use the affected package's test layout and runner. Core uses `test/unit` and `test/integration`.
+Prefer Bun `mock()` for spies and doubles in Bun tests.
 
 ## Releases and versioning
 
 Published packages are versioned with Changesets. If your PR changes runtime
 behavior, public types, package exports, or documentation for a published package,
-you should usually include a changeset unless a maintainer tells you otherwise.
+you should usually add a changeset with `bunx changeset` unless a maintainer tells you otherwise.
 
 The Changesets v3 CLI needs Node `^22.11 || ^24 || >=26`, including when invoked
 with `bunx`. See [release prerequisites](RELEASING.md#prerequisites) for publishing
@@ -292,14 +249,3 @@ with each contract change.
 Stable and prerelease npm publishes validate and publish the tagged commit.
 Package versions and changelogs must be committed before the GitHub Release is
 published. See `RELEASING.md` for the maintainer release checklist.
-
-## Good contributions
-
-The fastest way to get a PR reviewed is to keep it easy to understand:
-
-- describe the user-visible problem
-- keep the implementation straightforward
-- show how you verified the change
-- avoid unrelated cleanup in the same PR
-
-Thanks for contributing.

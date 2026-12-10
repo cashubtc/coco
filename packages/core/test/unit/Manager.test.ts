@@ -11,7 +11,6 @@ import { describe, it, beforeEach, afterEach, expect, mock } from 'bun:test';
 import { CocoInitializationError, initializeCoco, type CocoConfig, Manager } from '../../Manager';
 import { PaymentRequestsApi } from '../../api/PaymentRequestsApi';
 import { QuoteApi } from '../../api/QuoteApi';
-import type { WalletBalancesApi } from '../../api/WalletBalancesApi';
 import type { CoreEvents } from '../../events/types';
 import type { Mint } from '../../models/Mint';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote';
@@ -21,8 +20,7 @@ import type { PendingMintOperation } from '../../operations/mint';
 import { MemoryRepositories } from '../../repositories/memory';
 import { NullLogger } from '../../logging';
 import type { FinalizedReceiveOperation } from '../../operations/receive/ReceiveOperation';
-import type { Plugin } from '../../plugin';
-import type { WalletService } from '../../services';
+import type { Plugin, PluginContext } from '../../plugin';
 import type { CoreProof, MintInfo } from '../../types';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
@@ -39,10 +37,18 @@ const retiredControls = [
   'disableMeltSettlementProcessor',
   'enableMintSwapOperationProcessor',
   'disableMintSwapOperationProcessor',
+  'requeuePaidMintQuotes',
 ] as const;
 type AssertNever<T extends never> = T;
 type NoPublicOwnerControls = AssertNever<Extract<keyof Manager, (typeof retiredControls)[number]>>;
 type NoManualActivation = AssertNever<Extract<keyof Manager, 'initPlugins'>>;
+type NoMintRequeueEvent = AssertNever<Extract<keyof CoreEvents, 'mint-op:requeue'>>;
+type NoMintRequeueOptions = AssertNever<
+  Extract<
+    keyof NonNullable<NonNullable<CocoConfig['processors']>['mintOperationProcessor']>,
+    'maxRetries' | 'baseRetryDelayMs' | 'initialEnqueueDelayMs'
+  >
+>;
 
 describe('initializeCoco', () => {
   let repositories: MemoryRepositories;
@@ -79,7 +85,7 @@ describe('initializeCoco', () => {
   const usdKeysetId = deriveKeysetId(keypairs, { unit: 'usd' });
   const secondMintUrl = 'https://second-output-creator.test';
 
-  async function seedOutputCreatorMint(): Promise<void> {
+  async function seedOutputCreatorMint(trusted = true): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     for (const url of [mintUrl, secondMintUrl]) {
       await repositories.mintRepository.addNewMint({
@@ -95,7 +101,7 @@ describe('initializeCoco', () => {
             '5': { methods: [], disabled: false },
           },
         } as MintInfo,
-        trusted: true,
+        trusted,
         createdAt: now,
         updatedAt: now,
       });
@@ -167,37 +173,15 @@ describe('initializeCoco', () => {
     it('propagates a custom output data creator through initialized services', async () => {
       await seedOutputCreatorMint();
       const outputCreatorSeed = new Uint8Array(64);
-      const deterministicOutput = makeOutput('custom-deterministic');
       const creatorReceivers: OutputDataCreator[] = [];
-      const randomOutputs: OutputDataLike[] = [];
       const createDeterministicData = mock(function (
         this: OutputDataCreator,
-        ..._args: Parameters<OutputDataCreator['createDeterministicData']>
+        ...args: Parameters<OutputDataCreator['createDeterministicData']>
       ) {
         creatorReceivers.push(this);
-        return [deterministicOutput];
+        return [makeOutput('custom-deterministic', args[3].id)];
       });
-      const createRandomData = mock(function (
-        this: OutputDataCreator,
-        ...args: Parameters<OutputDataCreator['createRandomData']>
-      ) {
-        creatorReceivers.push(this);
-        const output = makeOutput(`custom-random-${args[1].id}`, args[1].id);
-        randomOutputs.push(output);
-        return [output];
-      });
-      const outputDataCreator = makeOutputDataCreator({
-        createDeterministicData,
-        createRandomData,
-      });
-      let walletService: WalletService | undefined;
-      const plugin: Plugin<['walletService']> = {
-        name: 'output-creator-acceptance',
-        required: ['walletService'],
-        onReady: ({ services }) => {
-          walletService = services.walletService;
-        },
-      };
+      const outputDataCreator = makeOutputDataCreator({ createDeterministicData });
       await saveReadyProof('output-creator-input', 2);
 
       const manager = await createManager({
@@ -205,45 +189,24 @@ describe('initializeCoco', () => {
         ...disabledRuntime,
         seedGetter: async () => outputCreatorSeed,
         outputDataCreator,
-        plugins: [plugin],
       });
       const originalCreateDeterministicData = OutputData.createDeterministicData;
-      const originalCreateRandomData = OutputData.createRandomData;
+      const originalFetch = globalThis.fetch;
+      const restores: { origin: string; keysetId: string }[] = [];
+      globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+        const [input, init] = args;
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname !== '/v1/restore') throw new Error(`Unexpected request ${url}`);
+        const { outputs } = JSON.parse(String(init?.body));
+        expect(outputs[0].B_).toBe('custom-deterministic');
+        restores.push({ origin: url.origin, keysetId: outputs[0].id });
+        return Response.json({ outputs: [], signatures: [] });
+      }, originalFetch);
       OutputData.createDeterministicData = () => {
         throw new Error('built-in deterministic creation must not be used');
       };
-      OutputData.createRandomData = () => {
-        throw new Error('built-in random creation must not be used');
-      };
-
-      const prepareRandomMint = async (url: string, unit: string, quote: string) => {
-        const wallet = await walletService!.getWallet(url, unit);
-        return wallet.prepareMint(
-          'bolt11',
-          Amount.from(1),
-          {
-            quote,
-            request: 'lnbc1test',
-            unit,
-            amount: Amount.from(1),
-            state: 'PAID',
-            amount_paid: Amount.zero(),
-            amount_issued: Amount.zero(),
-            expiry: null,
-          },
-          undefined,
-          { type: 'random' },
-        );
-      };
-
       try {
         const prepared = await manager.ops.send.prepare({ mintUrl, amount: 1 });
-        const previews = [
-          await prepareRandomMint(mintUrl, 'sat', 'quote-sat'),
-          await prepareRandomMint(mintUrl, 'usd', 'quote-usd'),
-          await prepareRandomMint(secondMintUrl, 'sat', 'quote-second-mint'),
-        ];
-
         expect(prepared.needsSwap).toBe(true);
         expect(createDeterministicData).toHaveBeenCalledTimes(2);
         const deterministicCall = createDeterministicData.mock.calls[0];
@@ -251,23 +214,17 @@ describe('initializeCoco', () => {
         expect(deterministicCall?.[1]).toEqual(new Uint8Array(64));
         expect(deterministicCall?.[2]).toBe(0);
         expect(deterministicCall?.[3]?.id).toBe(keysetId);
-        expect(randomOutputs.map((output) => output.blindedMessage.id)).toEqual([
-          keysetId,
-          usdKeysetId,
-          keysetId,
-        ]);
-        expect(previews.map((preview) => preview.outputData[0])).toEqual(randomOutputs);
-        expect(previews.map((preview) => preview.outputData[0]!.blindedMessage)).toEqual(
-          randomOutputs.map((output) => output.blindedMessage),
-        );
-        expect(createRandomData).toHaveBeenCalledTimes(3);
-        expect(creatorReceivers).toHaveLength(5);
+        await manager.wallet.restore(mintUrl);
+        await manager.wallet.restore(secondMintUrl);
+        expect(restores).toContainEqual({ origin: mintUrl, keysetId });
+        expect(restores).toContainEqual({ origin: mintUrl, keysetId: usdKeysetId });
+        expect(restores).toContainEqual({ origin: secondMintUrl, keysetId });
         for (const receiver of creatorReceivers) {
           expect(receiver).toBe(outputDataCreator);
         }
       } finally {
         OutputData.createDeterministicData = originalCreateDeterministicData;
-        OutputData.createRandomData = originalCreateRandomData;
+        globalThis.fetch = originalFetch;
         await manager.dispose();
       }
     });
@@ -343,7 +300,6 @@ describe('initializeCoco', () => {
           plugins: [
             {
               name: 'cleanup-observer',
-              required: [],
               onDispose,
             },
           ],
@@ -407,7 +363,6 @@ describe('initializeCoco', () => {
           plugins: [
             {
               name: 'failing-cleanup',
-              required: [],
               onDispose: () => {
                 throw cleanupError;
               },
@@ -455,79 +410,125 @@ describe('initializeCoco', () => {
       await manager.dispose();
     });
 
-    it('should expose the quote api to plugins', async () => {
-      let pluginQuotes: QuoteApi | undefined;
-      const plugin: Plugin<['quotes']> = {
-        name: 'quotes-plugin',
-        required: ['quotes'],
-        onReady: ({ services }) => {
-          pluginQuotes = services.quotes;
-        },
-      };
-
-      const manager = await createManager({
-        ...baseConfig,
-        plugins: [plugin],
-        watchers: {
-          mintOperationWatcher: { disabled: true },
-          proofStateWatcher: { disabled: true },
-        },
-        processors: {
-          mintOperationProcessor: { disabled: true },
-        },
-      });
-
-      expect(pluginQuotes).toBe(manager.quotes);
-      expect(pluginQuotes).toBeInstanceOf(QuoteApi);
-
-      await manager.dispose();
-    });
-
-    it('should expose read-only wallet balances to plugins', async () => {
-      let pluginBalances: WalletBalancesApi | undefined;
-      const plugin: Plugin<['balances']> = {
-        name: 'balances-plugin',
-        required: ['balances'],
-        onReady: ({ services }) => {
-          pluginBalances = services.balances;
+    it('exposes consumer APIs on PluginContext and omits excluded session surfaces', async () => {
+      let received!: PluginContext;
+      const plugin: Plugin = {
+        name: 'consumer-api-plugin',
+        onReady: (ctx) => {
+          received = ctx;
         },
       };
       await seedOutputCreatorMint();
       await saveReadyProof('plugin-balance-secret', 5);
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime, plugins: [plugin] });
 
-      const manager = await initializeCoco({
-        ...baseConfig,
-        ...disabledRuntime,
-        plugins: [plugin],
-      });
+      expect(Object.keys(received).sort()).toEqual([
+        'history',
+        'mint',
+        'off',
+        'on',
+        'once',
+        'ops',
+        'paymentRequests',
+        'quotes',
+        'registerExtension',
+        'registerIncomingPaymentTransport',
+        'wallet',
+      ]);
+      for (const excluded of [
+        'services',
+        'keyring',
+        'auth',
+        'dispose',
+        'use',
+        'ext',
+        'subscriptions',
+        'ensureSubscriptions',
+        'emit',
+      ]) {
+        expect(excluded in received).toBe(false);
+      }
 
-      expect(pluginBalances).toBe(manager.wallet.balances);
-      expect((await pluginBalances!.total()).spendable).toEqual(Amount.from(5));
-
-      await manager.dispose();
+      const scope = { units: ['sat'] };
+      expect(await received.wallet.balances.total(scope)).toEqual(
+        await manager.wallet.balances.total(scope),
+      );
+      const prepared = await received.ops.send.prepare({ mintUrl, amount: 5 });
+      const { operation } = await received.ops.send.execute(prepared);
+      expect((await manager.ops.send.get(operation.id))?.state).toBe('pending');
     });
 
-    it('should not expose proof or counter services to plugins', async () => {
-      let pluginServices: Record<string, unknown> | undefined;
-      // Untyped plugins can still name removed keys at runtime.
-      const plugin = {
-        name: 'removed-services-plugin',
-        required: ['proofService', 'counterService'],
-        onInit: ({ services }: { services: Record<string, unknown> }) => {
-          pluginServices = services;
-        },
-      } as unknown as Plugin;
-
-      const manager = await initializeCoco({
+    it('delivers full application send events with once, off, and unsubscribe semantics', async () => {
+      const deliveries: CoreEvents['send:pending'][] = [];
+      const oneShot: CoreEvents['send:pending'][] = [];
+      const offDeliveries: CoreEvents['send:pending'][] = [];
+      let unsubscribe!: () => void;
+      let ctxRef!: PluginContext;
+      const offHandler = (event: CoreEvents['send:pending']) => {
+        offDeliveries.push(event);
+      };
+      await seedOutputCreatorMint();
+      for (const secret of ['one', 'two', 'three']) await saveReadyProof(secret, 1);
+      const manager = await createManager({
         ...baseConfig,
         ...disabledRuntime,
-        plugins: [plugin],
+        plugins: [
+          {
+            name: 'observe-sends',
+            onInit(ctx) {
+              ctxRef = ctx;
+              unsubscribe = ctx.on('send:pending', (event) => {
+                deliveries.push(event);
+              });
+              ctx.on('send:pending', offHandler);
+              return ctx.once('send:pending', (event) => {
+                oneShot.push(event);
+              });
+            },
+          },
+        ],
       });
+      async function send() {
+        const prepared = await manager.ops.send.prepare({ mintUrl, amount: 1 });
+        const { operation, token } = await manager.ops.send.execute(prepared);
+        return { mintUrl, operationId: operation.id, operation, token };
+      }
+      const first = await send();
+      ctxRef.off('send:pending', offHandler);
+      const second = await send();
+      unsubscribe();
+      await send();
+      expect(deliveries).toEqual([first, second]);
+      expect(offDeliveries).toEqual([first]);
+      expect(oneShot).toEqual([first]);
+    });
 
-      expect(pluginServices?.proofService).toBeUndefined();
-      expect(pluginServices?.counterService).toBeUndefined();
-
-      await manager.dispose();
+    it('delivers once across overlapping mint trust events', async () => {
+      await seedOutputCreatorMint(false);
+      const delivered = mock(() => {});
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = 0;
+      const manager = await createManager({
+        ...baseConfig,
+        ...disabledRuntime,
+        plugins: [
+          {
+            name: 'trust-events',
+            onReady(ctx) {
+              ctx.on('mint:trusted', async () => {
+                if (++entered === 2) release();
+                await gate;
+              });
+              ctx.once('mint:trusted', delivered);
+            },
+          },
+        ],
+      });
+      await Promise.all([manager.mint.trustMint(mintUrl), manager.mint.trustMint(secondMintUrl)]);
+      expect(delivered).toHaveBeenCalledTimes(1);
     });
 
     it('should let plugins import canonical mint quotes through the quote api', async () => {
@@ -548,11 +549,10 @@ describe('initializeCoco', () => {
       } satisfies Mint);
 
       let importedQuoteId: string | undefined;
-      const plugin: Plugin<['quotes']> = {
+      const plugin: Plugin = {
         name: 'quotes-import-plugin',
-        required: ['quotes'],
-        onReady: async ({ services }) => {
-          const quote = await services.quotes.mint.import({
+        onReady: async (ctx) => {
+          const quote = await ctx.quotes.mint.import({
             mintUrl,
             method: 'bolt11',
             quote: {
@@ -750,7 +750,6 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'plugin-init',
-            required: [],
             onInit: (ctx) => {
               counters.init += 1;
               ctx.registerExtension('pluginInit', extension);
@@ -1034,25 +1033,19 @@ describe('initializeCoco', () => {
   });
 
   describe('plugins', () => {
-    it('should initialize with plugins', async () => {
-      const pluginInitMock = mock(() => {});
-      const plugin = {
-        name: 'test-plugin',
-        required: [] as const,
-        onInit: pluginInitMock,
+    it('supports lifecycle-only plugins with extensions and cleanup', async () => {
+      const cleanup = mock(() => {});
+      const plugin: Plugin = {
+        name: 'lifecycle-only',
+        onInit(ctx) {
+          ctx.registerExtension('lifecycleOnly', { ok: true, legacy: 'services' in ctx });
+          return cleanup;
+        },
       };
-
-      const manager = await createManager({
-        ...baseConfig,
-        plugins: [plugin],
-      });
-
-      // Wait a bit for async plugin initialization
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      expect(pluginInitMock).toHaveBeenCalled();
-
+      const manager = await createManager({ ...baseConfig, plugins: [plugin] });
+      expect(manager.ext).toMatchObject({ lifecycleOnly: { ok: true, legacy: false } });
       await manager.dispose();
+      expect(cleanup).toHaveBeenCalledTimes(1);
     });
 
     it('should reject duplicate plugin instance registration', async () => {
@@ -1068,12 +1061,29 @@ describe('initializeCoco', () => {
       });
       const plugin = {
         name: 'duplicate-plugin',
-        required: [] as const,
       };
 
       manager.use(plugin);
 
       expect(() => manager.use(plugin)).toThrow('Plugin "duplicate-plugin" is already registered');
+    });
+
+    it('rejects legacy plugins declaring required/optional services before running hooks', async () => {
+      const hook = mock(() => {});
+      const legacy = {
+        name: 'legacy-plugin',
+        required: ['mintService'],
+        onInit: hook,
+        onDispose: hook,
+      } as unknown as Plugin;
+
+      await expect(
+        initializeCoco({ ...baseConfig, ...disabledRuntime, plugins: [legacy] }),
+      ).rejects.toThrow();
+
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime });
+      expect(() => manager.use(legacy)).toThrow(/legacy-plugin.*required\/optional/);
+      expect(hook).not.toHaveBeenCalled();
     });
   });
 
@@ -1118,7 +1128,6 @@ describe('initializeCoco', () => {
         plugins: [
           {
             name: 'dispose-plugin',
-            required: [] as const,
             onInit: () => cleanup,
             onDispose,
           },
@@ -1133,22 +1142,15 @@ describe('initializeCoco', () => {
     });
 
     it('should not recreate subscription transports during plugin cleanup', async () => {
-      const manager = await createManager({
-        ...baseConfig,
-        plugins: [
-          {
-            name: 'subscription-cleanup-plugin',
-            required: ['subscriptions'] as const,
-            onInit: async ({ services }) => {
-              const subscription = await services.subscriptions.subscribe(
-                'https://mint.test',
-                'bolt11_mint_quote',
-                ['quote-plugin'],
-              );
-              return () => subscription.unsubscribe();
-            },
-          },
-        ],
+      const manager = await createManager(baseConfig);
+      const subscription = await manager.subscriptions.subscribe(
+        'https://mint.test',
+        'bolt11_mint_quote',
+        ['quote-plugin'],
+      );
+      manager.use({
+        name: 'subscription-cleanup-plugin',
+        onInit: () => () => subscription.unsubscribe(),
       });
       const subscriptionInternals = manager.subscriptions as unknown as {
         subscriptions: Map<string, unknown>;
@@ -1262,46 +1264,6 @@ describe('initializeCoco', () => {
       expect(closeMint).toHaveBeenCalledWith('https://mint.test');
       expect(clearCache).toHaveBeenCalledTimes(2);
       expect(clearCache).toHaveBeenCalledWith('https://mint.test');
-    });
-
-    it('requeues pending mint operations from canonical accounting', async () => {
-      const manager = await createManager({
-        ...baseConfig,
-        watchers: {
-          mintOperationWatcher: { disabled: true },
-          proofStateWatcher: { disabled: true },
-          meltQuoteWatcher: { disabled: true },
-        },
-        processors: {
-          mintOperationProcessor: { disabled: true },
-          meltSettlementProcessor: { disabled: true },
-        },
-      });
-      const operation = makePendingMintOperation('mint-op-paid', 'quote-paid');
-      await repositories.mintOperationRepository.create(operation);
-      await repositories.mintQuoteRepository.upsertMintQuote(
-        mintQuoteFromBolt11Response(operation.mintUrl, {
-          quote: operation.quoteId,
-          request: operation.request,
-          amount: operation.amount,
-          unit: operation.unit,
-          expiry: Math.floor(Date.now() / 1000) + 3600,
-          state: 'UNPAID',
-          amount_paid: operation.amount,
-          amount_issued: Amount.zero(),
-        }),
-      );
-
-      manager['mintService'].isTrustedMint = mock(async () => true);
-      const requeuedOperationIds: string[] = [];
-      manager.on('mint-op:requeue', ({ operationId }) => {
-        requeuedOperationIds.push(operationId);
-      });
-
-      const result = await manager.requeuePaidMintQuotes();
-
-      expect(result.requeued).toEqual([operation.quoteId]);
-      expect(requeuedOperationIds).toEqual([operation.id]);
     });
   });
 });

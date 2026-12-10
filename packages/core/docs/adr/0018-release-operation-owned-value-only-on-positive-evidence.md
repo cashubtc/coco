@@ -6,10 +6,13 @@ status: accepted
 
 An operation persists its Exact Operation Request and its authorization before the first remote
 submission. Operation Recovery retains that request and, where replay is permitted, reuses it. After
-submission, only positive evidence that the mint did not act on the request permits releasing the
-operation's proofs, allocations or reservations, or recording failure. Timeouts, transport errors,
-malformed responses, crashes, exhausted retries and elapsed time are not evidence: they leave an
-Ambiguous Operation Outcome, and the operation stays recoverable with everything it owns.
+submission, the operation needs positive evidence that the mint did not act before it can record
+failure or release reserved proofs or Mint Quote Reservations. Counter positions committed in an
+Output Allocation remain consumed even after definitive failure. See
+[ADR-0019](0019-never-lower-or-reclaim-allocated-positions.md).
+
+Timeouts, transport errors, malformed responses, crashes, exhausted retries and elapsed time leave
+an Ambiguous Operation Outcome. The operation stays recoverable with everything it owns.
 
 A lost response looks the same as a lost request. Releasing inputs the mint has already consumed,
 or abandoning outputs it has already signed, loses value.

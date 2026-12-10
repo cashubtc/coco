@@ -10,7 +10,6 @@ import type { MintHandlerProvider } from '../infra/handlers/mint';
 import type { Logger } from '../logging/Logger';
 import {
   applyBolt11MintQuoteStateFallback,
-  deriveBolt11MintQuoteState,
   getMintQuoteAmount,
   mintQuoteFromBolt11Response,
   mintQuoteFromBolt12Response,
@@ -60,6 +59,7 @@ import type {
   MintQuotePollingOutcome,
   MintQuotePollingResult,
 } from './MintQuotePolling.ts';
+import { normalizeBolt11MintQuoteAccounting } from './Bolt11MintQuoteAccounting.ts';
 import { resolveMintQuoteObservation } from './MintQuoteObservation.ts';
 import { hasSameMintQuoteOwnership } from './MintQuoteOwnership.ts';
 import { assessMintQuoteClaimability } from '../models/MintQuoteClaimability.ts';
@@ -167,6 +167,22 @@ function equalOptionalAmount(
 ) {
   if (left == null || right == null) return left == null && right == null;
   return Amount.from(left).equals(Amount.from(right));
+}
+
+function matchesMintQuoteIdentity(existing: MintQuote, snapshot: MintMethodQuoteSnapshot): boolean {
+  if (
+    snapshot.quote !== existing.quoteId ||
+    snapshot.request !== existing.request ||
+    normalizeUnit(snapshot.unit) !== existing.unit ||
+    !hasSameMintQuoteOwnership(existing.method, existing.pubkey, snapshot.pubkey)
+  ) {
+    return false;
+  }
+  if (existing.method === 'onchain') return true;
+  return equalOptionalAmount(
+    existing.method === 'bolt11' ? existing.amount : existing.quoteData.amount,
+    (snapshot as MintMethodQuoteSnapshot<'bolt11' | 'bolt12'>).amount,
+  );
 }
 
 function areMintQuotePollingSnapshotsEqual(
@@ -929,42 +945,10 @@ export class QuoteLifecycle {
     if (existing.method !== method) {
       throw new QuoteIdentityConflictError('mint', mintUrl, quoteId, [method, existing.method]);
     }
-    if (
-      snapshot.quote !== quoteId ||
-      snapshot.request !== existing.request ||
-      normalizeUnit(snapshot.unit) !== existing.unit ||
-      !hasSameMintQuoteOwnership(method, snapshot.pubkey, existing.pubkey)
-    ) {
+    if (!matchesMintQuoteIdentity(existing, snapshot)) {
       throw new MintQuoteValidationError(
         `Mint quote ${quoteId} batch observation conflicts with canonical identity fields`,
       );
-    }
-
-    if (existing.method === 'bolt11') {
-      const amount = Amount.from(
-        (snapshot as MintMethodQuoteSnapshot<'bolt11'>).amount as AmountLike,
-      );
-      if (!amount.equals(existing.amount)) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
-      return snapshot;
-    }
-
-    if (existing.method === 'bolt12') {
-      const incomingAmount = (snapshot as MintMethodQuoteSnapshot<'bolt12'>).amount;
-      const existingAmount = existing.quoteData.amount;
-      if (
-        (incomingAmount == null) !== (existingAmount === undefined) ||
-        (incomingAmount != null &&
-          existingAmount !== undefined &&
-          !Amount.from(incomingAmount as AmountLike).equals(existingAmount))
-      ) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
     }
     return snapshot;
   }
@@ -1110,71 +1094,9 @@ export class QuoteLifecycle {
       throw new MintQuoteValidationError(`Mint quote ${quote.quote} has invalid updated_at`);
     }
 
-    if (method === 'bolt11') {
-      const bolt11Quote = quote as MintMethodQuoteImportSnapshot<'bolt11'>;
-      const rawAmount = (bolt11Quote as { amount?: unknown }).amount;
-      if (rawAmount === undefined || rawAmount === null) {
-        throw new MintQuoteValidationError(
-          'Mint quote ' + bolt11Quote.quote + ' has invalid amount',
-        );
-      }
-
-      const amount = Amount.from(rawAmount as AmountLike);
-      if (amount.isZero()) {
-        throw new MintQuoteValidationError(
-          'Mint quote ' + bolt11Quote.quote + ' has invalid amount',
-        );
-      }
-
-      const hasAmountPaid = bolt11Quote.amount_paid !== undefined;
-      const hasAmountIssued = bolt11Quote.amount_issued !== undefined;
-      if (hasAmountPaid !== hasAmountIssued) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} has incomplete accounting`,
-        );
-      }
-
-      let amountPaid: Amount;
-      let amountIssued: Amount;
-      if (hasAmountPaid && hasAmountIssued) {
-        amountPaid = Amount.from(bolt11Quote.amount_paid!);
-        amountIssued = Amount.from(bolt11Quote.amount_issued!);
-      } else if (bolt11Quote.state === 'UNPAID') {
-        amountPaid = Amount.zero();
-        amountIssued = Amount.zero();
-      } else if (bolt11Quote.state === 'PAID') {
-        amountPaid = amount;
-        amountIssued = Amount.zero();
-      } else if (bolt11Quote.state === 'ISSUED') {
-        amountPaid = amount;
-        amountIssued = amount;
-      } else {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} lacks accounting and compatibility state`,
-        );
-      }
-
-      if (amountIssued.greaterThan(amountPaid)) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} has amount_issued greater than amount_paid`,
-        );
-      }
-
-      const state = deriveBolt11MintQuoteState(amountPaid, amountIssued);
-
-      return {
-        ...bolt11Quote,
-        method: 'bolt11',
-        amount,
-        amount_paid: amountPaid,
-        amount_issued: amountIssued,
-        updated_at: updatedAt ?? null,
-        state,
-      } as MintMethodQuoteSnapshot<M>;
-    }
-
     return {
       ...quote,
+      ...(method === 'bolt11' ? normalizeBolt11MintQuoteAccounting(quote) : {}),
       method,
       updated_at: updatedAt ?? null,
     } as MintMethodQuoteSnapshot<M>;
@@ -1348,6 +1270,31 @@ export class QuoteLifecycle {
       snapshot,
     );
     await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    return quote;
+  }
+
+  /** Apply a watched notification only to the quote whose immutable fields it describes. */
+  async recordWatchedMintQuoteSnapshot(
+    mintUrl: string,
+    method: MintMethod,
+    snapshot: MintMethodQuoteSnapshot,
+  ): Promise<MintQuote> {
+    const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
+    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteObservationUnderLock(
+      candidate,
+      (existing) => {
+        if (existing && !matchesMintQuoteIdentity(existing, snapshot)) {
+          this.logger?.warn('Ignoring mint quote observation with conflicting identity', {
+            mintUrl,
+            method,
+            quoteId: candidate.quoteId,
+          });
+          return existing;
+        }
+        return candidate;
+      },
+    );
+    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
     return quote;
   }
 

@@ -12,7 +12,7 @@ export interface CocoConfig {
   seedGetter: () => Promise<Uint8Array>;
   logger?: Logger;
   webSocketFactory?: WebSocketFactory;
-  plugins?: Plugin[];
+  plugins?: readonly Plugin[];
   outputDataCreator?: OutputDataCreator;
   requestRateLimit?: {
     disabled?: boolean;
@@ -44,9 +44,6 @@ export interface CocoConfig {
     mintOperationProcessor?: {
       disabled?: boolean;
       processIntervalMs?: number;
-      maxRetries?: number;
-      baseRetryDelayMs?: number;
-      initialEnqueueDelayMs?: number;
       autoClaimMintQuotes?: boolean;
       batchMintQuotes?: boolean;
     };

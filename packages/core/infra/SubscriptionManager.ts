@@ -1,3 +1,11 @@
+import { JSONInt } from '@cashu/cashu-ts';
+import {
+  mintQuoteNotificationSignature,
+  normalizeMintQuoteNotification,
+} from './MintQuoteNotification.ts';
+import type { DefaultSupportedMintQuoteMethod } from '../api/QuoteApi.ts';
+import { mintQuoteMethodForKind } from './SubscriptionProtocol.ts';
+import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 import type { Logger } from '../logging/Logger.ts';
 import type { WebSocketFactory } from './WsConnectionManager.ts';
 import type { RealTimeTransport, TransportMessageEvent } from './RealTimeTransport.ts';
@@ -19,6 +27,11 @@ export type { UnsubscribeHandler };
 
 export type SubscriptionCallback<TPayload = unknown> = (payload: TPayload) => void | Promise<void>;
 
+type PayloadForKind<K extends SubscriptionKind> =
+  K extends `${infer M extends DefaultSupportedMintQuoteMethod}_mint_quote`
+    ? MintMethodQuoteSnapshot<M>
+    : unknown;
+
 export interface SubscriptionManagerOptions {
   /** Slow polling interval while WS is connected (default: 20000ms) */
   slowPollingIntervalMs?: number;
@@ -32,6 +45,8 @@ interface ActiveSubscription<TPayload = unknown> {
   kind: SubscriptionKind;
   filters: string[];
   callbacks: Set<SubscriptionCallback<TPayload>>;
+  watchedQuoteIds?: ReadonlySet<string>;
+  lastSignatures: Map<string, string>;
 }
 
 export class SubscriptionManager {
@@ -141,13 +156,13 @@ export class SubscriptionManager {
         if ('method' in parsed && parsed.method === 'subscribe') {
           const subId = parsed.params?.subId;
           const active = subId ? this.subscriptions.get(subId) : undefined;
-          if (active && subId) {
-            void this.deliverSubscriptionPayload(
+          if (active && active.mintUrl === mintUrl && subId) {
+            this.deliverSubscriptionPayload(
               mintUrl,
               subId,
               active,
               (parsed as WsNotification<unknown>).params.payload,
-              evt.normalizedPayload,
+              evt,
             );
           }
         } else if ('error' in parsed && (parsed as WsResponse).error) {
@@ -218,41 +233,52 @@ export class SubscriptionManager {
     this.openHandlerByMint.set(mintUrl, onOpen);
   }
 
-  private async deliverSubscriptionPayload(
+  private deliverSubscriptionPayload(
     mintUrl: string,
     subId: string,
     active: ActiveSubscription<unknown>,
     payload: unknown,
-    normalizedPayload?: unknown,
-  ): Promise<void> {
-    // Melt polling already crossed the adapter boundary. Preserve Amount values in its change
-    // signatures, just as BOLT11 mint polling preserves its normalized accounting fields.
-    const useNormalizedPayload =
-      normalizedPayload !== undefined &&
-      (active.kind === 'bolt11_mint_quote' || active.kind.endsWith('_melt_quote'));
-    let deliveredPayload = useNormalizedPayload ? normalizedPayload : payload;
-    if (active.kind === 'bolt11_mint_quote' && normalizedPayload === undefined) {
-      const quoteId =
-        payload &&
-        typeof payload === 'object' &&
-        typeof (payload as { quote?: unknown }).quote === 'string'
-          ? (payload as { quote: string }).quote
-          : undefined;
-      if (!quoteId) return;
-
-      try {
-        deliveredPayload = await this.mintAdapter.checkMintQuote(mintUrl, 'bolt11', quoteId);
-      } catch (err) {
-        this.logger?.error('Failed to normalize BOLT11 mint quote subscription payload', {
-          mintUrl,
-          quoteId,
-          err,
-        });
-        return;
+    evt: TransportMessageEvent,
+  ): void {
+    const method = mintQuoteMethodForKind(active.kind);
+    let deliveredPayload = payload;
+    if (method) {
+      // The envelope was parsed for routing. Read raw mint amounts from the original text
+      // before JS number rounding, or use the exact object already obtained by polling.
+      const quote =
+        evt.normalizedPayload !== undefined
+          ? (evt.normalizedPayload as MintMethodQuoteSnapshot<DefaultSupportedMintQuoteMethod>)
+          : normalizeMintQuoteNotification(
+              method,
+              (JSONInt.parse(String(evt.data)) as WsNotification<unknown>).params.payload,
+            );
+      if (!quote || quote.method !== method || !active.filters.includes(quote.quote)) return;
+      // Deduplicate mint callbacks in polling-only mode too. Manager's poll persists the
+      // quote before delivery and retries failed writes on subsequent polling turns.
+      const signature = mintQuoteNotificationSignature(quote);
+      if (active.lastSignatures.get(quote.quote) === signature) return;
+      active.lastSignatures.set(quote.quote, signature);
+      deliveredPayload = quote;
+    } else {
+      if (this.wsFactory && payload && typeof payload === 'object') {
+        const observation = payload as {
+          Y?: string;
+          quote?: string;
+          state?: unknown;
+          expiry?: unknown;
+        };
+        if (observation.state !== undefined) {
+          const key = observation.Y ?? observation.quote ?? '';
+          const expiry = typeof observation.expiry === 'number' ? observation.expiry || null : null;
+          const signature = JSON.stringify([observation.state, expiry]);
+          if (active.lastSignatures.get(key) === signature) return;
+          active.lastSignatures.set(key, signature);
+        }
+      }
+      if (active.kind.endsWith('_melt_quote') && evt.normalizedPayload !== undefined) {
+        deliveredPayload = evt.normalizedPayload;
       }
     }
-
-    if (this.subscriptions.get(subId) !== active) return;
 
     for (const cb of active.callbacks) {
       try {
@@ -265,16 +291,16 @@ export class SubscriptionManager {
     }
   }
 
-  async subscribe<TPayload = unknown>(
+  /** Mint quote callbacks receive normalized accounting over both WebSocket and polling. */
+  async subscribe<TPayload = unknown, K extends SubscriptionKind = SubscriptionKind>(
     mintUrl: string,
-    kind: SubscriptionKind,
+    kind: K,
     filters: string[],
-    onNotification?: SubscriptionCallback<TPayload>,
+    onNotification?: SubscriptionCallback<TPayload & PayloadForKind<K>>,
   ): Promise<{ subId: string; unsubscribe: UnsubscribeHandler }> {
     if (!filters || filters.length === 0) {
       throw new Error('filters must be a non-empty array');
     }
-    this.ensureMessageListener(mintUrl);
 
     // Check if there's already an active subscription with the same filters
     // If so, reuse it by adding the callback instead of creating a new subscription
@@ -282,6 +308,7 @@ export class SubscriptionManager {
     const filtersKey = JSON.stringify([...filters].sort());
     for (const [existingSubId, existingSub] of this.subscriptions.entries()) {
       if (
+        !existingSub.watchedQuoteIds &&
         existingSub.mintUrl === mintUrl &&
         existingSub.kind === kind &&
         JSON.stringify([...existingSub.filters].sort()) === filtersKey
@@ -311,7 +338,33 @@ export class SubscriptionManager {
       }
     }
 
-    // No existing subscription found - create a new one
+    return this.openSubscription(mintUrl, kind, filters, onNotification);
+  }
+
+  /** Internal subscription capability wired only to the mint quote watcher. */
+  static forMintQuoteWatcher(manager: SubscriptionManager) {
+    return <TPayload>(
+      mintUrl: string,
+      kind: Extract<SubscriptionKind, `${string}_mint_quote`>,
+      quoteIds: ReadonlySet<string>,
+      onNotification: SubscriptionCallback<TPayload>,
+    ) => {
+      const filters = [...quoteIds];
+      // A single quote uses ordinary unsubscribe when its watch ends.
+      if (filters.length === 1) return manager.subscribe(mintUrl, kind, filters, onNotification);
+      // A watcher-owned batch may shrink while its original socket stays open.
+      return manager.openSubscription(mintUrl, kind, filters, onNotification, quoteIds);
+    };
+  }
+
+  private async openSubscription<TPayload>(
+    mintUrl: string,
+    kind: SubscriptionKind,
+    filters: string[],
+    onNotification?: SubscriptionCallback<TPayload>,
+    watchedQuoteIds?: ReadonlySet<string>,
+  ): Promise<{ subId: string; unsubscribe: UnsubscribeHandler }> {
+    this.ensureMessageListener(mintUrl);
     const id = this.getNextId(mintUrl);
     const subId = generateSubId();
 
@@ -327,7 +380,9 @@ export class SubscriptionManager {
       mintUrl,
       kind,
       filters,
+      watchedQuoteIds,
       callbacks: new Set<SubscriptionCallback<unknown>>(),
+      lastSignatures: new Map(),
     };
     if (onNotification)
       active.callbacks.add(onNotification as unknown as SubscriptionCallback<unknown>);
@@ -357,7 +412,7 @@ export class SubscriptionManager {
       id,
       filterCount: filters.length,
     });
-    t.send(mintUrl, req);
+    t.send(mintUrl, req, watchedQuoteIds);
     this.logger?.info('Subscribed to NUT-17', {
       mintUrl,
       kind,
@@ -474,15 +529,17 @@ export class SubscriptionManager {
   private reSubscribeMint(mintUrl: string): void {
     const set = this.activeByMint.get(mintUrl);
     if (!set || set.size === 0) return;
-    // Re-send subscribe requests with the same subId/filters/kind
+    // Replay only the current members of a watcher-owned batch.
     for (const subId of set) {
       const active = this.subscriptions.get(subId);
       if (!active) continue;
+      const filters = active.watchedQuoteIds ? [...active.watchedQuoteIds] : active.filters;
+      if (!filters.length) continue;
       const id = this.getNextId(mintUrl);
       const req: WsRequest = {
         jsonrpc: '2.0',
         method: 'subscribe',
-        params: { kind: active.kind, subId: active.subId, filters: active.filters },
+        params: { kind: active.kind, subId: active.subId, filters },
         id,
       };
       // Track pending subscribe by id to catch errors
@@ -498,7 +555,7 @@ export class SubscriptionManager {
         mintUrl,
         kind: active.kind,
         subId: active.subId,
-        filterCount: active.filters.length,
+        filterCount: filters.length,
       });
     }
   }
@@ -515,6 +572,8 @@ export class SubscriptionManager {
       .then(() => {
         if (generation !== this.closeGeneration) return;
         this.pendingSubscribeByMint.clear();
+        // A previous delivery may have failed downstream. Allow repair to replay evidence.
+        for (const active of this.subscriptions.values()) active.lastSignatures.clear();
         const transports = new Set<RealTimeTransport>();
         for (const [mintUrl, interests] of this.activeByMint) {
           if (interests.size > 0) transports.add(this.getTransport(mintUrl));

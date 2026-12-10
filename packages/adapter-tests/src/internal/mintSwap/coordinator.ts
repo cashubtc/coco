@@ -1381,9 +1381,16 @@ export function runMintSwapCoordinatorContract(
         mintScopedLock: fixture.dependencies.mintScopedLock,
       });
       expect(childService.isOperationLocked('source-child')).toBe(true);
-      await expect(childService.execute('source-child')).rejects.toBeInstanceOf(
-        MintSwapChildOperationError,
-      );
+      for (const command of [
+        () => childService.execute('source-child'),
+        () => childService.finalize('source-child'),
+        () => childService.rollback('source-child'),
+        () => childService.checkPendingOperation('source-child'),
+      ]) {
+        const error = await command().catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(MintSwapChildOperationError);
+        expect((error as MintSwapChildOperationError).parentOperationId).toBe('swap');
+      }
       await expect(
         fixture.dependencies.sourceOperationLock.acquire('source-child'),
       ).rejects.toThrow();

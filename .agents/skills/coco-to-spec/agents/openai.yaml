@@ -1,0 +1,5 @@
+interface:
+  display_name: 'Coco To Spec'
+  short_description: 'Draft a Coco design proposal for team review'
+policy:
+  allow_implicit_invocation: false
