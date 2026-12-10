@@ -1,4 +1,7 @@
 import type { Logger } from '../logging/Logger.ts';
+import type { MintOperationError } from '../models/Error.ts';
+import { normalizeMintUrl } from '../utils.ts';
+import { isKeysetRejection } from './StrictWallet.ts';
 import { RequestRateLimiter, type MintRequestBody } from './RequestRateLimiter.ts';
 
 /**
@@ -10,6 +13,8 @@ export type MintRequestFn = <T>(options: {
   headers?: Record<string, string>;
   method?: string;
 }) => Promise<T>;
+
+export type KeysetRejectionHandler = (mintUrl: string, error: MintOperationError) => void;
 
 export interface MintRequestProviderOptions {
   /** Default capacity for rate limiters (default: 20) */
@@ -26,6 +31,8 @@ export interface MintRequestProviderOptions {
     refillPerMinute: number;
     bypassPathPrefixes: string[];
   }>;
+  /** Called synchronously when any mint request fails with a NUT-00 12000–12999 keyset error. */
+  onKeysetRejection?: KeysetRejectionHandler;
   logger?: Logger;
 }
 
@@ -38,8 +45,9 @@ export interface MintRequestProviderOptions {
  */
 export class MintRequestProvider {
   private readonly limiters = new Map<string, RequestRateLimiter>();
+  private keysetRejectionHandler?: KeysetRejectionHandler;
   private readonly options: Required<
-    Omit<MintRequestProviderOptions, 'configForMint' | 'logger' | 'disabled'>
+    Omit<MintRequestProviderOptions, 'configForMint' | 'logger' | 'disabled' | 'onKeysetRejection'>
   > & {
     configForMint?: MintRequestProviderOptions['configForMint'];
     disabled: boolean;
@@ -47,6 +55,7 @@ export class MintRequestProvider {
   };
 
   constructor(options?: MintRequestProviderOptions) {
+    this.keysetRejectionHandler = options?.onKeysetRejection;
     this.options = {
       capacity: options?.capacity ?? 20,
       refillPerMinute: options?.refillPerMinute ?? 20,
@@ -58,11 +67,27 @@ export class MintRequestProvider {
   }
 
   /**
+   * Register a synchronous observer invoked whenever any mint request fails with a NUT-00
+   * 12000–12999 keyset rejection. Must stay local and non-throwing.
+   */
+  setKeysetRejectionHandler(handler?: KeysetRejectionHandler): void {
+    this.keysetRejectionHandler = handler;
+  }
+
+  /**
    * Get the request function for a specific mint.
    * Creates a new rate limiter if one doesn't exist for this mint.
    */
   getRequestFn(mintUrl: string): MintRequestFn {
-    return this.getOrCreateLimiter(mintUrl).request;
+    const normalizedMintUrl = normalizeMintUrl(mintUrl);
+    const request = this.getOrCreateLimiter(mintUrl).request;
+    return <T>(options: Parameters<MintRequestFn>[0]): Promise<T> =>
+      request<T>(options).catch((error: unknown): never => {
+        if (isKeysetRejection(error)) {
+          this.keysetRejectionHandler?.(normalizedMintUrl, error);
+        }
+        throw error;
+      });
   }
 
   /**

@@ -22,7 +22,11 @@ import type { MintSwapOperation } from './MintSwapOperation.ts';
 import { isMintSwapAutomaticState, isMintSwapTerminalState } from './MintSwapOperation.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import type { MintScopedLock } from '../MintScopedLock.ts';
-import { createKeyChain, normalizeKeysetUnit } from '../../proofs/KeysetSelection.ts';
+import {
+  assertActiveOutputKeysets,
+  createKeyChain,
+  normalizeKeysetUnit,
+} from '../../proofs/KeysetSelection.ts';
 import { generateSubId, getSecretsFromSerializedOutputData } from '../../utils.ts';
 import { OperationInProgressError, ProofValidationError } from '../../models/Error.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
@@ -699,6 +703,21 @@ export class MintSwapOperationService {
       if (parent.state === 'completed' || parent.state === 'needs_attention') return parent;
       let newlyAuthorized = false;
       if (parent.state === 'destination_funded') {
+        const pending = await this.dependencies.destinationQueries.getById(
+          parent.destinationOperationId,
+        );
+        if (pending?.state === 'pending') {
+          const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+            pending.mintUrl,
+            this.deferPublication(parent.id),
+          );
+          assertActiveOutputKeysets(
+            pending.mintUrl,
+            metadata.keysets,
+            pending.unit,
+            pending.outputData,
+          );
+        }
         now = this.now();
         const result = await this.commit(parent.id, (tx) =>
           tx.perform(beginMintSwapDestination, { id: parent.id, now }),

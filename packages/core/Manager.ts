@@ -832,6 +832,11 @@ export class Manager {
       mintLogger,
       this.eventBus,
     );
+    // Any NUT-00 12000–12999 keyset rejection invalidates the mint's metadata TTL and Wallet cache
+    // so the next metadata read refreshes from the mint without blocking or locking error paths.
+    this.mintRequestProvider.setKeysetRejectionHandler((mintUrl) =>
+      mintService.markMetadataStale(mintUrl),
+    );
     const keypairDerivation = new KeypairDerivation(() => seedService.getSeed());
     const p2pkSigner = new KeypairP2pkSigner(repositories.keyRingRepository);
     const keyRingService = new KeyRingService(

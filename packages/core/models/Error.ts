@@ -153,6 +153,29 @@ export class ReceiveOperationConflictError extends Error {
   }
 }
 
+/**
+ * Execution refused to submit a prepared Send, Receive or Melt because the mint's current metadata
+ * marks a keyset of its saved output plan inactive, so the mint would not sign those outputs.
+ * Nothing was sent to the mint and the operation remains `prepared`. Cancel it and prepare a new
+ * operation to plan outputs on an active keyset.
+ */
+export class OutputKeysetInactiveError extends Error {
+  constructor(
+    readonly operationType: 'send' | 'receive' | 'melt',
+    readonly operationId: string,
+    readonly mintUrl: string,
+    readonly keysetIds: readonly string[],
+    cause?: unknown,
+  ) {
+    super(
+      `${operationType[0]!.toUpperCase()}${operationType.slice(1)} operation ${operationId} ` +
+        `cannot be submitted: output keyset ${keysetIds.join(', ')} at ${mintUrl} is inactive`,
+    );
+    this.name = 'OutputKeysetInactiveError';
+    if (cause !== undefined) (this as unknown as { cause?: unknown }).cause = cause;
+  }
+}
+
 export class AuthSessionError extends Error {
   readonly mintUrl: string;
   constructor(mintUrl: string, message?: string, cause?: unknown) {

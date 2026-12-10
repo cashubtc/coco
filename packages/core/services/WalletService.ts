@@ -27,6 +27,7 @@ interface CachedWallet {
 export class WalletService {
   private walletCache: Map<string, CachedWallet> = new Map();
   private readonly CACHE_TTL = 5 * 60 * 1000;
+  private cacheEpoch = 0;
   private readonly mintService: MintService;
   private readonly seedService: SeedService;
   private inFlight: Map<string, Promise<Wallet>> = new Map();
@@ -49,6 +50,9 @@ export class WalletService {
     this.logger = logger;
     this.authProviderGetter = authProviderGetter;
     this.outputDataCreator = outputDataCreator;
+    // Stay coherent with MintService whenever stored metadata commits or is marked stale,
+    // before mint:metadata-refreshed / mint:updated listeners run.
+    this.mintService.onMetadataChanged?.((mintUrl) => this.clearCache(mintUrl));
   }
 
   async getWallet(mintUrl: string, unit: string, defer?: DeferPublication): Promise<Wallet> {
@@ -132,6 +136,7 @@ export class WalletService {
    * Clear cached wallet for a specific mint URL
    */
   clearCache(mintUrl: string, unit?: string): void {
+    this.cacheEpoch++;
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     if (unit !== undefined) {
       const normalizedUnit = normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT });
@@ -163,6 +168,7 @@ export class WalletService {
    * Clear all cached wallets
    */
   clearAllCaches(): void {
+    this.cacheEpoch++;
     this.walletCache.clear();
     this.inFlight.clear();
     this.logger?.debug('All wallet caches cleared');
@@ -191,6 +197,8 @@ export class WalletService {
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const normalizedUnit = normalizeUnit(unit);
     const { mint, keysets } = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
+    // Capture after ensureUpdatedMint, which may have committed metadata and cleared the cache.
+    const epoch = this.cacheEpoch;
 
     const validKeysets = keysets.filter(
       (keyset) =>
@@ -232,10 +240,12 @@ export class WalletService {
     );
     wallet.loadMintFromCache(mint.mintInfo, cache);
 
-    this.walletCache.set(this.getWalletCacheKey(normalizedMintUrl, normalizedUnit), {
-      wallet,
-      lastCheck: Date.now(),
-    });
+    if (this.cacheEpoch === epoch) {
+      this.walletCache.set(this.getWalletCacheKey(normalizedMintUrl, normalizedUnit), {
+        wallet,
+        lastCheck: Date.now(),
+      });
+    }
 
     this.logger?.info('Wallet built', {
       mintUrl: normalizedMintUrl,
