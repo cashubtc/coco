@@ -1,3 +1,4 @@
+import { Amount, JSONInt } from '@cashu/cashu-ts';
 import type { DefaultSupportedMintQuoteMethod } from '../api/QuoteApi.ts';
 import type { Logger } from '../logging/Logger.ts';
 import type { MintQuote } from '../models/MintQuote.ts';
@@ -66,14 +67,53 @@ export interface SubscriptionManagerDeps {
   options?: SubscriptionManagerOptions;
 }
 
+interface CallbackRegistration {
+  cb?: SubscriptionCallback<unknown>;
+  lastSignatures: Map<string, string>;
+}
+
 interface ActiveSubscription {
   subId: string;
   mintUrl: string;
   kind: SubscriptionKind;
   filters: Set<string>;
   exclusive: boolean;
-  callbacks: Set<SubscriptionCallback<unknown>>;
-  lastSignatures: Map<string, string>;
+  registrations: Set<CallbackRegistration>;
+}
+
+function normalizeChangeSignatureEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== 'object') return entry;
+  const sig = entry as { id?: unknown; amount?: unknown; C_?: unknown };
+  let amount: unknown = sig.amount ?? null;
+  if (amount instanceof Amount) {
+    amount = amount.toString();
+  } else if (typeof amount === 'number' || typeof amount === 'bigint') {
+    amount = String(amount);
+  }
+  return [sig.id ?? null, amount, sig.C_ ?? null];
+}
+
+function meltQuoteObservationSignature(
+  kind: SubscriptionKind,
+  observation: {
+    state?: unknown;
+    expiry?: unknown;
+    payment_preimage?: unknown;
+    outpoint?: unknown;
+    change?: unknown;
+  },
+  now: number,
+): string {
+  const expiry = typeof observation.expiry === 'number' ? observation.expiry || null : null;
+  const expired = expiry !== null && expiry * 1000 <= now;
+  const settlement =
+    kind === 'onchain_melt_quote'
+      ? (observation.outpoint ?? null)
+      : (observation.payment_preimage ?? null);
+  const change = Array.isArray(observation.change)
+    ? observation.change.map(normalizeChangeSignatureEntry)
+    : null;
+  return JSONInt.stringify([observation.state, expiry, expired, settlement, change]) ?? '';
 }
 
 function dedupeFilters(filters: readonly string[]): string[] {
@@ -166,7 +206,9 @@ class MintSubscriptionChannel {
     const active = this.subscriptions.get(subId);
     if (!active) return false;
     if (active.filters.delete(filter)) {
-      active.lastSignatures.delete(filter);
+      for (const reg of active.registrations) {
+        reg.lastSignatures.delete(filter);
+      }
       this.poller.removeFilter(subId, filter);
     }
     return active.filters.size === 0;
@@ -183,7 +225,9 @@ class MintSubscriptionChannel {
     if (this.subscriptions.size === 0) return;
     // A previous delivery may have failed downstream; allow repair to replay evidence.
     for (const active of this.subscriptions.values()) {
-      active.lastSignatures.clear();
+      for (const reg of active.registrations) {
+        reg.lastSignatures.clear();
+      }
     }
     if (this.ws) {
       // Preserve any remaining polling deadline across proactive repair; switching back to
@@ -234,11 +278,8 @@ class MintSubscriptionChannel {
           ? (payload as MintMethodQuoteSnapshot<DefaultSupportedMintQuoteMethod>)
           : normalizeMintQuoteNotification(mintMethod, payload);
       if (!quote || quote.method !== mintMethod || !active.filters.has(quote.quote)) return;
-      const signature = mintQuoteNotificationSignature(quote);
-      if (active.lastSignatures.get(quote.quote) === signature) return;
-      active.lastSignatures.set(quote.quote, signature);
       dedupKey = quote.quote;
-      dedupSignature = signature;
+      dedupSignature = mintQuoteNotificationSignature(quote);
       deliveredPayload = quote;
     } else if (payload && typeof payload === 'object') {
       if (active.kind === 'proof_state') {
@@ -246,11 +287,8 @@ class MintSubscriptionChannel {
         const key = typeof observation.Y === 'string' ? observation.Y : '';
         if (key && !active.filters.has(key)) return;
         if (observation.state !== undefined) {
-          const signature = JSON.stringify([observation.state, observation.witness ?? null]);
-          if (active.lastSignatures.get(key) === signature) return;
-          active.lastSignatures.set(key, signature);
           dedupKey = key;
-          dedupSignature = signature;
+          dedupSignature = JSONInt.stringify([observation.state, observation.witness ?? null]);
         }
       } else {
         const observation = payload as {
@@ -258,43 +296,40 @@ class MintSubscriptionChannel {
           state?: unknown;
           expiry?: unknown;
           payment_preimage?: unknown;
+          outpoint?: unknown;
           change?: unknown;
         };
         const key = typeof observation.quote === 'string' ? observation.quote : '';
         if (key && !active.filters.has(key)) return;
         if (observation.state !== undefined) {
-          const expiry = typeof observation.expiry === 'number' ? observation.expiry || null : null;
-          const signature = JSON.stringify([
-            observation.state,
-            expiry,
-            observation.payment_preimage ?? null,
-            Array.isArray(observation.change) ? observation.change : null,
-          ]);
-          if (active.lastSignatures.get(key) === signature) return;
-          active.lastSignatures.set(key, signature);
           dedupKey = key;
-          dedupSignature = signature;
+          dedupSignature = meltQuoteObservationSignature(active.kind, observation, Date.now());
         }
       }
     }
 
-    const resetDeduplication =
-      dedupKey !== undefined && dedupSignature !== undefined
-        ? () => {
-            if (active.lastSignatures.get(dedupKey) === dedupSignature) {
-              active.lastSignatures.delete(dedupKey);
-            }
+    for (const reg of [...active.registrations]) {
+      if (!reg.cb) continue;
+      let resetDeduplication: (() => void) | undefined;
+      if (dedupKey !== undefined && dedupSignature !== undefined) {
+        if (reg.lastSignatures.get(dedupKey) === dedupSignature) continue;
+        const key = dedupKey;
+        const signature = dedupSignature;
+        reg.lastSignatures.set(key, signature);
+        resetDeduplication = () => {
+          if (reg.lastSignatures.get(key) === signature) {
+            reg.lastSignatures.delete(key);
           }
-        : undefined;
+        };
+      }
 
-    const meta: SubscriptionDeliveryMeta = {
-      source,
-      ...(pollMeta?.persistedQuote ? { persistedQuote: pollMeta.persistedQuote } : {}),
-      ...(resetDeduplication ? { resetDeduplication } : {}),
-    };
-    for (const cb of [...active.callbacks]) {
+      const meta: SubscriptionDeliveryMeta = {
+        source,
+        ...(pollMeta?.persistedQuote ? { persistedQuote: pollMeta.persistedQuote } : {}),
+        ...(resetDeduplication ? { resetDeduplication } : {}),
+      };
       try {
-        Promise.resolve(cb(deliveredPayload, meta)).catch((err) => {
+        Promise.resolve(reg.cb(deliveredPayload, meta)).catch((err) => {
           resetDeduplication?.();
           this.deps.logger?.error('Subscription callback error', {
             mintUrl: this.mintUrl,
@@ -323,6 +358,7 @@ export class SubscriptionManager {
   private readonly options: Required<SubscriptionManagerOptions>;
   private repair?: Promise<void>;
   private closeGeneration = 0;
+  private disposed = false;
 
   constructor(deps: SubscriptionManagerDeps) {
     this.mintAdapter = deps.mintAdapter;
@@ -342,6 +378,7 @@ export class SubscriptionManager {
     filters: string[],
     onNotification?: SubscriptionCallback<TPayload & PayloadForKind<K>>,
   ): Promise<SubscriptionHandle> {
+    this.assertNotDisposed();
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const uniqueFilters = this.validateSubscriptionRequest(kind, filters);
     const targetKey = sortedFilterKey(uniqueFilters);
@@ -355,8 +392,12 @@ export class SubscriptionManager {
           sortedFilterKey(existing.filters) === targetKey
         ) {
           const cb = onNotification as unknown as SubscriptionCallback<unknown> | undefined;
+          const registration: CallbackRegistration = {
+            cb,
+            lastSignatures: new Map(),
+          };
+          existing.registrations.add(registration);
           if (cb) {
-            existing.callbacks.add(cb);
             this.logger?.debug('Reusing existing subscription', {
               mintUrl: normalizedMintUrl,
               kind,
@@ -367,8 +408,8 @@ export class SubscriptionManager {
           return {
             subId: existing.subId,
             unsubscribe: async () => {
-              if (cb) existing.callbacks.delete(cb);
-              if (existing.callbacks.size === 0) {
+              existing.registrations.delete(registration);
+              if (existing.registrations.size === 0) {
                 await this.unsubscribe(normalizedMintUrl, existing.subId);
               }
             },
@@ -391,6 +432,7 @@ export class SubscriptionManager {
     filters: readonly string[],
     onNotification?: SubscriptionCallback<TPayload & PayloadForKind<K>>,
   ): Promise<BatchSubscriptionHandle> {
+    this.assertNotDisposed();
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const uniqueFilters = this.validateSubscriptionRequest(kind, filters);
 
@@ -444,7 +486,9 @@ export class SubscriptionManager {
     if (channel.subscriptions.size === 0) {
       if (channel.poller.isRunning()) {
         // Keep the poller fence alive while an in-flight HTTP request completes so a new
-        // subscription on the same mint cannot overlap it; close the idle socket immediately.
+        // subscription on the same mint cannot overlap it; close the idle socket immediately
+        // and reset polling to the fast cadence until a replacement socket opens.
+        channel.poller.setInterval(this.options.fastPollingIntervalMs);
         channel.ws?.disconnect();
       } else {
         channel.close();
@@ -471,17 +515,24 @@ export class SubscriptionManager {
     this.channels.clear();
   }
 
+  /** Permanently close all subscriptions and prevent any new ones from opening. */
+  dispose(): void {
+    this.disposed = true;
+    this.closeAll();
+  }
+
   /**
    * Initiate transport repair for current interests, coalescing overlapping calls.
    * Completion is local only: connectivity, catch-up and callback completion are not awaited.
    * Owners and registrations are retained; no discovery or operation recovery is performed.
    */
   ensureSubscriptions(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     if (this.repair) return this.repair;
     const generation = this.closeGeneration;
     this.repair = Promise.resolve()
       .then(() => {
-        if (generation !== this.closeGeneration) return;
+        if (this.disposed || generation !== this.closeGeneration) return;
         for (const channel of this.channels.values()) {
           channel.repair();
         }
@@ -490,6 +541,12 @@ export class SubscriptionManager {
         this.repair = undefined;
       });
     return this.repair;
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('SubscriptionManager is disposed');
+    }
   }
 
   private validateSubscriptionRequest(
@@ -535,14 +592,17 @@ export class SubscriptionManager {
   ): SubscriptionHandle {
     const subId = generateSubId();
     const cb = onNotification as unknown as SubscriptionCallback<unknown> | undefined;
+    const registration: CallbackRegistration = {
+      cb,
+      lastSignatures: new Map(),
+    };
     const active: ActiveSubscription = {
       subId,
       mintUrl,
       kind,
       filters: new Set(filters),
       exclusive,
-      callbacks: cb ? new Set([cb]) : new Set(),
-      lastSignatures: new Map(),
+      registrations: new Set([registration]),
     };
 
     const channel = this.getOrCreateChannel(mintUrl);
@@ -563,8 +623,8 @@ export class SubscriptionManager {
     return {
       subId,
       unsubscribe: async () => {
-        if (cb) active.callbacks.delete(cb);
-        if (active.callbacks.size === 0) {
+        active.registrations.delete(registration);
+        if (active.registrations.size === 0) {
           await this.unsubscribe(mintUrl, subId);
         }
       },

@@ -286,14 +286,23 @@ export class ProofStateWatcherService {
         await subscription.unsubscribe();
         return;
       }
-      const activeYs = new Set(active.map((target) => yHexBySecret.get(target.secret)!));
+      // Install cleanup handles synchronously before yielding to stale-filter removal so
+      // concurrent finalization/untrust calls during those awaits find and release them.
+      const activeYs = new Set<string>();
+      for (const target of active) {
+        const key = toKey(mintUrl, target.secret);
+        const y = yHexBySecret.get(target.secret)!;
+        activeYs.add(y);
+        this.unsubscribeByKey.set(key, () => subscription.removeFilter(y));
+      }
       for (const y of filters) {
         if (!activeYs.has(y)) await subscription.removeFilter(y);
       }
       for (const target of active) {
         const key = toKey(mintUrl, target.secret);
-        const y = yHexBySecret.get(target.secret)!;
-        this.unsubscribeByKey.set(key, () => subscription.removeFilter(y));
+        if (!this.running || this.targetsByProofKey.get(key) !== target) {
+          await this.stopWatching(key);
+        }
       }
     } finally {
       for (const target of watchable) {

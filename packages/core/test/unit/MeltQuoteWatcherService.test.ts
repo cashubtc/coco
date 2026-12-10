@@ -3,10 +3,12 @@ import {
   type MeltQuoteBolt11Response,
   type MeltQuoteOnchainResponse,
 } from '@cashu/cashu-ts';
-import { beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock, spyOn, type Mock } from 'bun:test';
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
-import type { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import type { MintAdapter } from '../../infra/MintAdapter.ts';
+import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import { waitFor } from '../waitFor.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
 import type { MeltQuote } from '../../models/MeltQuote.ts';
@@ -1081,5 +1083,59 @@ describe('MeltQuoteWatcherService', () => {
     expect(subscribe).toHaveBeenCalledTimes(2);
     await watcher.stop();
     expect(unsubscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops polling an expired canonical unpaid melt quote in polling-only mode', async () => {
+    let now = 5_000;
+    const expiry = 10; // expires at 10_000 ms
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
+    let polls = 0;
+    const subs = new SubscriptionManager({
+      mintAdapter: {
+        checkMeltQuote: mock(async () => {
+          polls++;
+          return {
+            quote: quoteId,
+            request: 'lnbc1test',
+            amount: Amount.from(10),
+            unit: 'sat',
+            fee_reserve: Amount.from(1),
+            expiry,
+            state: 'UNPAID' as const,
+            payment_preimage: null,
+          };
+        }),
+      } as unknown as MintAdapter,
+      options: { fastPollingIntervalMs: 5 },
+      logger: new NullLogger(),
+    });
+    const recordMeltQuoteObservation = mock(async (quote: MeltQuote) => quote);
+    const watcher = new MeltQuoteWatcherService(
+      subs,
+      { isTrustedMint: mock(async () => true) } as unknown as MintService,
+      makeQuoteLifecycle({
+        getPendingMeltQuotes: mock(async () => [makeBolt11Quote({ expiry, state: 'UNPAID' })]),
+        recordMeltQuoteObservation,
+      }),
+      bus,
+      new NullLogger(),
+      { watchExistingPendingQuotesOnStart: true },
+    );
+
+    try {
+      await watcher.start();
+      await waitFor(() => recordMeltQuoteObservation.mock.calls.length === 1, 1000);
+
+      // Cross expiry while mint continues returning unchanged UNPAID.
+      now = 10_000;
+      await waitFor(() => recordMeltQuoteObservation.mock.calls.length === 2, 1000);
+      const pollsAtRetirement = polls;
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(polls).toBe(pollsAtRetirement);
+    } finally {
+      await watcher.stop();
+      subs.dispose();
+      dateSpy.mockRestore();
+    }
   });
 });

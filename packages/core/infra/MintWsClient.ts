@@ -105,10 +105,15 @@ export class MintWsClient {
       params: { kind, subId, filters },
       id,
     };
-    this.sendRaw(req);
+    if (!this.sendRaw(req)) {
+      this.pendingSubscribeById.delete(id);
+    }
   }
 
   unsubscribe(subId: string): void {
+    for (const [id, pendingSubId] of this.pendingSubscribeById) {
+      if (pendingSubId === subId) this.pendingSubscribeById.delete(id);
+    }
     if (!this.connection?.open) return;
     const req: WsRequest = {
       jsonrpc: '2.0',
@@ -136,13 +141,15 @@ export class MintWsClient {
     this.retireConnection();
   }
 
-  private sendRaw(req: WsRequest): void {
+  private sendRaw(req: WsRequest): boolean {
     const connection = this.connection;
-    if (!connection?.open) return;
+    if (!connection?.open) return false;
     try {
       connection.socket.send(JSON.stringify(req));
+      return true;
     } catch (err) {
       this.logger?.error('WS send error', { mintUrl: this.mintUrl, err });
+      return false;
     }
   }
 

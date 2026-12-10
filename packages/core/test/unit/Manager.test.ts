@@ -1164,6 +1164,12 @@ describe('initializeCoco', () => {
 
       await manager.dispose();
       await manager.ensureSubscriptions();
+      await expect(
+        manager.subscriptions.subscribe('https://mint.test', 'proof_state', ['y1']),
+      ).rejects.toThrow(/disposed/i);
+      await expect(
+        manager.subscriptions.subscribeBatch('https://mint.test', 'proof_state', ['y1', 'y2']),
+      ).rejects.toThrow(/disposed/i);
 
       expect(manager['mintOperationWatcher']?.isRunning()).toBe(false);
       expect(manager['proofStateWatcher']?.isRunning()).toBe(false);

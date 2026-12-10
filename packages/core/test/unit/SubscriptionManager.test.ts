@@ -1,5 +1,5 @@
 import { Amount, JSONInt } from '@cashu/cashu-ts';
-import { afterEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
 import type { WebSocketEvent, WebSocketLike } from '../../infra/MintWsClient.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
@@ -481,5 +481,260 @@ describe('SubscriptionManager', () => {
     await waitFor(() => throwAttempts >= 2);
     expect(throwAttempts).toBe(2);
     await throwSub.unsubscribe();
+  });
+
+  it('tracks deduplication per callback so late joiners see SPENT and failures only retry the failing callback', async () => {
+    let polls = 0;
+    const checkProofStates = mock(async (_url: string, ys: string[]) => {
+      polls++;
+      return ys.map((Y) => ({ Y, state: 'SPENT' }));
+    });
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter({
+          checkProofStates: checkProofStates as unknown as MintAdapter['checkProofStates'],
+        }),
+        options: { fastPollingIntervalMs: 5 },
+        logger: new NullLogger(),
+      }),
+    );
+
+    const firstReceived: unknown[] = [];
+    const first = await manager.subscribe(mintUrl, 'proof_state', ['y1'], (p) => {
+      firstReceived.push(p);
+    });
+    await waitFor(() => firstReceived.length === 1);
+
+    // Second subscriber joins the same shared subscription after SPENT was already delivered to first.
+    let secondAttempts = 0;
+    const second = await manager.subscribe(mintUrl, 'proof_state', ['y1'], () => {
+      secondAttempts++;
+      if (secondAttempts === 1) throw new Error('transient failure');
+    });
+
+    await waitFor(() => secondAttempts >= 2 && polls >= 4);
+    expect(secondAttempts).toBe(2);
+    // First subscriber already succeeded and must not receive duplicates when second joins or retries.
+    expect(firstReceived).toHaveLength(1);
+
+    await first.unsubscribe();
+    await second.unsubscribe();
+  });
+
+  it('normalizes melt change amounts (including 2^54 BigInt), tracks on-chain outpoint, and re-delivers across expiry', async () => {
+    const sockets: ControlledSocket[] = [];
+    const bigAmount = 2n ** 54n;
+    const changeEntryHttp = { id: 'k1', amount: Amount.from(bigAmount), C_: '02'.padEnd(66, 'a') };
+    const futureExpiry = Math.floor(Date.now() / 1000) + 3600;
+    let bolt11Polls = 0;
+    const checkMeltQuote = mock(async () => {
+      bolt11Polls++;
+      return {
+        quote: 'm1',
+        state: 'PAID',
+        expiry: futureExpiry,
+        payment_preimage: 'preimage-1',
+        change: [changeEntryHttp],
+      };
+    });
+    const checkMeltQuoteOnchain = mock(() => new Promise(() => {}));
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter({
+          checkMeltQuote: checkMeltQuote as unknown as MintAdapter['checkMeltQuote'],
+          checkMeltQuoteOnchain:
+            checkMeltQuoteOnchain as unknown as MintAdapter['checkMeltQuoteOnchain'],
+        }),
+        wsFactory: () => {
+          const socket = new ControlledSocket();
+          sockets.push(socket);
+          return socket;
+        },
+        options: { fastPollingIntervalMs: 5, slowPollingIntervalMs: 5 },
+        logger: new NullLogger(),
+      }),
+    );
+
+    const bolt11Events: unknown[] = [];
+    const bolt11Sub = await manager.subscribe(mintUrl, 'bolt11_melt_quote', ['m1'], (p) => {
+      bolt11Events.push(p);
+    });
+    const socket = sockets[0]!;
+    socket.emit('open');
+
+    // WS frame carries raw 2^54 bigint denomination; must not throw in JSON.stringify.
+    socket.notify(bolt11Sub.subId, {
+      quote: 'm1',
+      state: 'PAID',
+      expiry: futureExpiry,
+      payment_preimage: 'preimage-1',
+      change: [{ id: 'k1', amount: bigAmount, C_: '02'.padEnd(66, 'a') }],
+    });
+    expect(bolt11Events).toHaveLength(1);
+
+    // Subsequent HTTP poll returning identical change with cashu-ts Amount must deduplicate.
+    await waitFor(() => bolt11Polls >= 2);
+    expect(bolt11Events).toHaveLength(1);
+
+    // On-chain melt quote delivers a later outpoint update even when state and expiry match.
+    const onchainEvents: Array<{ outpoint?: string }> = [];
+    const onchainSub = await manager.subscribe<{ outpoint?: string }>(
+      mintUrl,
+      'onchain_melt_quote',
+      ['oc1'],
+      (p) => {
+        onchainEvents.push(p);
+      },
+    );
+    socket.notify(onchainSub.subId, { quote: 'oc1', state: 'PAID', expiry: futureExpiry });
+    socket.notify(onchainSub.subId, {
+      quote: 'oc1',
+      state: 'PAID',
+      expiry: futureExpiry,
+      outpoint: 'txid:0',
+    });
+    expect(onchainEvents.map((e) => e.outpoint)).toEqual([undefined, 'txid:0']);
+
+    // Unchanged UNPAID melt quote re-delivers once when the clock crosses expiry so watchers retire it.
+    let now = Date.now();
+    const shortExpiry = Math.floor(now / 1000) + 10;
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const unpaidEvents: unknown[] = [];
+      const unpaidSub = await manager.subscribe(mintUrl, 'bolt11_melt_quote', ['u1'], (p) => {
+        unpaidEvents.push(p);
+      });
+      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
+      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
+      expect(unpaidEvents).toHaveLength(1);
+      now = shortExpiry * 1000;
+      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
+      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
+      expect(unpaidEvents).toHaveLength(2);
+      await unpaidSub.unsubscribe();
+    } finally {
+      dateSpy.mockRestore();
+    }
+
+    await bolt11Sub.unsubscribe();
+    await onchainSub.unsubscribe();
+  });
+
+  it('resets poller to fast interval when an idle socket disconnects during an in-flight poll', async () => {
+    let now = 1000;
+    const timers = new Map<number, { callback: () => void; delay: number }>();
+    let nextTimer = 0;
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: () => void,
+      delay = 0,
+    ) => {
+      const id = ++nextTimer;
+      timers.set(id, { callback, delay });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation((id) => {
+      timers.delete(id as unknown as number);
+    });
+    try {
+      let finishPoll!: () => void;
+      const checkProofStates = mock(
+        () =>
+          new Promise<Array<{ Y: string; state: string }>>((resolve) => {
+            finishPoll = () => resolve([{ Y: 'y1', state: 'UNSPENT' }]);
+          }),
+      );
+      const sockets: ControlledSocket[] = [];
+      const manager = track(
+        new SubscriptionManager({
+          mintAdapter: createMockMintAdapter({
+            checkProofStates: checkProofStates as unknown as MintAdapter['checkProofStates'],
+          }),
+          wsFactory: () => {
+            const socket = new ControlledSocket();
+            sockets.push(socket);
+            return socket;
+          },
+          options: { fastPollingIntervalMs: 20, slowPollingIntervalMs: 100 },
+          logger: new NullLogger(),
+        }),
+      );
+
+      const first = await manager.subscribe(mintUrl, 'proof_state', ['y1']);
+      sockets[0]!.emit('open'); // poller switches to slow (100ms) while poll #1 is in flight
+      await first.unsubscribe(); // disconnects idle socket and must reset poller to fast (20ms)
+
+      const second = await manager.subscribe(mintUrl, 'proof_state', ['y2']);
+      // Replacement socket has not opened yet; finishing poll #1 must schedule at fast interval (20ms).
+      finishPoll();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect([...timers.values()].map((t) => t.delay)).toEqual([20]);
+      await second.unsubscribe();
+    } finally {
+      dateSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+  });
+
+  it('cleans up pending WebSocket subscribe IDs on send error and pre-ack unsubscribe', async () => {
+    const sockets: ControlledSocket[] = [];
+    let failSend = true;
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter(),
+        wsFactory: () => {
+          const socket = new ControlledSocket();
+          const originalSend = socket.send.bind(socket);
+          socket.send = (data: string) => {
+            if (failSend) throw new Error('socket write failed');
+            originalSend(data);
+          };
+          sockets.push(socket);
+          return socket;
+        },
+        logger: new NullLogger(),
+      }),
+    );
+
+    const keepOpen = await manager.subscribe(mintUrl, 'proof_state', ['keep']);
+    sockets[0]!.emit('open'); // fails send for keepOpen -> pendingSubscribeById must stay empty
+    const wsInternals = (
+      manager as unknown as {
+        channels: Map<string, { ws: { pendingSubscribeById: Map<number, string> } }>;
+      }
+    ).channels.get(mintUrl)!.ws;
+    expect(wsInternals.pendingSubscribeById.size).toBe(0);
+
+    failSend = false;
+    const transient = await manager.subscribe(mintUrl, 'proof_state', ['transient']);
+    expect(wsInternals.pendingSubscribeById.size).toBe(1);
+    await transient.unsubscribe();
+    expect(wsInternals.pendingSubscribeById.size).toBe(0);
+
+    await keepOpen.unsubscribe();
+  });
+
+  it('rejects subscribe and subscribeBatch after dispose without opening channels', async () => {
+    const sockets: ControlledSocket[] = [];
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: createMockMintAdapter(),
+        wsFactory: () => {
+          const socket = new ControlledSocket();
+          sockets.push(socket);
+          return socket;
+        },
+        logger: new NullLogger(),
+      }),
+    );
+
+    manager.dispose();
+
+    await expect(manager.subscribe(mintUrl, 'proof_state', ['y1'])).rejects.toThrow(/disposed/i);
+    await expect(manager.subscribeBatch(mintUrl, 'proof_state', ['y1', 'y2'])).rejects.toThrow(
+      /disposed/i,
+    );
+    expect(sockets).toHaveLength(0);
   });
 });

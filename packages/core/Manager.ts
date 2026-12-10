@@ -581,7 +581,7 @@ export class Manager {
     await this.meltQuoteWatcher?.stop();
     await this.mintOperationProcessor?.stop();
     await this.pluginHost.dispose();
-    this.subscriptions.closeAll();
+    this.subscriptions.dispose();
   }
 
   off<E extends keyof CoreEvents>(
