@@ -8,7 +8,7 @@ import {
 } from '@cashu/cashu-ts';
 import { createStrictWallet } from '@core/infra/StrictWallet.ts';
 import { normalizeUnit } from '@core/amounts.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import { createKeyChain, normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type {
@@ -45,7 +45,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
         throw new ProofValidationError('Receive signature does not match allocated output');
       }
       const keyset = metadata.keysets.find((keyset) => keyset.id === signature.id);
-      if (!keyset || normalizeUnit(keyset.unit) !== normalizeUnit(unit)) {
+      if (!keyset || normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit)) {
         throw new ProofValidationError('Receive output keyset is missing or has a different unit');
       }
       return output.toProof(signature, { id: keyset.id, keys: keyset.keypairs as Keys });

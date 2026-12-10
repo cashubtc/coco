@@ -2,6 +2,7 @@ import type { Keys, Proof, Wallet } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
 import type { Keyset } from '@core/models/Keyset.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
+import { normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 import { deserializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 
 /** Remote restoration and local unblinding only. The owning workflow persists candidate proofs. */
@@ -54,7 +55,7 @@ export async function restoreOutputProofs(
         throw new ProofValidationError('Restore returned an unknown keyset');
       continue;
     }
-    assertSameUnit(normalizeUnit(keyset.unit), normalizeUnit(unit), 'Restored proof keyset');
+    assertSameUnit(normalizeKeysetUnit(keyset.unit), normalizeUnit(unit), 'Restored proof keyset');
     restored.push(output.toProof(signature, { id: keyset.id, keys: keyset.keypairs as Keys }));
   }
   if (restored.length === 0) return [];

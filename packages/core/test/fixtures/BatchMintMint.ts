@@ -11,6 +11,7 @@ import {
 import { bytesToHex } from '@noble/curves/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { computeYHexForSecrets } from '../../utils.ts';
 
 type Method = 'bolt11' | 'bolt12' | 'onchain';
 type WireOutput = { id: string; amount: number; B_: string };
@@ -90,7 +91,10 @@ export class FakeBatchMint {
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
+  /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
   restoredProofState: 'UNSPENT' | 'PENDING' | 'SPENT' = 'UNSPENT';
+  /** The Ys of swap inputs, which `/v1/checkstate` reports as spent. */
+  private readonly spentYs = new Set<string>();
   onBatchReceived?: () => void;
   private pendingIssuance?: Promise<unknown>;
   /** `legacy` verifies NUT-20 signatures as mints that predate the amended message do. */
@@ -103,6 +107,8 @@ export class FakeBatchMint {
   onBatchIssued?: () => Promise<void> | void;
   /** Rejections for the next swaps, in order. A swap with none queued signs its outputs. */
   readonly swapRejections: MintRejection[] = [];
+  /** How many of the next swaps sign their outputs and then lose the response. */
+  droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
   /** Further `/v1/keysets` entries the mint advertises without serving keys for them. */
@@ -236,7 +242,16 @@ export class FakeBatchMint {
     if (path === '/v1/swap') {
       const rejection = this.swapRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
-      return json({ signatures: this.sign(body.outputs as WireOutput[]) });
+      const signatures = this.sign(body.outputs as WireOutput[]);
+      for (const Y of computeYHexForSecrets(
+        (body.inputs as Array<{ secret: string }>).map(({ secret }) => secret),
+      ))
+        this.spentYs.add(Y);
+      if (this.droppedSwapResponses > 0) {
+        this.droppedSwapResponses--;
+        throw new TypeError('connection reset');
+      }
+      return json({ signatures });
     }
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
@@ -279,7 +294,7 @@ export class FakeBatchMint {
       return json({
         states: (body.Ys as string[]).map((Y) => ({
           Y,
-          state: this.restoredProofState,
+          state: this.spentYs.has(Y) ? 'SPENT' : this.restoredProofState,
           witness: null,
         })),
       });

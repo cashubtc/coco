@@ -22,7 +22,7 @@ import type { MintSwapOperation } from './MintSwapOperation.ts';
 import { isMintSwapAutomaticState, isMintSwapTerminalState } from './MintSwapOperation.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import type { MintScopedLock } from '../MintScopedLock.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import { createKeyChain, normalizeKeysetUnit } from '../../proofs/KeysetSelection.ts';
 import { generateSubId, getSecretsFromSerializedOutputData } from '../../utils.ts';
 import { OperationInProgressError, ProofValidationError } from '../../models/Error.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
@@ -406,7 +406,7 @@ export class MintSwapOperationService {
         metadata.keysets.some(
           (keyset) =>
             keyset.active &&
-            keyset.unit === 'sat' &&
+            normalizeKeysetUnit(keyset.unit) === 'sat' &&
             (keysetId === undefined || keyset.id === keysetId),
         ),
       )
