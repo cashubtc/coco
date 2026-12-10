@@ -68,7 +68,12 @@ export interface CoreTransaction {
   >;
   readonly paymentRequestReceiveAttempts: Pick<
     PaymentRequestReceiveAttemptRepository,
-    'getByRequestOperationId'
+    | 'getByRequestOperationId'
+    | 'getByPayloadHash'
+    | 'getByRequestIdAndPayloadHash'
+    | 'getByTransportMessageId'
+    | 'create'
+    | 'update'
   >;
   readonly sendOperations: Pick<
     SendOperationRepository,
