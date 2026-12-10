@@ -1,11 +1,10 @@
 import {
   Mint,
-  Wallet,
   normalizeProofAmounts,
   type OutputDataCreator,
   type OutputDataLike,
 } from '@cashu/cashu-ts';
-import { unwrapKeysetRejection } from '@core/infra/KeysetRejection.ts';
+import { createStrictWallet } from '@core/infra/StrictWallet.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { SendRemote, SendRemoteSession } from '@core/operations/send/SendRemote.ts';
@@ -25,7 +24,7 @@ export class CashuSendRemote implements SendRemote {
 
   open(metadata: MintMetadata, unit: string): SendRemoteSession {
     const mintUrl = metadata.mint.mintUrl;
-    const wallet = new Wallet(
+    const wallet = createStrictWallet(
       new Mint(mintUrl, {
         customRequest: this.requests.getRequestFn(mintUrl),
         authProvider: this.mint.getAuthProvider(mintUrl),
@@ -33,8 +32,6 @@ export class CashuSendRemote implements SendRemote {
       {
         unit,
         outputDataCreator: this.outputDataCreator,
-        // Keysets come only from Coco's snapshot, so a keyset Coco gates out is never loaded.
-        strictCachedKeysets: true,
         // Send preparation already committed these inputs. Preserve their order on every replay.
         selectProofs: (proofs) => ({ keep: [], send: normalizeProofAmounts(proofs) }),
       },
@@ -47,16 +44,14 @@ export class CashuSendRemote implements SendRemote {
       swap: (request) => {
         const data = deserializeOutputData(request.outputData);
         const keysetId = getOutputKeysetId([...data.keep, ...data.send]);
-        return unwrapKeysetRejection(
-          wallet.send(
-            request.amount,
-            request.inputProofs,
-            { keysetId },
-            {
-              send: { type: 'custom', data: data.send },
-              keep: { type: 'custom', data: data.keep },
-            },
-          ),
+        return wallet.send(
+          request.amount,
+          request.inputProofs,
+          { keysetId },
+          {
+            send: { type: 'custom', data: data.send },
+            keep: { type: 'custom', data: data.keep },
+          },
         );
       },
       checkProofStates: (proofs) => wallet.checkProofsStates(proofs),
@@ -65,15 +60,13 @@ export class CashuSendRemote implements SendRemote {
       reclaim: (proofs, outputs) => {
         const data = deserializeOutputData(outputs).keep;
         const keysetId = getOutputKeysetId(data);
-        return unwrapKeysetRejection(
-          wallet.receive(
-            { mint: mintUrl, proofs, unit },
-            { keysetId },
-            {
-              type: 'custom',
-              data,
-            },
-          ),
+        return wallet.receive(
+          { mint: mintUrl, proofs, unit },
+          { keysetId },
+          {
+            type: 'custom',
+            data,
+          },
         );
       },
     };

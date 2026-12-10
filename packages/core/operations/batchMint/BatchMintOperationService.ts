@@ -1,6 +1,5 @@
 import { Amount, CTSError, type Proof } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
-import { unwrapKeysetRejection } from '@core/infra/KeysetRejection.ts';
 import type { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
@@ -361,7 +360,7 @@ export class BatchMintOperationService {
       )
         throw new Error('Prepared Batch Mint outputs differ from the persisted request');
       submitted = true;
-      proofs = await unwrapKeysetRejection(wallet.completeBatchMint(preview));
+      proofs = await wallet.completeBatchMint(preview);
     } catch (error) {
       if (submitted && isBatchMintIncompatibility(error))
         this.markBatchMintUnavailable(operation.mintUrl, operation.method, error);

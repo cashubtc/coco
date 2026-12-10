@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { Amount } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { MintOperationError } from '../../models/Error.ts';
@@ -193,5 +195,31 @@ describe('Keyset rejection', () => {
       h.coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 10, locked: true }),
     ).rejects.toThrow('NUT-20');
     expect(h.mint.requests).toHaveLength(start + 1);
+  });
+
+  it('constructs runtime Wallet instances only through createStrictWallet (except Sweep)', () => {
+    const coreRoot = join(import.meta.dir, '../..');
+    const excludedDirs = new Set(['dist', 'node_modules', 'test', 'coverage']);
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          if (!excludedDirs.has(entry.name)) walk(join(dir, entry.name));
+        } else if (entry.name.endsWith('.ts')) {
+          files.push(join(dir, entry.name));
+        }
+      }
+    };
+    walk(coreRoot);
+
+    const directWalletSites = files
+      .filter((file) => /\bnew\s+Wallet\s*\(/.test(readFileSync(file, 'utf8')))
+      .map((file) => relative(coreRoot, file).replaceAll('\\', '/'))
+      .sort();
+
+    expect(directWalletSites).toEqual([
+      'infra/StrictWallet.ts',
+      'services/WalletRestoreService.ts',
+    ]);
   });
 });

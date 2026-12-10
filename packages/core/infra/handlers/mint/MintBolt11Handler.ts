@@ -1,6 +1,5 @@
 import { Amount, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
-import { unwrapKeysetRejection } from '@core/infra/KeysetRejection.ts';
 import { assertSameUnit } from '@core/amounts';
 import type {
   CreateMintQuoteContext,
@@ -97,17 +96,15 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
     const signingOptions = await this.getMintQuoteSigningOptions(ctx.operation.pubkey);
 
     try {
-      const proofs = await unwrapKeysetRejection(
-        ctx.wallet.mintProofs(
-          'bolt11',
-          ctx.operation.amount,
-          submissionQuote(ctx.operation),
-          { ...signingOptions, keysetId: outputData.keep[0]!.blindedMessage.id },
-          {
-            type: 'custom',
-            data: outputData.keep,
-          },
-        ),
+      const proofs = await ctx.wallet.mintProofs(
+        'bolt11',
+        ctx.operation.amount,
+        submissionQuote(ctx.operation),
+        { ...signingOptions, keysetId: outputData.keep[0]!.blindedMessage.id },
+        {
+          type: 'custom',
+          data: outputData.keep,
+        },
       );
 
       return { status: 'ISSUED', proofs };
@@ -188,17 +185,15 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
       const outputData = deserializeOutputData(ctx.operation.outputData);
       try {
         const signingOptions = await this.getMintQuoteSigningOptions(ctx.operation.pubkey);
-        const proofs = await unwrapKeysetRejection(
-          ctx.wallet.mintProofs(
-            'bolt11',
-            ctx.operation.amount,
-            submissionQuote(ctx.operation),
-            { ...signingOptions, keysetId: outputData.keep[0]!.blindedMessage.id },
-            {
-              type: 'custom',
-              data: outputData.keep,
-            },
-          ),
+        const proofs = await ctx.wallet.mintProofs(
+          'bolt11',
+          ctx.operation.amount,
+          submissionQuote(ctx.operation),
+          { ...signingOptions, keysetId: outputData.keep[0]!.blindedMessage.id },
+          {
+            type: 'custom',
+            data: outputData.keep,
+          },
         );
 
         return { status: 'ISSUED', proofs };
