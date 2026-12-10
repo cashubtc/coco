@@ -9,11 +9,7 @@ import {
   ODD_Y_LEGACY_PUBLIC_KEY,
   ODD_Y_SECRET_KEY,
 } from '../fixtures/P2pkKeys.ts';
-import {
-  ProofValidationError,
-  ReceiveOperationConflictError,
-  UnknownMintError,
-} from '../../models/Error.ts';
+import { ProofValidationError, OperationStateError, UnknownMintError } from '../../models/Error.ts';
 import {
   createReceiveEnvironment,
   ReceiveTestRepositories,
@@ -251,9 +247,7 @@ describe('Receive preparation and execution', () => {
     expect(await env.repositories.counterRepository.getCounter(receiveMint, receiveKeys)).toEqual(
       before,
     );
-    await expect(env.service.execute(prepared)).rejects.toBeInstanceOf(
-      ReceiveOperationConflictError,
-    );
+    await expect(env.service.execute(prepared)).rejects.toBeInstanceOf(OperationStateError);
   });
 
   it('promotes a legacy init atomically using its persisted data and cleans abandoned init rows', async () => {

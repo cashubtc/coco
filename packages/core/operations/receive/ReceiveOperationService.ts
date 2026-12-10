@@ -13,6 +13,7 @@ import type { P2pkSigner } from '@core/keypairs/P2pkSigner.ts';
 import type { Logger } from '@core/logging/Logger.ts';
 import {
   MintOperationError,
+  OperationNotFoundError,
   ProofValidationError,
   ReceiveOperationConflictError,
   TokenValidationError,
@@ -29,6 +30,7 @@ import {
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '@core/utils.ts';
+import { assertPreparedForExecute } from '../ExecuteCommand.ts';
 import { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import {
@@ -189,11 +191,7 @@ export class ReceiveOperationService {
     return this.locked(id, async (publications) => {
       const current = await this.require(id);
       if (current.state === 'finalized') return current;
-      if (current.state !== 'prepared')
-        throw new ReceiveOperationConflictError(
-          id,
-          `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
-        );
+      assertPreparedForExecute('receive', current);
       // Metadata loading can fail without turning a never-submitted operation into executing.
       const remote = await this.openRemote(current);
       const executingInput = {
@@ -451,7 +449,7 @@ export class ReceiveOperationService {
 
   private async require(id: string) {
     const operation = await this.deps.operations.getById(id);
-    if (!operation) throw new ReceiveOperationConflictError(id, `Operation ${id} not found`);
+    if (!operation) throw new OperationNotFoundError('receive', id);
     return operation;
   }
 

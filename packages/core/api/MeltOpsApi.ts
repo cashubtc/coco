@@ -5,6 +5,9 @@ import type {
   PreparedMeltOperation,
 } from '@core/operations/melt';
 import type { MeltMethod, MeltOperationService } from '@core/operations/melt';
+import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
+import { assertPreparedForExecute } from '../operations/ExecuteCommand.ts';
+import { OperationNotFoundError } from '../models/Error.ts';
 import type { MeltQuoteRef, QuoteIdentity } from '../models/QuoteIdentity.ts';
 
 /** Melt methods supported by the default `Manager` wiring. */
@@ -80,11 +83,7 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
     operationOrId: MeltOperation | string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const operation = await this.resolveOperation(operationOrId);
-    if (operation.state !== 'prepared') {
-      throw new Error(
-        `Cannot execute operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
+    assertPreparedForExecute('melt', operation);
 
     return this.meltOperationService.execute(operation.id);
   }
@@ -142,13 +141,8 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    */
   async cancel(operationId: string, reason?: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'prepared') {
-      throw new Error(
-        `Cannot cancel operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
-
-    await this.meltOperationService.rollback(operation.id, reason);
+    assertRollbackCommandState('melt', operation, 'cancel');
+    await this.meltOperationService.rollback(operation.id, reason, 'cancel');
   }
 
   /**
@@ -159,13 +153,8 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    */
   async reclaim(operationId: string, reason?: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'pending') {
-      throw new Error(
-        `Cannot reclaim operation in state '${operation.state}'. Expected 'pending'.`,
-      );
-    }
-
-    await this.meltOperationService.rollback(operation.id, reason);
+    assertRollbackCommandState('melt', operation, 'reclaim');
+    await this.meltOperationService.rollback(operation.id, reason, 'reclaim');
   }
 
   /**
@@ -189,7 +178,7 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
   private async requireOperation(operationId: string): Promise<MeltOperation> {
     const operation = await this.meltOperationService.getOperation(operationId);
     if (!operation) {
-      throw new Error(`Operation ${operationId} not found`);
+      throw new OperationNotFoundError('melt', operationId);
     }
 
     return operation;

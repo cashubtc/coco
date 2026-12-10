@@ -12,6 +12,9 @@ import type {
   SendOperationService,
 } from '../operations/send/SendOperationService';
 import { parseUnitAmount, type UnitAmountLike } from '../amounts.ts';
+import { assertRollbackCommandState } from '../operations/RollbackCommand.ts';
+import { assertPreparedForExecute } from '../operations/ExecuteCommand.ts';
+import { OperationNotFoundError } from '../models/Error.ts';
 
 type NonDefaultSendMethod = Exclude<SendMethod, 'default'>;
 
@@ -97,11 +100,7 @@ export class SendOpsApi {
     options?: ExecuteSendOptions,
   ): Promise<{ operation: PendingSendOperation; token: Token }> {
     const operation = await this.resolveOperation(operationOrId);
-    if (operation.state !== 'prepared') {
-      throw new Error(
-        `Cannot execute operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
+    assertPreparedForExecute('send', operation);
 
     return this.sendOperationService.execute(operation, options);
   }
@@ -142,13 +141,8 @@ export class SendOpsApi {
    */
   async cancel(operationId: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'prepared') {
-      throw new Error(
-        `Cannot cancel operation in state '${operation.state}'. Expected 'prepared'.`,
-      );
-    }
-
-    await this.sendOperationService.rollback(operation.id);
+    assertRollbackCommandState('send', operation, 'cancel');
+    await this.sendOperationService.rollback(operation.id, undefined, 'cancel');
   }
 
   /**
@@ -164,13 +158,8 @@ export class SendOpsApi {
    */
   async reclaim(operationId: string): Promise<void> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'pending') {
-      throw new Error(
-        `Cannot reclaim operation in state '${operation.state}'. Expected 'pending'.`,
-      );
-    }
-
-    await this.sendOperationService.rollback(operation.id);
+    assertRollbackCommandState('send', operation, 'reclaim');
+    await this.sendOperationService.rollback(operation.id, undefined, 'reclaim');
   }
 
   /**
@@ -212,7 +201,7 @@ export class SendOpsApi {
   private async requireOperation(operationId: string): Promise<SendOperation> {
     const operation = await this.sendOperationService.getOperation(operationId);
     if (!operation) {
-      throw new Error(`Operation ${operationId} not found`);
+      throw new OperationNotFoundError('send', operationId);
     }
 
     return operation;

@@ -1,5 +1,6 @@
 import { Amount, type Proof, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { unblindMeltChange } from './MeltChange.ts';
+import { MeltNonPaymentContradictedError } from './MeltNonPaymentContradictedError.ts';
 import { allowsOrdinaryWork, type OrdinaryChildAuthority } from '../mintSwap/MintSwapOperation.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { MeltOperationRepository, ProofRepository } from '../../repositories';
@@ -9,6 +10,7 @@ import type {
   InitMeltOperation,
   MeltMethodFinalizedData,
   MeltOperation,
+  MeltOperationState,
   PendingMeltOperation,
   PreparedMeltOperation,
   RollingBackMeltOperation,
@@ -17,6 +19,7 @@ import { hasPreparedData } from './MeltOperation';
 import type {
   MeltMethod,
   MeltMethodData,
+  MeltMethodRemoteState,
   MeltRemoteResult,
   PendingCheckResult,
 } from './MeltMethodHandler';
@@ -31,10 +34,15 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils';
-import { ProofValidationError } from '../../models/Error';
+import {
+  OperationNotFoundError,
+  OperationStateError,
+  ProofValidationError,
+} from '../../models/Error';
 import type { MintAdapter } from '@core/infra';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt';
 import { MintScopedLock } from '../MintScopedLock';
+import { assertRollbackCommandState, type RollbackCommand } from '../RollbackCommand.ts';
 import { OperationIdLock } from '../OperationIdLock';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
 import { resolveOnchainMeltFeeOption, type MeltQuote } from '../../models/MeltQuote.ts';
@@ -53,6 +61,19 @@ import {
 } from './MeltTransitions.ts';
 import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
+
+const meltFinalizeStates = ['pending', 'executing', 'finalized'] as const;
+
+function reclaimQuoteStateError(
+  operationId: string,
+  state: MeltOperationState,
+  quoteState: Exclude<MeltMethodRemoteState, 'UNPAID'>,
+): OperationStateError {
+  return new OperationStateError(
+    { operationType: 'melt', operationId, state, expectedStates: ['pending'], quoteState },
+    `Cannot rollback pending operation: quote state is ${quoteState}`,
+  );
+}
 
 type MeltOperationQueries = Pick<
   MeltOperationRepository,
@@ -156,10 +177,19 @@ export class MeltOperationService {
   async prepare(operationId: string): Promise<PreparedMeltOperation> {
     await this.assertCanPay(operationId);
     const operation = await this.requireOperation(operationId);
-    if (operation.state !== 'init' || !operation.quoteId) {
-      throw new Error(
+    if (operation.state !== 'init') {
+      throw new OperationStateError(
+        {
+          operationType: 'melt',
+          operationId,
+          state: operation.state,
+          expectedStates: ['init'],
+        },
         `Cannot prepare operation ${operationId}: expected quote-bound state 'init' but found '${operation.state}'`,
       );
+    }
+    if (!operation.quoteId) {
+      throw new Error(`Cannot prepare Melt Operation ${operationId}: missing quote ID`);
     }
     const quote = await this.dependencies.quoteLifecycle.requireMeltQuoteRefForPrepare({
       mintUrl: operation.mintUrl,
@@ -246,9 +276,16 @@ export class MeltOperationService {
     const releaseLock = await this.operationIdLock.acquire(operationId);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
-      if (!current || current.state !== 'prepared') {
-        throw new Error(
-          `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
+      if (!current) throw new OperationNotFoundError('melt', operationId);
+      if (current.state !== 'prepared') {
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: current.state,
+            expectedStates: ['prepared'],
+          },
+          `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current.state}'`,
         );
       }
       const authorizationNow = Date.now();
@@ -258,7 +295,19 @@ export class MeltOperationService {
         'effect',
       );
       if (!authorization.changed || authorization.operation.state !== 'executing') {
-        throw new Error(`Melt operation ${operationId} could not be authorized`);
+        const quoteState = authorization.blockingQuoteState;
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: authorization.operation.state,
+            expectedStates: ['prepared'],
+            quoteState,
+          },
+          quoteState
+            ? `Cannot execute melt operation: quote is ${quoteState}`
+            : `Melt operation ${operationId} could not be authorized`,
+        );
       }
       const executing = authorization.operation;
       await this.publishProofState(
@@ -323,7 +372,15 @@ export class MeltOperationService {
       const current = await this.requireOperation(operationId);
       if (current.state === 'finalized') return this.finalizeResult(current);
       if (current.state !== 'pending' && current.state !== 'executing') {
-        throw new Error(`Cannot finalize operation in state ${current.state}`);
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: current.state,
+            expectedStates: meltFinalizeStates,
+          },
+          `Cannot finalize operation in state ${current.state}`,
+        );
       }
       let quote = options.canonicalQuote;
       if (!quote || (quote.state === 'PAID' && !Array.isArray(quote.change))) {
@@ -334,7 +391,16 @@ export class MeltOperationService {
         );
       }
       if (quote.state !== 'PAID') {
-        throw new Error(`Cannot finalize operation from quote state ${quote.state}`);
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: current.state,
+            expectedStates: meltFinalizeStates,
+            quoteState: quote.state,
+          },
+          `Cannot finalize operation from quote state ${quote.state}`,
+        );
       }
       return this.finalizeResult(await this.applyPaid(current, quote));
     } finally {
@@ -342,11 +408,16 @@ export class MeltOperationService {
     }
   }
 
-  async rollback(operationId: string, reason = 'Rolled back'): Promise<void> {
+  async rollback(
+    operationId: string,
+    reason = 'Rolled back',
+    command?: RollbackCommand,
+  ): Promise<void> {
     await this.assertCanResolve(operationId);
     const releaseLock = await this.operationIdLock.acquire(operationId);
     try {
       const operation = await this.requireOperation(operationId);
+      if (command) assertRollbackCommandState('melt', operation, command);
       if (operation.state === 'prepared') {
         const now = Date.now();
         const result = await this.runChecked(operationId, (tx) =>
@@ -356,7 +427,15 @@ export class MeltOperationService {
         return;
       }
       if (operation.state !== 'pending') {
-        throw new Error(`Cannot rollback operation in state ${operation.state}`);
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: operation.state,
+            expectedStates: ['prepared', 'pending'],
+          },
+          `Cannot rollback operation in state ${operation.state}`,
+        );
       }
       const quote = await this.dependencies.quoteLifecycle.refreshMeltQuote(
         operation.mintUrl,
@@ -364,9 +443,14 @@ export class MeltOperationService {
         operation.quoteId,
       );
       if (quote.state !== 'UNPAID') {
-        throw new Error(`Cannot rollback pending operation: quote state is ${quote.state}`);
+        throw reclaimQuoteStateError(operationId, operation.state, quote.state);
       }
       await this.releaseAfterNonPayment(operation, quote, reason);
+    } catch (error) {
+      if (error instanceof MeltNonPaymentContradictedError) {
+        throw reclaimQuoteStateError(operationId, error.operationState, error.quoteState);
+      }
+      throw error;
     } finally {
       releaseLock();
     }
@@ -378,7 +462,13 @@ export class MeltOperationService {
     try {
       const operation = await this.requireOperation(operationId);
       if (operation.state !== 'pending') {
-        throw new Error(
+        throw new OperationStateError(
+          {
+            operationType: 'melt',
+            operationId,
+            state: operation.state,
+            expectedStates: ['pending'],
+          },
           `Cannot check operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
         );
       }
@@ -841,7 +931,7 @@ export class MeltOperationService {
 
   private async requireOperation(operationId: string): Promise<MeltOperation> {
     const operation = await this.dependencies.meltOperationQueries.getById(operationId);
-    if (!operation) throw new Error(`Operation ${operationId} not found`);
+    if (!operation) throw new OperationNotFoundError('melt', operationId);
     return operation;
   }
 
