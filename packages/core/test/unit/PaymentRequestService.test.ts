@@ -574,6 +574,26 @@ describe('PaymentRequestService', () => {
       });
       expect(result.payableMints).toEqual([testMintUrl]);
     });
+
+    it('keeps requests with supportedMethods inspectable and returns no payable mints', async () => {
+      const pr = new PaymentRequest({
+        transport: [],
+        id: 'request-id-sm',
+        amount: 100,
+        unit: 'sat',
+        mints: [testMintUrl],
+        supportedMethods: [{ method: 'bolt11', fee: 2 }],
+      });
+      const encoded = pr.toEncodedRequest();
+
+      const result = await service.parse(encoded);
+
+      expect(result.paymentRequest.supportedMethods).toEqual([
+        { method: 'bolt11', fee: Amount.from(2) },
+      ]);
+      expect(result.payableMints).toEqual([]);
+      expect(mockBalanceQueries.getBalancesByMint).not.toHaveBeenCalled();
+    });
   });
 
   describe('prepare', () => {
@@ -690,6 +710,29 @@ describe('PaymentRequestService', () => {
           nutroot: { receiverKey: testPubkey },
         }),
         payableMints: [testMintUrl],
+        allowedMints: [testMintUrl],
+        amount: Amount.from(100),
+        unit: 'sat',
+        transport: { type: 'inband' },
+      };
+
+      await expect(service.prepare(request, { mintUrl: testMintUrl })).rejects.toBeInstanceOf(
+        PaymentRequestError,
+      );
+      expect(mockSendOperationService.init).not.toHaveBeenCalled();
+    });
+
+    it('rejects a request with supportedMethods before initializing a send operation', async () => {
+      const request: ResolvedPaymentRequest = {
+        paymentRequest: new PaymentRequest({
+          transport: [],
+          id: 'request-id-sm-prepare',
+          amount: 100,
+          unit: 'sat',
+          mints: [testMintUrl],
+          supportedMethods: [{ method: 'bolt11', fee: 2 }],
+        }),
+        payableMints: [],
         allowedMints: [testMintUrl],
         amount: Amount.from(100),
         unit: 'sat',

@@ -79,6 +79,7 @@ describe('Send fee calculations', () => {
   });
   it.each([
     ['blank', ''],
+    ['whitespace-only', '   '],
     ['upper case', 'SAT'],
   ])('selects proofs on an older keyset whose stored unit is %s', (_name, storedUnit) => {
     const older = { ...keyset(0, false), id: testLegacyMintKeysetId(), unit: storedUnit };

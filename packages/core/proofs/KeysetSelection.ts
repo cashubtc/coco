@@ -9,7 +9,7 @@ import type { Keyset } from '@core/models/Keyset.ts';
  * Coco hands it uses this reading.
  */
 export function normalizeKeysetUnit(unit?: string | null): string {
-  return normalizeUnit(unit || DEFAULT_UNIT, { defaultUnit: DEFAULT_UNIT });
+  return normalizeUnit(unit?.trim() || DEFAULT_UNIT, { defaultUnit: DEFAULT_UNIT });
 }
 
 /**

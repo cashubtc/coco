@@ -209,7 +209,8 @@ export class PaymentRequestService {
 
   /**
    * Prepare a payment request for execution.
-   * @throws PaymentRequestError if the request is locked only with `nutroot`, which Coco cannot pay
+   * @throws PaymentRequestError if the request is locked only with `nutroot` or specifies
+   * `supportedMethods` (`sm`), which Coco cannot pay or price yet
    */
   async prepare(
     request: ResolvedPaymentRequest,
@@ -217,6 +218,11 @@ export class PaymentRequestService {
   ): Promise<PreparedPaymentRequest> {
     const { mintUrl, amount } = options;
     this.assertLockIsPayable(request.paymentRequest);
+    if (this.hasUnsupportedMethodRequirements(request.paymentRequest)) {
+      throw new PaymentRequestError(
+        'Payment request specifies supported payment methods (sm), which Coco cannot validate or price yet',
+      );
+    }
     this.validateMint(mintUrl, request.allowedMints);
     const finalAmount = this.validateAmount(request, amount);
     const preparedRequest = await this.resolvePreparedRequest(request, finalAmount);
@@ -323,6 +329,10 @@ export class PaymentRequestService {
     }
   }
 
+  private hasUnsupportedMethodRequirements(paymentRequest: PaymentRequest): boolean {
+    return Boolean(paymentRequest.supportedMethods?.length);
+  }
+
   private validateMint(mintUrl: string, mints?: string[]): void {
     if (mints && mints.length > 0 && !mints.includes(mintUrl)) {
       throw new PaymentRequestError(
@@ -364,8 +374,9 @@ export class PaymentRequestService {
     amount: Amount = paymentRequest.amount ?? Amount.zero(),
   ): Promise<string[]> {
     if (
-      spendingCondition &&
-      (spendingCondition.kind === 'unsupported' || spendingCondition.kind === 'malformed')
+      this.hasUnsupportedMethodRequirements(paymentRequest) ||
+      (spendingCondition &&
+        (spendingCondition.kind === 'unsupported' || spendingCondition.kind === 'malformed'))
     ) {
       return [];
     }

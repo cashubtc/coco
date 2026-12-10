@@ -23,12 +23,18 @@ Changes from Coco:
 - A payment request locked only with `nutroot` is refused with a `PaymentRequestError` by
   `paymentRequests.parse()` and `prepare()` instead of being paid with unlocked proofs. A request
   with both a NUT-10 and a `nutroot` lock is paid through its NUT-10 lock, as before.
+- A payment request with `supportedMethods` (`sm`) remains inspectable via `paymentRequests.parse()`
+  with `payableMints: []`, and is refused with a `PaymentRequestError` by `prepare()` until Coco
+  validates NUT-05 melt support and prices method fees (`mf`).
 - `wallet.sweep()` rejects a seed that is not a 64-byte `Uint8Array` with a `ProofValidationError`
   before it adds the mint. A seed of 16 to 63 bytes could be swept before.
 - A bolt11 mint quote whose amount differs from the requested amount is rejected, locked or not:
   by cashu-ts for a locked quote, with a `MintQuoteValidationError` for an unlocked one, which was
   not checked before.
 - Restore and Sweep send restore batches no larger than the mint's advertised `max_array_length`.
+- Sweep now uses cashu-ts's `batchRestore()`, which stops strictly after 300 consecutive empty
+  counters (matching NUT-13); older versions could occasionally find proofs just past that gap via
+  pre-dispatched waves. Restore retains the previous wave-based scan.
 
 Changes from cashu-ts that reach Coco callers:
 
@@ -36,15 +42,25 @@ Changes from cashu-ts that reach Coco callers:
   only a genuine instance: an `Amount` copied by prototype or wrapped in a `Proxy` (as reactive
   state libraries do) is rejected.
 - `getDecodedToken` rejects a token in standard base64, as NUT-00 mandates url-safe base64.
-- `getTokenMetadata().incompleteProofs` is now `proofAmounts`.
+- `getTokenMetadata().incompleteProofs` is now `proofAmounts` (amounts only). Callers that inspect
+  proof secrets, locks, or keyset IDs before receiving need a separate decode path
+  (`getDecodedToken(token, [])` throws on shortened keyset IDs when the mint's keysets aren't known
+  yet).
 - `OutputDataLike.spendInfo` is optional.
-- New `creqA` payment request strings are url-safe, and `PaymentRequest.singleUse` can be
-  `undefined`.
+- `new PaymentRequest(...)` now takes an options object instead of positional arguments (passing
+  positional arguments silently produces `undefined` fields), new `creqA` strings are url-safe, and
+  `PaymentRequest.singleUse` can be `undefined`.
 - Keyset choice is version-first: a newer-version keyset wins over a cheaper older one.
+- v2 (`01`-prefix) keysets whose unit contains characters outside `[a-z0-9_-]+` (such as `usd.cent`)
+  now fail NUT-02 keyset ID verification and are skipped during mint sync and Restore rather than
+  scanned.
 - Creating a bolt11 melt quote fails when the mint's `request` differs from the invoice sent.
-- A bolt11 payment preimage that does not match the invoice reads as absent whenever the mint's
-  answer carries the invoice.
-- A quote response with an empty unit, or a unit other than the wallet's, is rejected.
+- On HTTP responses, a bolt11 payment preimage that does not match the invoice (including an empty
+  string) reads as absent whenever the mint's answer carries the invoice. WebSocket (NUT-17) quote
+  notifications bypass cashu-ts HTTP normalization and keep the mint's raw `payment_preimage` value.
+- An HTTP quote response with an empty unit is rejected, and creating a quote rejects a response
+  whose unit differs from the wallet's (refreshing an existing quote does not re-check the unit
+  against the wallet).
 - A melt quote that charges more than the invoice (bolt11) or the explicit amount (bolt12), and an
   onchain melt quote for another amount than requested, are rejected.
 - A bolt12 mint quote for another amount than requested is rejected.
