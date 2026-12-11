@@ -150,6 +150,7 @@ export class MintService {
   private readonly eventBus?: EventBus<CoreEvents>;
   private readonly logger?: Logger;
   private readonly staleGeneration = new Map<string, number>();
+  private nextStaleToken = 0;
   private readonly metadataChangeListeners = new Set<(mintUrl: string) => void>();
 
   constructor(
@@ -251,7 +252,7 @@ export class MintService {
    */
   markMetadataStale(mintUrl: string): void {
     mintUrl = normalizeMintUrl(mintUrl);
-    this.staleGeneration.set(mintUrl, (this.staleGeneration.get(mintUrl) ?? 0) + 1);
+    this.staleGeneration.set(mintUrl, ++this.nextStaleToken);
     this.notifyMetadataChanged(mintUrl);
   }
 

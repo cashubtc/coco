@@ -4,7 +4,11 @@ import { Amount, createNewMintKeys } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
 import { MintOperationError, OutputKeysetInactiveError } from '../../models/Error.ts';
 import type { MintOperation } from '../../operations/mint/MintOperation.ts';
+import { beginMeltExecution } from '../../operations/melt/MeltTransitions.ts';
+import { beginReceiveExecution } from '../../operations/receive/ReceiveTransitions.ts';
+import { beginSendExecution } from '../../operations/send/SendTransitions.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
+import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { createBatchMintHarness, type BatchMintHarness } from '../fixtures/BatchMintHarness.ts';
 import { FakeBatchMint } from '../fixtures/BatchMintMint.ts';
 
@@ -305,6 +309,85 @@ describe('Keyset rejection', () => {
     expect(batchFromListener?.state).toBe('finalized');
     expect(meltPrepared.swapOutputData?.keep[0]?.blindedMessage.id).toBe(h.mint.keysetId());
     expect(h.mint.batchRequests).toHaveLength(1);
+  });
+
+  it('defers Melt metadata events off operationIdLock so a mint:updated listener awaiting execute does not deadlock', async () => {
+    const h = await setup();
+    await fund(h, 'warm', 8);
+    await storeMeltQuote(h, 0, 'melt-reenter');
+    const meltOp = await h.coco.ops.melt.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'melt-reenter' },
+    });
+    const ks = h.mint.keysetId();
+    rotateKeyset(h);
+    let listenerError: unknown;
+    h.coco.once('mint:updated', async () => {
+      listenerError = await h.coco.ops.melt.execute(meltOp.id).catch((caught: unknown) => caught);
+    });
+
+    const outerError = await h.coco.ops.melt.execute(meltOp.id).catch((caught: unknown) => caught);
+    expectInactiveError(outerError, 'melt', meltOp.id, ks);
+    expectInactiveError(listenerError, 'melt', meltOp.id, ks);
+    expect((await h.coco.ops.melt.get(meltOp.id))?.state).toBe('prepared');
+  });
+
+  it('rechecks inactive output keysets inside Send, Receive, and Melt authorization transitions', async () => {
+    const { sender, receiver, token } = await sendToken(4);
+    await fund(sender, 'warm-send', 8);
+    await fund(sender, 'warm-melt', 8);
+
+    const preparedSend = await sender.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    await storeMeltQuote(sender, 0, 'melt-tx');
+    const preparedMelt = await sender.coco.ops.melt.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'melt-tx' },
+    });
+    const preparedReceive = await receiver.coco.ops.receive.prepare({ token });
+
+    // Simulate a concurrent refresh committing keyset retirement right before authorization.
+    const ks = sender.mint.keysetId();
+    for (const h of [sender, receiver]) {
+      const stored = await h.repo.keysetRepository.getKeysetById(mintUrl, ks);
+      await h.repo.keysetRepository.updateKeyset({ ...stored!, active: false });
+    }
+
+    const senderTx = new RepositoryCoreTransactionRunner(sender.repo);
+    const receiverTx = new RepositoryCoreTransactionRunner(receiver.repo);
+    expectInactiveError(
+      await senderTx
+        .run((tx) =>
+          tx.perform(beginSendExecution, { operationId: preparedSend.id, updatedAt: Date.now() }),
+        )
+        .catch((caught: unknown) => caught),
+      'send',
+      preparedSend.id,
+      ks,
+    );
+    expectInactiveError(
+      await senderTx
+        .run((tx) =>
+          tx.perform(beginMeltExecution, { operationId: preparedMelt.id, now: Date.now() }),
+        )
+        .catch((caught: unknown) => caught),
+      'melt',
+      preparedMelt.id,
+      ks,
+    );
+    expectInactiveError(
+      await receiverTx
+        .run((tx) =>
+          tx.perform(beginReceiveExecution, {
+            operationId: preparedReceive.id,
+            updatedAt: Date.now(),
+          }),
+        )
+        .catch((caught: unknown) => caught),
+      'receive',
+      preparedReceive.id,
+      ks,
+    );
+    expect((await sender.coco.ops.send.get(preparedSend.id))?.state).toBe('prepared');
+    expect((await sender.coco.ops.melt.get(preparedMelt.id))?.state).toBe('prepared');
+    expect((await receiver.coco.ops.receive.get(preparedReceive.id))?.state).toBe('prepared');
   });
 
   it('fails a bolt11 Mint on initial 12002 and lets a fresh operation claim the quote on the new keyset', async () => {
