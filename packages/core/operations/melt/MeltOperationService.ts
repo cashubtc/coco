@@ -22,6 +22,7 @@ import type {
 } from './MeltMethodHandler';
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
+import type { DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
@@ -245,6 +246,8 @@ export class MeltOperationService {
     operationId: string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const releaseLock = await this.operationIdLock.acquire(operationId);
+    const metadataPublications: Array<() => Promise<void>> = [];
+    const deferMetadata: DeferPublication = (publish) => metadataPublications.push(publish);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
       if (!current || current.state !== 'prepared') {
@@ -252,7 +255,10 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
+        current.mintUrl,
+        deferMetadata,
+      );
       assertSubmittableOutputKeysets(
         'melt',
         operationId,
@@ -283,6 +289,7 @@ export class MeltOperationService {
         const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
           executing.mintUrl,
           executing.unit,
+          deferMetadata,
         );
         if (executing.needsSwap) {
           const swapped = await handler.swap({
@@ -317,6 +324,7 @@ export class MeltOperationService {
       }
     } finally {
       releaseLock();
+      for (const publish of metadataPublications) await publish();
     }
   }
 

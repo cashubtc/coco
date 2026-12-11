@@ -188,4 +188,60 @@ describe('MintService.refreshAndCommitIfStale', () => {
       false,
     );
   });
+
+  it('keeps stale invalidation tokens unique so an older forced refresh cannot clear a newer rejection', async () => {
+    const { remote, service } = await environment();
+    const observedAt = Math.floor(Date.now() / 1000);
+    const resolvers: Array<() => void> = [];
+    let bothStarted!: () => void;
+    const waitForBoth = new Promise<void>((resolve) => {
+      bothStarted = resolve;
+    });
+    let callCount = 0;
+    remote.fetchMintMetadata.mockImplementation(() => {
+      callCount += 1;
+      const call = callCount;
+      if (call <= 2) {
+        return new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              mintUrl,
+              mintInfo: { ...testMintInfo, name: `Refresh-${call}` },
+              keysets: [{ ...keyset, active: true }],
+              observedAt,
+            }),
+          );
+          if (resolvers.length === 2) bothStarted();
+        });
+      }
+      return Promise.resolve({
+        mintUrl,
+        mintInfo: { ...testMintInfo, name: 'AfterSecondRejection' },
+        keysets: [{ ...keyset, active: false }],
+        observedAt,
+      });
+    });
+
+    // Two concurrent forced refreshes both start under the first invalidation.
+    service.markMetadataStale(mintUrl);
+    const first = service.refreshAndCommitIfStale(mintUrl);
+    const second = service.refreshAndCommitIfStale(mintUrl);
+    await waitForBoth;
+    expect(resolvers).toHaveLength(2);
+
+    // First refresh finishes and clears the first invalidation.
+    resolvers[0]!();
+    await first;
+
+    // A second keyset rejection arrives before the slower first-wave refresh finishes.
+    service.markMetadataStale(mintUrl);
+    resolvers[1]!();
+    await second;
+
+    // The slower refresh must not clear the second invalidation: the next read must still fetch.
+    const latest = await service.refreshAndCommitIfStale(mintUrl);
+    expect(callCount).toBe(3);
+    expect(latest.mint.mintInfo.name).toBe('AfterSecondRejection');
+    expect(latest.keysets[0]?.active).toBe(false);
+  });
 });

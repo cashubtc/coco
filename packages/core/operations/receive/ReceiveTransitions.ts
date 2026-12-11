@@ -1,6 +1,11 @@
 import { Amount, sumProofs } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
-import { ProofValidationError, ReceiveOperationConflictError } from '@core/models/Error.ts';
+import {
+  OutputKeysetInactiveError,
+  ProofValidationError,
+  ReceiveOperationConflictError,
+} from '@core/models/Error.ts';
+import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import type {
   ReceiveOperation,
   PreparedOrLaterOperation,
@@ -77,6 +82,18 @@ export const beginReceiveExecution = defineTransition(
         `Cannot execute Receive in state '${current.state}'`,
       );
     assertRequest(current);
+    const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+      current.mintUrl,
+      getOutputKeysetIds(current.outputData),
+    );
+    if (inactiveKeysetIds.length > 0) {
+      throw new OutputKeysetInactiveError(
+        'receive',
+        current.id,
+        current.mintUrl,
+        inactiveKeysetIds,
+      );
+    }
     const executing: ExecutingReceiveOperation = {
       ...current,
       state: 'executing',

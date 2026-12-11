@@ -1,8 +1,9 @@
 import { Amount, sumProofs } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
-import { ProofValidationError } from '@core/models/Error.ts';
+import { OutputKeysetInactiveError, ProofValidationError } from '@core/models/Error.ts';
 import type { MeltQuote } from '@core/models/MeltQuote.ts';
 import { resolveOnchainMeltFeeOption } from '@core/models/MeltQuote.ts';
+import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import {
@@ -169,6 +170,13 @@ export const beginMeltExecution = defineTransition<
     return { operation: current, inputProofs: [], changed: false };
   }
   await tx.mintMetadata.assertCanMelt(current.mintUrl, current.method, current.unit);
+  const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+    current.mintUrl,
+    getOutputKeysetIds(current.changeOutputData, current.swapOutputData),
+  );
+  if (inactiveKeysetIds.length > 0) {
+    throw new OutputKeysetInactiveError('melt', current.id, current.mintUrl, inactiveKeysetIds);
+  }
   const quote = await requireQuote(tx, current);
   if (quote.state !== 'UNPAID') {
     throw new Error(`Cannot execute melt operation: quote is ${quote.state}`);

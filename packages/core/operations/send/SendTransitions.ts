@@ -1,6 +1,11 @@
 import { Amount, sumProofs, type Token } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
-import { ProofValidationError, SendOperationConflictError } from '@core/models/Error.ts';
+import {
+  OutputKeysetInactiveError,
+  ProofValidationError,
+  SendOperationConflictError,
+} from '@core/models/Error.ts';
+import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -217,6 +222,13 @@ export const beginSendExecution = defineTransition<
       input.operationId,
       'Swap execution requires a prepared swap request',
     );
+  }
+  const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
+    current.mintUrl,
+    getOutputKeysetIds(current.outputData),
+  );
+  if (inactiveKeysetIds.length > 0) {
+    throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactiveKeysetIds);
   }
 
   const inputProofs = await getOwnedReadyInputs(tx, current);
