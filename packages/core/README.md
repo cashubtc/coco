@@ -82,6 +82,27 @@ operation recovery support.
 
 See [ADR-0013](docs/adr/0013-keep-custom-adapters-with-scoped-compatibility.md) for the rationale.
 
+### Repository value ownership
+
+A repository owns the values it stores. A repository write is the only way to change stored state.
+
+- Mutating a record after passing it to `create`, `update`, `save` or `upsert` must not change what
+  the repository stores, including through nested objects, arrays and byte arrays.
+- Mutating a value returned by a read, a list query, or a write that returns a record must not
+  change stored state, and separate reads must not share mutable nested references.
+- Reading a record, changing it, and expecting the change to persist is not supported. Callers pass
+  the changed record back through an explicit write.
+
+Persistent adapters satisfy this by hydrating fresh rows. The bundled memory repositories satisfy it
+by detaching values on every read and write. `Amount` is exempt: it is immutable, and cashu-ts
+accepts only `Amount` instances it constructed, so a stored instance is shared by reference rather
+than copied.
+
+Value ownership is part of the repository semantics adapters must satisfy, not a signature that the
+unstable contract may relax. The `MintQuoteRepository` and `MeltQuoteRepository` conformance suites
+in [`@cashu/coco-adapter-tests`](../adapter-tests/README.md) assert it from this release onward; a
+custom adapter should pass them against its real backend.
+
 ## Mint Swap operations
 
 Mint Swap moves an exact sat amount between two distinct trusted mints using BOLT11. Its API is
