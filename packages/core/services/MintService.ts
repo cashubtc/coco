@@ -149,6 +149,9 @@ export class MintService {
   private readonly mintAdapter: MintAdapter;
   private readonly eventBus?: EventBus<CoreEvents>;
   private readonly logger?: Logger;
+  private readonly staleGeneration = new Map<string, number>();
+  private nextStaleToken = 0;
+  private readonly metadataChangeListeners = new Set<(mintUrl: string) => void>();
 
   constructor(
     mintRepo: MintRepository,
@@ -231,22 +234,64 @@ export class MintService {
   }
 
   /**
+   * Register a synchronous cache-invalidation listener notified whenever stored metadata for a
+   * mint is committed or marked stale—always before `mint:metadata-refreshed` / `mint:updated`
+   * listeners run, so derived caches (such as `WalletService`) stay coherent with storage.
+   */
+  onMetadataChanged(listener: (mintUrl: string) => void): () => void {
+    this.metadataChangeListeners.add(listener);
+    return () => {
+      this.metadataChangeListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Mark a mint's cached metadata stale in this session (for example, after a NUT-00 12000–12999
+   * keyset rejection) so the next `refreshAndCommitIfStale` fetches fresh keysets regardless of
+   * the normal 5-minute TTL. Also notifies derived caches immediately.
+   */
+  markMetadataStale(mintUrl: string): void {
+    mintUrl = normalizeMintUrl(mintUrl);
+    this.staleGeneration.set(mintUrl, ++this.nextStaleToken);
+    this.notifyMetadataChanged(mintUrl);
+  }
+
+  private notifyMetadataChanged(mintUrl: string): void {
+    for (const listener of this.metadataChangeListeners) {
+      listener(mintUrl);
+    }
+  }
+
+  /**
    * May fetch remotely and independently commit metadata, even if the caller later fails.
    * Fresh metadata needs no transaction. Returns after commit and attempted event publication;
    * listener failures are logged and cannot turn an already committed refresh into a failure.
-   * Older or equal-timestamp observations return the committed snapshot without publishing events.
+   * Older or equal-timestamp observations return the committed snapshot without publishing events,
+   * except that a refresh triggered by `markMetadataStale` still applies on an equal timestamp.
    * Call only outside a Wallet transaction; runtime nesting rejection is not yet universal.
    */
   async refreshAndCommitIfStale(mintUrl: string, defer?: DeferPublication): Promise<MintMetadata> {
     mintUrl = normalizeMintUrl(mintUrl);
     const cached = await this.metadata.queries.getMetadata(mintUrl);
-    if (cached && cached.mint.updatedAt >= Math.floor(Date.now() / 1000) - MINT_REFRESH_TTL_S)
+    const staleToken = this.staleGeneration.get(mintUrl);
+    if (
+      staleToken === undefined &&
+      cached &&
+      cached.mint.updatedAt >= Math.floor(Date.now() / 1000) - MINT_REFRESH_TTL_S
+    )
       return cached;
     const observation = await this.mintAdapter.fetchMintMetadata(mintUrl, cached?.keysets ?? []);
     const result = await this.metadata.transactionRunner.run((tx) =>
-      tx.mintMetadata.applyObservation(observation),
+      tx.mintMetadata.applyObservation(observation, {
+        force: staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken,
+      }),
     );
+    if (staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken) {
+      this.staleGeneration.delete(mintUrl);
+    }
     if (result.applied) {
+      // Invalidate derived caches (such as WalletService) before listeners observe the new state.
+      this.notifyMetadataChanged(mintUrl);
       await publishOrDefer(async () => {
         await this.publishCommittedEvent('mint:metadata-refreshed', { mintUrl });
         await this.publishCommittedEvent('mint:updated', result.metadata);
@@ -636,6 +681,7 @@ export class MintService {
   }
 
   private async updateMint(mint: Mint): Promise<{ mint: Mint; keysets: Keyset[] }> {
+    const staleToken = this.staleGeneration.get(mint.mintUrl);
     let mintInfo;
     try {
       this.logger?.debug('Fetching mint info', { mintUrl: mint.mintUrl });
@@ -700,6 +746,10 @@ export class MintService {
     mint.mintInfo = mintInfo;
     mint.updatedAt = Math.floor(Date.now() / 1000);
     await this.mintRepo.addOrUpdateMint(mint);
+    if (staleToken !== undefined && this.staleGeneration.get(mint.mintUrl) === staleToken) {
+      this.staleGeneration.delete(mint.mintUrl);
+    }
+    this.notifyMetadataChanged(mint.mintUrl);
     await this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
 
     const repoKeysets = excludeBlsKeysets(await this.keysetRepo.getKeysetsByMintUrl(mint.mintUrl));

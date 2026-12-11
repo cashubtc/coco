@@ -1,9 +1,20 @@
 import { StaleKeysetError, Wallet, type Mint } from '@cashu/cashu-ts';
+import { MintOperationError } from '../models/Error.ts';
 
 type StrictWalletOptions = Omit<
   NonNullable<ConstructorParameters<typeof Wallet>[1]>,
   'strictCachedKeysets'
 >;
+
+/** Whether a mint rejected a request for its keyset: NUT-00 reserves 12000 to 12999 for this. */
+export function isKeysetRejection(error: unknown): error is MintOperationError {
+  return (
+    error instanceof MintOperationError &&
+    Number.isFinite(error.code) &&
+    error.code >= 12000 &&
+    error.code < 13000
+  );
+}
 
 function unwrapStaleKeysetError(error: unknown): never {
   throw error instanceof StaleKeysetError && error.cause !== undefined ? error.cause : error;

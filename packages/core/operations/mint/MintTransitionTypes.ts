@@ -49,6 +49,11 @@ export interface PrepareMintResult {
 export interface BeginMintExecutionResult {
   operation: MintOperation;
   changed: boolean;
+  /**
+   * True when the quote already reports full issuance and the saved output keyset is inactive, so
+   * execution must restore the persisted outputs instead of submitting a new mint request.
+   */
+  restoreOnly?: boolean;
 }
 export interface ApplyMintResult {
   operation: FinalizedMintOperation;
