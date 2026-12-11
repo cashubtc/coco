@@ -282,7 +282,9 @@ export class MintService {
       return cached;
     const observation = await this.mintAdapter.fetchMintMetadata(mintUrl, cached?.keysets ?? []);
     const result = await this.metadata.transactionRunner.run((tx) =>
-      tx.mintMetadata.applyObservation(observation, { force: staleToken !== undefined }),
+      tx.mintMetadata.applyObservation(observation, {
+        force: staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken,
+      }),
     );
     if (staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken) {
       this.staleGeneration.delete(mintUrl);

@@ -244,4 +244,55 @@ describe('MintService.refreshAndCommitIfStale', () => {
     expect(latest.mint.mintInfo.name).toBe('AfterSecondRejection');
     expect(latest.keysets[0]?.active).toBe(false);
   });
+
+  it('prevents an older superseded forced refresh from overwriting newer equal-second metadata', async () => {
+    const { repositories, remote, service } = await environment();
+    const observedAt = Math.floor(Date.now() / 1000);
+    let resolveOlder!: () => void;
+    let olderStarted!: () => void;
+    const waitForOlder = new Promise<void>((resolve) => {
+      olderStarted = resolve;
+    });
+    let callCount = 0;
+    remote.fetchMintMetadata.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveOlder = () =>
+            resolve({
+              mintUrl,
+              mintInfo: { ...testMintInfo, name: 'OlderPreRotation' },
+              keysets: [{ ...keyset, active: true }],
+              observedAt,
+            });
+          olderStarted();
+        });
+      }
+      return Promise.resolve({
+        mintUrl,
+        mintInfo: { ...testMintInfo, name: 'NewerPostRotation' },
+        keysets: [{ ...keyset, active: false }],
+        observedAt,
+      });
+    });
+
+    // Older forced refresh starts first and stalls on the network.
+    service.markMetadataStale(mintUrl);
+    const older = service.refreshAndCommitIfStale(mintUrl);
+    await waitForOlder;
+
+    // Newer forced refresh finishes in the same second and commits the keyset retirement.
+    service.markMetadataStale(mintUrl);
+    const newer = await service.refreshAndCommitIfStale(mintUrl);
+    expect(newer.keysets[0]?.active).toBe(false);
+
+    // Delayed older response finishes afterwards: it must not force-overwrite the newer commit.
+    resolveOlder();
+    const olderResult = await older;
+    expect(olderResult.mint.mintInfo.name).toBe('NewerPostRotation');
+    expect(olderResult.keysets[0]?.active).toBe(false);
+    expect((await repositories.keysetRepository.getKeysetById(mintUrl, keyset.id))?.active).toBe(
+      false,
+    );
+  });
 });
