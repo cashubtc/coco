@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
@@ -17,6 +17,7 @@ import type {
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { mintQuoteFromBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 
@@ -456,6 +457,103 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     await coco.dispose();
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('finalized');
     expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+  });
+
+  it.each(['mint', 'melt'] as const)(
+    'publishes a committed %s quote during setup and drains the late handle on disposal',
+    async (family) => {
+      await openSession({ watchers: { mintOperationWatcher: {}, meltQuoteWatcher: {} } });
+      if (family === 'melt') await seedMelt('UNPAID');
+      const entered = deferred();
+      const release = deferred();
+      const retiring = deferred();
+      const cleanup = deferred();
+      const observed = deferred();
+      const subscribe = coco.subscriptions.subscribe.bind(coco.subscriptions);
+      // The wire request needs no acknowledgement. Gate delivery of the real local handle.
+      const transport = spyOn(coco.subscriptions, 'subscribe').mockImplementation(
+        async (...args) => {
+          const handle = await subscribe(...args);
+          entered.resolve();
+          await release.promise;
+          return {
+            ...handle,
+            unsubscribe: async () => {
+              retiring.resolve();
+              await cleanup.promise;
+              await handle.unsubscribe();
+            },
+          };
+        },
+      );
+      coco.once(`${family}-quote:updated`, () => observed.resolve());
+      try {
+        const command =
+          family === 'mint'
+            ? coco.quotes.mint.import({
+                mintUrl,
+                method: 'bolt11',
+                quote: { ...remoteMint('PAID'), amount: Amount.from(1) },
+              })
+            : coco.quotes.melt.refresh({ mintUrl, quoteId: 'melt' });
+        await entered.promise;
+        const published = Promise.all([command, observed.promise]).then(() => true);
+        const nextTurn = new Promise<boolean>((resolve) => setImmediate(() => resolve(false)));
+        expect(await Promise.race([published, nextTurn])).toBe(true);
+
+        let disposed = false;
+        const disposing = coco.dispose().then(() => {
+          disposed = true;
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(disposed).toBe(false);
+        release.resolve();
+        await retiring.promise;
+        expect(disposed).toBe(false);
+        cleanup.resolve();
+        await disposing;
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(socketRequests.filter(({ method }) => method === 'unsubscribe')).toHaveLength(1);
+      } finally {
+        release.resolve();
+        cleanup.resolve();
+        await coco.dispose();
+        transport.mockRestore();
+      }
+    },
+  );
+
+  it('publishes a finalized Melt while its quote subscription is retiring', async () => {
+    await openSession({
+      watchers: { meltQuoteWatcher: {} },
+      processors: { meltSettlementProcessor: {} },
+    });
+    const operation = await executePendingMelt();
+    await subscribed;
+    const retiring = deferred();
+    const release = deferred();
+    const finalized = deferred();
+    coco.once('melt-op:finalized', () => finalized.resolve());
+    const unsubscribe = coco.subscriptions.unsubscribe.bind(coco.subscriptions);
+    const transport = spyOn(coco.subscriptions, 'unsubscribe').mockImplementation(
+      async (...args) => {
+        retiring.resolve();
+        await release.promise;
+        await unsubscribe(...args);
+      },
+    );
+    try {
+      meltState = 'PAID';
+      const command = coco.ops.melt.refresh(operation.id);
+      await retiring.promise;
+      const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
+      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
+      expect(await Promise.race([published, nextTurn])).toBe('finalized');
+    } finally {
+      release.resolve();
+      await coco.dispose();
+      transport.mockRestore();
+    }
   });
 
   it('lets a watcher persist polling evidence while processing is disabled', async () => {

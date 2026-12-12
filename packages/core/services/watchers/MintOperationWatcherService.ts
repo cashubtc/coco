@@ -177,34 +177,27 @@ export class MintOperationWatcherService {
       });
     });
 
-    this.offQuoteUpdated = this.bus.on('mint-quote:updated', async ({ quote }) => {
+    this.offQuoteUpdated = this.bus.on('mint-quote:updated', ({ quote }) => {
       if (!this.running) return;
-      const policy = this.getPolicy(quote.method);
-      if (!policy) return;
-
-      const key = toKey(quote.mintUrl, quote.method, quote.quoteId);
-      if (assessMintQuoteClaimability(quote).status === 'complete') {
-        this.interests.remove(key, canonicalQuoteOwner);
-        await this.own(this.stopWatching(key));
-        return;
-      }
-
-      try {
-        await this.own(this.watchMintQuotes([quote]));
-      } catch (err) {
-        this.logger?.error('Failed to start watching canonical mint quote', {
+      this.own(this.handleCanonicalQuoteUpdate(quote)).catch((err) => {
+        this.logger?.error('Failed to handle canonical mint quote update', {
           mintUrl: quote.mintUrl,
           quoteId: quote.quoteId,
           err,
         });
-      }
+      });
     });
 
     for (const event of ['mint-op:finalized', 'mint-op:failed'] as const) {
       this.offEnded.push(
         this.bus.on(event, ({ operationId }) => {
           if (!this.running) return;
-          return this.own(this.removeInterest({ kind: 'operation', id: operationId }));
+          this.removeInterest({ kind: 'operation', id: operationId }).catch((err) => {
+            this.logger?.error('Failed to remove mint operation watch interest', {
+              operationId,
+              err,
+            });
+          });
         }),
       );
     }
@@ -300,6 +293,17 @@ export class MintOperationWatcherService {
     this.logger?.info('MintOperationWatcherService stopped');
   }
 
+  private async handleCanonicalQuoteUpdate(quote: MintQuote): Promise<void> {
+    if (!this.getPolicy(quote.method)) return;
+    if (assessMintQuoteClaimability(quote).status === 'complete') {
+      const key = quoteWatchKey(quote);
+      this.interests.remove(key, canonicalQuoteOwner);
+      await this.stopWatching(key);
+      return;
+    }
+    await this.watchMintQuotes([quote]);
+  }
+
   private async watchOperations(operations: PendingMintOperation[]): Promise<void> {
     if (!this.running) return;
     for (const operation of operations) {
@@ -360,7 +364,6 @@ export class MintOperationWatcherService {
   }
 
   private async startBatch(batch: QuoteWatchRecord[]): Promise<void> {
-    let unsubscribe: UnsubscribeHandler | undefined;
     const active: QuoteWatchRecord[] = [];
     try {
       for (const record of batch) {
@@ -404,26 +407,20 @@ export class MintOperationWatcherService {
           if (record) await this.own(this.handleSubscriptionPayload(record, payload));
         },
       );
-      unsubscribe = subscription.unsubscribe;
-      let stopping: Promise<void> | undefined;
+      // Retirement waits for this acquisition, including records retired while subscribing.
       for (const record of records) {
         record.stop = async () => {
           remaining.delete(record.quoteId);
-          if (!remaining.size) {
-            stopping ??= Promise.resolve().then(() => unsubscribe?.());
-            await stopping;
-          }
+          if (!remaining.size) await subscription.unsubscribe();
         };
       }
-      for (const record of records) if (!this.current(record)) await record.stop?.();
     } catch (error) {
       for (const record of batch) {
-        if (!this.current(record)) continue;
         this.logger?.warn('Failed to start mint quote watch', {
           mintUrl: record.mintUrl,
           method: record.method,
           quoteId: record.quoteId,
-          owners: this.interests.owners(quoteWatchKey(record)),
+          owners: this.records.owners(record),
           errorName: error instanceof Error ? error.name : typeof error,
         });
       }
