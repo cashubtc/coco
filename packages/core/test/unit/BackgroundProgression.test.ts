@@ -317,15 +317,17 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   function cacheOnPending(state: typeof meltState, incomplete = false) {
     // Arrange historical evidence as the operation enters pending, before the processor
     // reads the canonical quote under the operation lock.
-    coco.once('melt-op:pending', async () => {
-      const quote = meltQuoteFromBolt11Response(mintUrl, {
-        ...remoteMelt(state),
-        amount: Amount.from(1),
-        fee_reserve: Amount.zero(),
-      });
-      if (incomplete) quote.change = undefined;
-      await repo.meltQuoteRepository.upsertMeltQuote(quote);
+    coco.once('melt-op:pending', () => cacheMelt(state, incomplete));
+  }
+
+  async function cacheMelt(state: typeof meltState, incomplete = false) {
+    const quote = meltQuoteFromBolt11Response(mintUrl, {
+      ...remoteMelt(state),
+      amount: Amount.from(1),
+      fee_reserve: Amount.zero(),
     });
+    if (incomplete) quote.change = undefined;
+    await repo.meltQuoteRepository.upsertMeltQuote(quote);
   }
 
   async function seedMint(state: typeof mintState = 'UNPAID') {
@@ -422,8 +424,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
 
   it('requires committed non-payment observation metadata before releasing Melt inputs', async () => {
     await openSession({ processors: { meltSettlementProcessor: {} } });
-    cacheOnPending('UNPAID');
     coco.once('melt-op:pending', async () => {
+      await cacheMelt('UNPAID');
       const quote = (await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' }))!;
       if (adapter === 'sqlite') {
         database!.run('UPDATE coco_cashu_melt_quotes SET lastObservedRemoteStateAt = NULL');

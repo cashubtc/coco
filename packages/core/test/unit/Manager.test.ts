@@ -503,6 +503,57 @@ describe('initializeCoco', () => {
       expect(oneShot).toEqual([first]);
     });
 
+    it('reports public listener failures by event name and continues delivery', async () => {
+      await seedOutputCreatorMint(false);
+      const logger = new NullLogger();
+      const reports: unknown[][] = [];
+      const reported = Promise.withResolvers<void>();
+      logger.error = (...args) => {
+        reports.push(args);
+        if (reports.length === 2) reported.resolve();
+      };
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime, logger });
+      const release = Promise.withResolvers<void>();
+      manager.on('mint:trusted', () => {
+        throw new Error('private synchronous error');
+      });
+      manager.once('mint:trusted', async () => {
+        await release.promise;
+        throw new Error('private asynchronous error');
+      });
+      const delivered = mock(() => {});
+      manager.on('mint:trusted', delivered);
+
+      await manager.mint.trustMint(mintUrl);
+      expect(delivered).toHaveBeenCalledTimes(1);
+      release.resolve();
+      await reported.promise;
+      expect(reports).toEqual([
+        ['Event handler failed', { event: 'mint:trusted' }],
+        ['Event handler failed', { event: 'mint:trusted' }],
+      ]);
+    });
+
+    it('uses the original listener snapshot when subscriptions change during delivery', async () => {
+      await seedOutputCreatorMint(false);
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime });
+      const original = mock(() => {});
+      const later = mock(() => {});
+      manager.once('mint:trusted', () => {
+        manager.off('mint:trusted', original);
+        manager.on('mint:trusted', later);
+      });
+      manager.on('mint:trusted', original);
+      manager.on('mint:trusted', original);
+
+      await manager.mint.trustMint(mintUrl);
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(later).not.toHaveBeenCalled();
+      await manager.mint.trustMint(secondMintUrl);
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(later).toHaveBeenCalledTimes(1);
+    });
+
     it('delivers once across overlapping mint trust events', async () => {
       await seedOutputCreatorMint(false);
       const delivered = mock(() => {});

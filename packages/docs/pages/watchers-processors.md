@@ -162,9 +162,9 @@ storage available while that work finishes. Other owners retain their own drain 
 is neither process death nor a universal barrier against explicit commands.
 
 The Mint and Melt quote watchers instead drain the work they own, including publishing quote events
-from their notifications. Do not await `coco.dispose()` from an awaited
-`mint-quote:updated` or `melt-quote:updated` listener: shutdown would wait on the listener that is
-waiting on shutdown.
+from their notifications. Application listeners for `mint-quote:updated` and `melt-quote:updated`
+can await `coco.dispose()`. [Event delivery](../starting/subscriptions.md#event-delivery) continues
+without waiting for public listener promises.
 
 ## Repairing foreground networking
 

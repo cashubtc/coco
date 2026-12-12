@@ -143,8 +143,7 @@ before completing.
 Quote and metadata updates committed by a parent command are also published after its locks are
 released, so listeners can await a refresh of that parent.
 Hints can be lost, duplicated by application delivery, or arrive out of order; reload and retain
-the newest revision. Waiters keep polling even without events. Lifecycle requests should be made
-outside awaited operation or lifecycle event listeners, so a listener does not await shutdown of its own work.
+the newest revision. Waiters keep polling even without events.
 
 Use one effect-driving Coco Session per Wallet store. Manager shares child locks with ordinary
 Mint/Melt services; Core does not enforce a universal cross-process singleton. Reuse host session
@@ -524,6 +523,13 @@ Repeated identical observations are suppressed. A newer `updated_at` reaches the
 when accounting is unchanged.
 
 ## Core events
+
+**Listener migration** — Coco calls application and plugin listeners in registration order and
+no longer waits for their promises. A listener can await a command on the same operation or mint.
+Application listeners can also await `manager.dispose()`. If a caller needs a listener's result,
+track and await it explicitly. Neither command completion nor disposal guarantees that listener
+work has finished. Plugin lifecycle hooks and returned cleanups remain awaited.
+See [Event delivery](../docs/starting/subscriptions.md#event-delivery).
 
 **Automatic-claiming migration:** batching is enabled by default. A quote waiter listening only
 for `mint-op:finalized` can hang even after the processor successfully claims the payment through

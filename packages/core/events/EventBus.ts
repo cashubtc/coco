@@ -14,21 +14,31 @@ export type EmitOptions = {
   failFast?: boolean; // stops on the first listener error when throwOnError is enabled
 };
 
+type Delivery = 'await' | 'notify';
+
 export class EventBus<Events extends { [K in keyof Events]: unknown }> {
-  private listeners: Map<keyof Events, Set<(payload: unknown) => void | Promise<void>>> = new Map();
+  private readonly listeners = new Map<keyof Events, Map<EventHandler<unknown>, Delivery>>();
   constructor(private readonly options: EventBusOptions<Events> = {}) {}
 
-  on<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): () => void {
-    let set = this.listeners.get(event);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(event, set);
+  on<E extends keyof Events>(
+    event: E,
+    handler: EventHandler<Events[E]>,
+    delivery: Delivery = 'await',
+  ): () => void {
+    let listeners = this.listeners.get(event);
+    if (!listeners) {
+      listeners = new Map();
+      this.listeners.set(event, listeners);
     }
-    set.add(handler as (payload: unknown) => void | Promise<void>);
+    listeners.set(handler as EventHandler<unknown>, delivery);
     return () => this.off(event, handler);
   }
 
-  once<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): () => void {
+  once<E extends keyof Events>(
+    event: E,
+    handler: EventHandler<Events[E]>,
+    delivery: Delivery = 'await',
+  ): () => void {
     let delivered = false;
     const wrapped: EventHandler<Events[E]> = async (payload) => {
       // Overlapping emissions can both have snapshotted this wrapper.
@@ -37,30 +47,51 @@ export class EventBus<Events extends { [K in keyof Events]: unknown }> {
       this.off(event, wrapped);
       await handler(payload);
     };
-    return this.on(event, wrapped);
+    return this.on(event, wrapped, delivery);
   }
 
   off<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): void {
-    const set = this.listeners.get(event);
-    if (!set) return;
-    set.delete(handler as (payload: unknown) => void | Promise<void>);
-    if (set.size === 0) this.listeners.delete(event);
+    const listeners = this.listeners.get(event);
+    if (!listeners) return;
+    listeners.delete(handler as EventHandler<unknown>);
+    if (listeners.size === 0) this.listeners.delete(event);
   }
 
-  /** Await each snapshotted listener in registration order. */
+  // Start public listeners inline so later subscribers can schedule work in this dispatch.
+  private async notify<E extends keyof Events>(
+    event: E,
+    payload: Events[E],
+    handler: EventHandler<unknown>,
+  ): Promise<void> {
+    try {
+      await handler(payload);
+    } catch (error) {
+      try {
+        await this.options.onError?.({ event, payload, error });
+      } catch {
+        // A failing reporter must not cause an unhandled rejection.
+      }
+    }
+  }
+
+  /** Invoke the snapshot in registration order, awaiting only internal listeners. */
   async emit<E extends keyof Events>(
     event: E,
     payload: Events[E],
     options?: EmitOptions,
   ): Promise<void> {
-    const set = this.listeners.get(event);
-    if (!set || set.size === 0) return;
+    const listeners = this.listeners.get(event);
+    if (!listeners) return;
 
-    const handlers = Array.from(set) as Array<(payload: Events[E]) => void | Promise<void>>;
+    const handlers = Array.from(listeners);
     const effectiveThrow = options?.throwOnError ?? this.options.throwOnError ?? false;
 
     const collectedErrors: unknown[] = [];
-    for (const handler of handlers) {
+    for (const [handler, delivery] of handlers) {
+      if (delivery === 'notify') {
+        void this.notify(event, payload, handler);
+        continue;
+      }
       try {
         await handler(payload);
       } catch (error) {

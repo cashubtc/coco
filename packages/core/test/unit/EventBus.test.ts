@@ -24,6 +24,20 @@ describe('EventBus', () => {
     expect(calls).toEqual(['first:hello', 'first:finished', 'second:hello']);
   });
 
+  it('delivers once even when two emissions already captured the listener', async () => {
+    const bus = new EventBus<Events>();
+    const gate = Promise.withResolvers<void>();
+    bus.on('message', () => gate.promise);
+    const delivered = mock((_message: string) => {});
+    bus.once('message', delivered);
+
+    const first = bus.emit('message', 'first');
+    const second = bus.emit('message', 'second');
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(delivered.mock.calls).toEqual([['first']]);
+  });
+
   it('reports synchronous and asynchronous failures and continues delivery by default', async () => {
     const onError = mock<NonNullable<EventBusOptions<Events>['onError']>>(() => {});
     const bus = new EventBus<Events>({ onError });

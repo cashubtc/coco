@@ -117,6 +117,11 @@ export function postPlugin(
 for sends initiated by the application or a different plugin. Coco owns event publication. Return
 the unsubscribe function from `on` or `once` in a hook to clean up on disposal.
 
+Coco no longer waits for plugin event listeners to finish before invoking the next listener or
+completing a command. Track asynchronous work explicitly if cleanup depends on it. Unsubscribing
+does not cancel work already started. See [Event delivery](../starting/subscriptions.md#event-delivery).
+Coco still awaits lifecycle hooks and the cleanup functions they return.
+
 <span id="plugin-initialization-order"></span>
 <span id="oninit-ctx"></span>
 <span id="onready-ctx"></span>
