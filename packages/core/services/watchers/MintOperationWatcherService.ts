@@ -144,7 +144,7 @@ export class MintOperationWatcherService {
   /** Run activation that no caller awaits: the watcher drains it on stop and reports its failures. */
   private watchInBackground(
     quotes: WatchableMintQuote[],
-    owner: QuoteWatchOwner | null,
+    owner: QuoteWatchOwner,
     message: string,
   ): void {
     this.own(this.watchMintQuotes(quotes, owner)).catch((err) => {
@@ -317,7 +317,7 @@ export class MintOperationWatcherService {
 
   private async watchMintQuotes(
     quotes: WatchableMintQuote[],
-    owner: QuoteWatchOwner | null = canonicalQuoteOwner,
+    owner: QuoteWatchOwner = canonicalQuoteOwner,
   ): Promise<void> {
     if (!this.running) return;
     const groups = new Map<string, QuoteWatchRecord[]>();
@@ -329,10 +329,10 @@ export class MintOperationWatcherService {
       const policy = this.getPolicy(quote.method);
       if (!policy) continue;
       const key = toKey(quote.mintUrl, quote.method, quote.quoteId);
-      if (owner) this.interests.add(key, owner);
+      this.interests.add(key, owner);
       const existing = this.records.get(key);
       if (existing?.start) {
-        if (owner?.kind !== 'canonical') starts.add(existing.start);
+        if (owner.kind !== 'canonical') starts.add(existing.start);
         continue;
       }
       if (existing?.stop || !this.interests.hasAny(key)) continue;
@@ -473,8 +473,12 @@ export class MintOperationWatcherService {
     return this.records.stopWatching(key);
   }
 
-  handleMintUntrusted(mintUrl: string, refreshed?: Promise<void>): Promise<void> {
+  handleMintUntrusted(mintUrl: string): Promise<void> {
     if (!this.running) return Promise.resolve();
-    return this.own(this.records.handleMintUntrusted(mintUrl, refreshed));
+    return this.own(this.records.handleMintUntrusted(mintUrl));
+  }
+
+  waitForRecoverySetup(mintUrl: string): Promise<void> {
+    return this.records.waitForRecoverySetup(mintUrl);
   }
 }

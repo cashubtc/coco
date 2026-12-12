@@ -525,12 +525,11 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(2);
     trusted = false;
-    const refreshed = deferred();
-    const revocation = watcher.handleMintUntrusted(mintUrl, refreshed.promise);
+    const revocation = watcher.handleMintUntrusted(mintUrl);
     expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(false);
-    watcher.registerInterest({ mintUrl, method: 'bolt11', quoteId, owner });
-    refreshed.resolve();
     await revocation;
+    watcher.registerInterest({ mintUrl, method: 'bolt11', quoteId, owner });
+    await watcher.waitForRecoverySetup(mintUrl);
     expect(subscribe).toHaveBeenCalledTimes(3);
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(true);

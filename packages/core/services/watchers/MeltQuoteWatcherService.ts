@@ -488,8 +488,12 @@ export class MeltQuoteWatcherService {
     return this.records.stopWatching(key);
   }
 
-  handleMintUntrusted(mintUrl: string, refreshed?: Promise<void>): Promise<void> {
+  handleMintUntrusted(mintUrl: string): Promise<void> {
     if (!this.running) return Promise.resolve();
-    return this.own(this.records.handleMintUntrusted(mintUrl, refreshed));
+    return this.own(this.records.handleMintUntrusted(mintUrl));
+  }
+
+  waitForRecoverySetup(mintUrl: string): Promise<void> {
+    return this.records.waitForRecoverySetup(mintUrl);
   }
 }

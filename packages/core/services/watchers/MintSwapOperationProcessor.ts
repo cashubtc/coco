@@ -195,12 +195,16 @@ export class MintSwapOperationProcessor {
   }
 
   /** Rebuild only this mint's observations. Never run parent recovery on a trust change. */
-  async refreshRecoveryInterests(mintUrl: string): Promise<void> {
+  async refreshRecoveryInterests(mintUrl: string, retirement: Promise<void>): Promise<void> {
     if (!this.running || (!this.observations.mint && !this.observations.melt)) return;
     const revocation = { mintUrl };
     this.revoking.set(mintUrl, revocation);
     try {
-      await this.discoverInterests(revocation);
+      // A parent can stop while an old handle is being released. Read after retirement,
+      // outside the discovery queue so other mints can still progress.
+      await retirement;
+      if (this.running && this.revoking.get(mintUrl) === revocation)
+        await this.discoverInterests(revocation);
     } catch (err) {
       this.logger?.warn('Failed to refresh Mint Swap recovery observations', { mintUrl, err });
     } finally {

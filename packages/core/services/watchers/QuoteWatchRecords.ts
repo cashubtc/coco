@@ -85,8 +85,8 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
     return task;
   }
 
-  /** Invalidate before yielding, then join setup for fresh Mint Swap declarations only. */
-  async handleMintUntrusted(mintUrl: string, refreshed?: Promise<void>): Promise<void> {
+  /** Invalidate both recovery permissions and physical records before yielding. */
+  async handleMintUntrusted(mintUrl: string): Promise<void> {
     this.options.interests.clearRecovery(mintUrl);
     const prefix = `${normalizeMintUrl(mintUrl)}::`;
     const cleanup = [...this.byKey.keys()]
@@ -95,7 +95,12 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
     for (const [key, retired] of this.retiredByKey) {
       if (key.startsWith(prefix)) cleanup.push(...retired);
     }
-    await Promise.all([...cleanup, refreshed]);
+    await Promise.all(cleanup);
+  }
+
+  /** Join local setup for fresh Mint Swap declarations only. */
+  async waitForRecoverySetup(mintUrl: string): Promise<void> {
+    const prefix = `${normalizeMintUrl(mintUrl)}::`;
     const starts: Promise<void>[] = [];
     for (const [key, record] of this.byKey) {
       if (key.startsWith(prefix) && this.options.interests.hasRecovery(key) && record.start)

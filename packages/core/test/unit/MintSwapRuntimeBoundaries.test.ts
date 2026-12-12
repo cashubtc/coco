@@ -450,16 +450,7 @@ describe('Mint Swap real runtime boundaries', () => {
       const { manager, destinationMintUrl, sockets } = await startSwapWithSockets(
         openStore(join(directory, 'wallet.sqlite')),
       );
-      // A socket cannot hold local acquisition open. Gate only the return of its real handle.
-      const entered = deferred();
-      const release = deferred();
-      const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
-      spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
-        const handle = await subscribe(...args);
-        entered.resolve();
-        await release.promise;
-        return handle;
-      });
+      const { entered, release } = holdSubscriptionHandle(manager);
       const completed: string[] = [];
       const revoke = (id: string) =>
         manager.mint.untrustMint(destinationMintUrl).then(() => completed.push(id));
@@ -933,6 +924,20 @@ describe('Mint Swap real runtime boundaries', () => {
     });
   }
 
+  function holdSubscriptionHandle(manager: Manager) {
+    // A socket cannot hold local acquisition open. Gate only the return of its real handle.
+    const entered = deferred();
+    const release = deferred();
+    const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
+    spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
+      const handle = await subscribe(...args);
+      entered.resolve();
+      await release.promise;
+      return handle;
+    });
+    return { entered, release };
+  }
+
   async function startSwapWithSockets(
     store?: Repositories,
     initial: 'prepared' | 'source_pending' = 'source_pending',
@@ -940,12 +945,14 @@ describe('Mint Swap real runtime boundaries', () => {
     const env = await setup({ repo: store });
 
     const { repo, fixture } = env;
-    env.setDestinationState('UNPAID');
     if (initial === 'source_pending') {
       env.setSourceState('PENDING');
       await env.manager.ops.mintSwap.execute('swap');
       await env.manager.ops.mintSwap.refresh('swap');
-    } else env.setSourceState('UNPAID');
+    } else {
+      env.setSourceState('UNPAID');
+      env.setDestinationState('UNPAID');
+    }
     const before = await env.manager.ops.mintSwap.get('swap');
     expect(before?.state).toBe(initial);
     await env.manager.dispose();
@@ -1032,17 +1039,39 @@ describe('Mint Swap real runtime boundaries', () => {
     },
   );
 
-  it('withdraws recovery when the parent stops between scans', async () => {
-    const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
-      await startSwapWithSockets();
+  async function stopPendingSwap(manager: Manager, repo: Repositories, destinationMintUrl: string) {
     const destination = await manager.quotes.mint.get({
       mintUrl: destinationMintUrl,
       quoteId: 'destination-quote',
     });
     if (destination?.method !== 'bolt11') throw new Error('Missing destination quote');
     // Contradictory accounting stops the parent without completing either quote.
-    await env.repo.mintQuoteRepository.upsertMintQuote({ ...destination, amount: Amount.from(9) });
+    await repo.mintQuoteRepository.upsertMintQuote({ ...destination, amount: Amount.from(9) });
     expect((await manager.ops.mintSwap.refresh('swap')).state).toBe('needs_attention');
+  }
+
+  it('does not reinstall a stopped parent after an overlapping revocation retires a late handle', async () => {
+    const { env, manager, destinationMintUrl, sockets } = await startSwapWithSockets();
+    const { entered, release } = holdSubscriptionHandle(manager);
+    const first = manager.mint.untrustMint(destinationMintUrl);
+    try {
+      await within(entered.promise);
+      const second = manager.mint.untrustMint(destinationMintUrl);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sockets.get(destinationMintUrl)![1]!.closed).toBe(true);
+      await stopPendingSwap(manager, env.repo, destinationMintUrl);
+      release.resolve();
+      await within(Promise.all([first, second]));
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it('withdraws recovery when the parent stops between scans', async () => {
+    const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
+      await startSwapWithSockets();
+    await stopPendingSwap(manager, env.repo, destinationMintUrl);
     for (const mint of [sourceMintUrl, destinationMintUrl]) {
       await manager.mint.untrustMint(mint);
       expect(sockets.get(mint)).toHaveLength(1);
@@ -1055,8 +1084,7 @@ describe('Mint Swap real runtime boundaries', () => {
   it('publishes revocation before a later trust decision while local setup is delayed', async () => {
     const { manager, destinationMintUrl } = await startSwapWithSockets();
     const events: string[] = [];
-    const checking = deferred();
-    const release = deferred();
+    const { entered, release } = holdSubscriptionHandle(manager);
     const listener = deferred();
     manager.once('mint:untrusted', async () => {
       events.push('untrusted');
@@ -1065,16 +1093,9 @@ describe('Mint Swap real runtime boundaries', () => {
     manager.once('mint:trusted', () => {
       events.push('trusted');
     });
-    const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
-    spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
-      const handle = await subscribe(...args);
-      checking.resolve();
-      await release.promise;
-      return handle;
-    });
     const revoke = manager.mint.untrustMint(destinationMintUrl);
     try {
-      await within(checking.promise);
+      await within(entered.promise);
       const trust = manager.mint.trustMint(destinationMintUrl + '/');
       // Let the later command run while the replacement's real handle is held.
       await new Promise<void>((resolve) => setImmediate(resolve));
