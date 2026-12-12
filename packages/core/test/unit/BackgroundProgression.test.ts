@@ -887,28 +887,84 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     },
   );
 
+  async function watchPendingSend(secrets: string[]) {
+    const proofs = secrets.map((secret) => ({
+      id: keysetId,
+      amount: Amount.from(1),
+      C: keys['1'],
+      secret,
+      mintUrl,
+      unit: 'sat',
+      state: 'inflight' as const,
+      usedByOperationId: 'pending-send',
+    }));
+    await repo.proofRepository.saveProofs(mintUrl, proofs);
+    await repo.sendOperationRepository.create(pendingSend('pending-send', proofs));
+    // Startup checks leave both proofs inflight, so the real watcher acquires a subscription.
+    proofState = 'UNSPENT';
+    await openSession({ watchers: { proofStateWatcher: {} } });
+    const subscription = await subscribed;
+    // Subscription setup commits its local bookkeeping after the wire request is sent.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const { yHexBySecret } = buildYHexMapsForSecrets(secrets);
+    const notifySpent = (secret: string) =>
+      receiveSocketMessage({
+        data: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'subscribe',
+          params: {
+            subId: subscription.params.subId,
+            payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
+          },
+        }),
+      });
+
+    return { subscription, notifySpent };
+  }
+
+  it('retains overlapping SPENT evidence after a failed write while deduplicating public notifications', async () => {
+    const { subscription, notifySpent } = await watchPendingSend(['first', 'last']);
+    const observed: string[] = [];
+    coco.subscriptions.addCallback<{ Y: string; state: string }>(
+      subscription.params.subId,
+      ({ Y, state }) => {
+        if (state === 'SPENT') observed.push(Y);
+      },
+    );
+    const finalized = deferred();
+    const completions: string[] = [];
+    coco.on('send:finalized', ({ operationId }) => {
+      completions.push(operationId);
+      finalized.resolve();
+    });
+    const applying = deferred();
+    const resume = deferred();
+    const original = repo.withTransaction.bind(repo);
+    repo.withTransaction = async () => {
+      repo.withTransaction = original;
+      applying.resolve();
+      await resume.promise;
+      throw new Error('Temporary storage failure');
+    };
+    notifySpent('first');
+    await applying.promise;
+    notifySpent('first');
+    notifySpent('last');
+    resume.resolve();
+    await finalized.promise;
+    expect(observed).toHaveLength(2);
+    expect(new Set(observed).size).toBe(2);
+    expect(completions).toEqual(['pending-send']);
+    expect((await coco.ops.send.get('pending-send'))?.state).toBe('finalized');
+    for (const secret of ['first', 'last'])
+      expect((await repo.proofRepository.getProofBySecret(mintUrl, secret))?.state).toBe('spent');
+  });
+
   it.each(['dispose'] as const)(
     'allows a proof-state listener to call %s and releases the wire subscription',
     async (stop) => {
       const secrets = ['spent-before-shutdown', 'still-inflight-after-shutdown'];
-      const proofs = secrets.map((secret) => ({
-        id: keysetId,
-        amount: Amount.from(1),
-        C: keys['1'],
-        secret,
-        mintUrl,
-        unit: 'sat',
-        state: 'inflight' as const,
-        usedByOperationId: 'shutdown-send',
-      }));
-      await repo.proofRepository.saveProofs(mintUrl, proofs);
-      await repo.sendOperationRepository.create(pendingSend('shutdown-send', proofs));
-      // Startup checks leave both proofs inflight, so the real watcher acquires a subscription.
-      proofState = 'UNSPENT';
-      await openSession({ watchers: { proofStateWatcher: {} } });
-      const subscription = await subscribed;
-      // Subscription setup commits its local bookkeeping after the wire request is sent.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      const { subscription, notifySpent } = await watchPendingSend(secrets);
       let eventsReceived = 0;
       const stopped = new Promise<void>((resolve, reject) => {
         coco.on('proofs:state-changed', async ({ state }) => {
@@ -922,19 +978,6 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
           }
         });
       });
-      const { yHexBySecret } = buildYHexMapsForSecrets(secrets);
-      const notifySpent = (secret: string) =>
-        receiveSocketMessage({
-          data: JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'subscribe',
-            params: {
-              subId: subscription.params.subId,
-              payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
-            },
-          }),
-        });
-
       notifySpent(secrets[0]!);
       await stopped;
 
