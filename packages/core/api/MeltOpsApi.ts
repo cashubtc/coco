@@ -117,9 +117,10 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
   /**
    * Re-checks a melt operation and returns its latest persisted state.
    *
-   * Pending operations are actively checked with the service before the updated
-   * operation is returned. Executing operations are recovered before returning
-   * the updated state.
+   * For a pending Melt, waits for competing settlement and rechecks the stored operation.
+   * If still pending, uses complete PAID evidence or requests a fresh quote from the mint.
+   * Returns after applying any resulting proof and operation changes. Executing operations
+   * are recovered before returning the updated state.
    */
   async refresh(operationId: string): Promise<MeltOperation> {
     const operation = await this.requireOperation(operationId);

@@ -186,7 +186,14 @@ if (operation.state === 'finalized') {
 }
 ```
 
-`refresh` queries the mint for the quote state when the operation is pending, performs any needed finalize or rollback work, and returns the latest stored operation. Refresh the operation, not only the quote, when you need local proof state and change proofs to advance.
+`coco.quotes.melt.refresh(quoteIdentity)` returns the canonical quote after Coco records the
+mint's response. Even when the quote is `PAID`, local settlement may still be running.
+
+You can call `coco.ops.melt.refresh(operationId)` immediately afterward. For a pending Melt, it
+waits for any competing settlement and returns the stored result if the operation has finished.
+If the operation is still pending, it uses complete cached `PAID` evidence or requests a fresh
+quote. It returns the latest operation after applying any resulting proof and operation changes.
+The operation can remain pending if the mint still reports `PENDING`.
 
 The operation returned by `refresh()` already includes settlement details when the melt has finalized:
 

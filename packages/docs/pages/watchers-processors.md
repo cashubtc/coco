@@ -105,10 +105,16 @@ already being retired. Old acquisitions and callbacks cannot take ownership of r
 
 ## MeltSettlementProcessor
 
-This module reacts to canonical melt quote update events for interested pending melt operations and
-advances them through the existing melt operation saga. It starts with existing pending melt
-operations by default, suppresses concurrent checks for the same operation, and relies on later
-quote notifications or manual refresh after transient failures.
+The processor tracks a Melt Operation as soon as it enters pending and discovers existing pending
+operations at startup by default. It checks settlement when interest starts, the canonical quote
+changes, or a coordinating Mint Swap stops. Overlapping notifications for one operation request a
+single follow-up check. If another command holds the operation lock, the check waits for release
+and reads the latest stored operation and quote. Other failures need a later notification or an
+explicit refresh.
+
+Quote refresh can return while settlement is running. Use [operation refresh](./melt-operations.md#handling-pending-operations)
+to wait for a check and its local changes. Session disposal stops admitting new checks and waits
+for admitted checks, including those waiting for the operation lock.
 
 The processor uses cached canonical settlement evidence without fetching fresh quote state to decide
 eligibility. Waiting quotes and incomplete cached PAID change leave operations pending. Complete
