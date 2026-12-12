@@ -372,11 +372,21 @@ export class MeltOperationService {
     }
   }
 
-  async checkPendingOperation(operationId: string): Promise<PendingCheckResult> {
+  /** Settlement can race a command or another check. Re-read state only after acquiring the lock. */
+  private async acquireSettlementLock(operationId: string): Promise<() => void> {
     await this.assertCanResolve(operationId);
-    const releaseLock = await this.operationIdLock.acquire(operationId);
+    while (this.operationIdLock.isLocked(operationId)) {
+      await this.operationIdLock.waitForUnlock(operationId);
+    }
+    return this.operationIdLock.acquire(operationId);
+  }
+
+  async checkPendingOperation(operationId: string): Promise<PendingCheckResult> {
+    const releaseLock = await this.acquireSettlementLock(operationId);
     try {
       const operation = await this.requireOperation(operationId);
+      if (operation.state === 'finalized') return 'finalize';
+      if (operation.state === 'rolled_back') return 'rollback';
       if (operation.state !== 'pending') {
         throw new Error(
           `Cannot check operation ${operationId}: expected state 'pending' but found '${operation.state}'`,
@@ -414,8 +424,7 @@ export class MeltOperationService {
    * nonpayment confirmation under the operation lock; explicit payment checks retain their refresh.
    */
   async advancePendingOperation(operationId: string): Promise<PendingCheckResult> {
-    await this.assertCanResolve(operationId);
-    const releaseLock = await this.operationIdLock.acquire(operationId);
+    const releaseLock = await this.acquireSettlementLock(operationId);
     try {
       const operation = await this.requireOperation(operationId);
       if (operation.state !== 'pending') return 'stay_pending';

@@ -128,6 +128,10 @@ export class MeltQuoteApi {
     return this.quoteLifecycle.getPendingMeltQuotes(input.method);
   }
 
+  /**
+   * Returns the canonical quote after recording the mint's response. Background settlement can
+   * still be running. Await `ops.melt.refresh(operationId)` for the operation and proof updates.
+   */
   refresh(input: QuoteIdentity): Promise<MeltQuote> {
     return this.quoteLifecycle.refreshMeltQuoteById(input);
   }
