@@ -424,6 +424,11 @@ Trust changes, including `addMint()` with a different `trusted` value for a Know
 before Coco refreshes stale metadata. If that refresh fails, the trust change still succeeds and
 publishes the stored metadata; only a mint with no stored metadata propagates the refresh failure.
 
+Before publishing `mint:untrusted`, Coco closes that mint's subscriptions and discards collected
+automatic claims for it. Enabled watchers finish local setup for the exact quotes still authorized
+for Mint Swap recovery. Setup failures are logged and the command does not wait for remote
+acknowledgement. Recovery leaves the mint untrusted.
+
 ### WalletApi
 
 - `receive(token: Token | string): Promise<void>`

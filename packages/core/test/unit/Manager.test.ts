@@ -1301,18 +1301,14 @@ describe('initializeCoco', () => {
         mintUrl: 'https://mint.test',
       });
 
-      const closeMint = mock(() => undefined);
-      manager.subscriptions.closeMint = closeMint;
       const clearCache = mock(() => undefined);
       manager['walletService'].clearCache = clearCache;
 
-      await manager['eventBus'].emit('mint:untrusted', { mintUrl: 'https://mint.test' });
       await manager['eventBus'].emit('auth-session:updated', { mintUrl: 'https://mint.test' });
       await manager['eventBus'].emit('auth-session:deleted', { mintUrl: 'https://mint.test' });
 
       expect(observedCounters).toEqual([1]);
       expect(onceCounters).toEqual([3]);
-      expect(closeMint).toHaveBeenCalledWith('https://mint.test');
       expect(clearCache).toHaveBeenCalledTimes(2);
       expect(clearCache).toHaveBeenCalledWith('https://mint.test');
     });

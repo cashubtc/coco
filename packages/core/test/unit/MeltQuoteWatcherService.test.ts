@@ -232,7 +232,7 @@ describe('MeltQuoteWatcherService', () => {
     watcher.registerOperationInterest(operationInterest('first', 'first'));
     watcher.registerOperationInterest(operationInterest('second', 'second'));
     await waitForSubscribeCalls(2);
-    const untrusted = bus.emit('mint:untrusted', { mintUrl });
+    const untrusted = watcher.handleMintUntrusted(mintUrl);
     second.resolve({ subId: 'second', unsubscribe: secondUnsubscribe });
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(secondUnsubscribe).toHaveBeenCalledTimes(1);
@@ -500,7 +500,7 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(2);
     trusted = false;
-    await bus.emit('mint:untrusted', { mintUrl });
+    await watcher.handleMintUntrusted(mintUrl);
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(true);
     await watcher.removeInterest(owner);
@@ -1050,7 +1050,7 @@ describe('MeltQuoteWatcherService', () => {
     await watcher.start();
     expect(subscribe).toHaveBeenCalledTimes(2);
 
-    await bus.emit('mint:untrusted', { mintUrl });
+    await watcher.handleMintUntrusted(mintUrl);
 
     expect(unsubscribe).toHaveBeenCalledTimes(2);
 
@@ -1070,7 +1070,7 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(1);
 
-    const untrusted = bus.emit('mint:untrusted', { mintUrl });
+    const untrusted = watcher.handleMintUntrusted(mintUrl);
     await flushPromises();
     // A declaration while the old subscription closes builds the replacement record.
     watcher.registerOperationInterest(operationInterest());

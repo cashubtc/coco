@@ -75,6 +75,11 @@ await coco.mint.untrustMint(mintUrl);
 const trustedMints = await coco.mint.getAllTrustedMints();
 ```
 
+Revoking trust closes that mint's subscriptions and discards collected automatic claims. If a
+Mint Swap has already authorized payment, enabled watchers can still observe its exact quotes
+for recovery. Coco finishes local setup for those watches before `untrustMint()` returns.
+The mint stays untrusted, and remote acknowledgement can arrive later.
+
 ## Error Handling
 
 Attempting wallet operations with untrusted mints will throw an error:
