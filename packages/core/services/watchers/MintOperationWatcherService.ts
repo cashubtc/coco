@@ -89,7 +89,6 @@ export class MintOperationWatcherService {
   private offQuoteUpdated?: () => void;
   private offPending?: () => void;
   private offEnded: Array<() => void> = [];
-  private offUntrusted?: () => void;
 
   constructor(
     private readonly subscribe: ReturnType<typeof SubscriptionManager.forMintQuoteWatcher>,
@@ -203,15 +202,6 @@ export class MintOperationWatcherService {
       );
     }
 
-    // Stop watching operations when mint is untrusted
-    this.offUntrusted = this.bus.on('mint:untrusted', async ({ mintUrl }) => {
-      try {
-        if (this.running) await this.own(this.handleMintUntrusted(mintUrl));
-      } catch (err) {
-        this.logger?.error('Failed to stop watching mint operations on untrust', { mintUrl, err });
-      }
-    });
-
     if (this.options.watchExistingPendingOnStart) {
       // Also watch any pending mint operations on startup (only for trusted mints)
       try {
@@ -292,16 +282,6 @@ export class MintOperationWatcherService {
         // ignore
       } finally {
         this.offPending = undefined;
-      }
-    }
-
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } catch {
-        // ignore
-      } finally {
-        this.offUntrusted = undefined;
       }
     }
 
@@ -493,7 +473,12 @@ export class MintOperationWatcherService {
     return this.records.stopWatching(key);
   }
 
-  private async handleMintUntrusted(mintUrl: string): Promise<void> {
+  handleMintUntrusted(mintUrl: string): Promise<void> {
+    if (!this.running) return Promise.resolve();
+    return this.own(this.rebuildRecoveryWatches(mintUrl));
+  }
+
+  private async rebuildRecoveryWatches(mintUrl: string): Promise<void> {
     const normalized = normalizeMintUrl(mintUrl);
     const recovery = this.records
       .values()
@@ -503,15 +488,11 @@ export class MintOperationWatcherService {
       );
     // Manager closes the mint transport. Keep logical authorization, retire stale handles,
     // and rebuild only the interests still authorized when cleanup completes.
-    await this.stopWatchingMint(normalized);
+    await this.records.stopWatchingMint(normalized);
     if (!this.running) return;
     await this.watchMintQuotes(
       recovery.filter((record) => this.interests.hasRecovery(quoteWatchKey(record))),
       null,
     );
-  }
-
-  stopWatchingMint(mintUrl: string): Promise<void> {
-    return this.records.stopWatchingMint(mintUrl);
   }
 }

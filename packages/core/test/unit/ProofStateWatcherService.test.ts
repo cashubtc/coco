@@ -308,19 +308,54 @@ describe('Proof watcher with real Send coordination', () => {
       const revoked = h.watcher.watchProof(mintUrl, ['send']);
       await h.subscribed.promise;
       await h.repositories.mintRepository.setMintTrusted(mintUrl, false);
-      await h.eventBus.emit('mint:untrusted', { mintUrl });
+      const oldNotify = h.subscribe.mock.calls[0]![3];
+      let retired = false;
+      const cleanup = h.watcher.stopWatchingMint(mintUrl).then(() => {
+        retired = true;
+      });
       await h.repositories.mintRepository.setMintTrusted(mintUrl, true);
       await h.watcher.watchProof(mintUrl, ['send']);
       expect(h.subscribe).toHaveBeenCalledTimes(2);
+      expect(retired).toBe(false);
       acquired.resolve();
-      await revoked;
+      await Promise.all([revoked, cleanup]);
       expect(h.unsubscribe).toHaveBeenCalledTimes(1);
+      await oldNotify({ Y: yOf('send'), state: 'SPENT' });
+      expect(await h.stateOf('send')).toBe('inflight');
       await h.notify('send');
       expect(await h.stateOf('send')).toBe('spent');
     } finally {
       // Never leave a blocked acquisition behind if an assertion fails.
       acquired.resolve();
     }
+  });
+
+  it('allows a new watch while the revoked subscription is still closing', async () => {
+    const h = await setup();
+    await h.seed('send');
+    await h.watcher.start();
+    await h.watcher.watchProof(mintUrl, ['send']);
+    const oldNotify = h.subscribe.mock.calls[0]![3];
+    const closing = deferred();
+    const release = deferred();
+    h.unsubscribe.mockImplementationOnce(async () => {
+      closing.resolve();
+      await release.promise;
+    });
+    const cleanup = h.watcher.stopWatchingMint(mintUrl);
+    try {
+      await closing.promise;
+      await h.watcher.watchProof(mintUrl, ['send']);
+      expect(h.subscribe).toHaveBeenCalledTimes(2);
+      await oldNotify({ Y: yOf('send'), state: 'SPENT' });
+      expect(await h.stateOf('send')).toBe('inflight');
+    } finally {
+      release.resolve();
+      await cleanup;
+    }
+    await h.notify('send');
+    expect(await h.stateOf('send')).toBe('spent');
+    expect(h.unsubscribe).toHaveBeenCalledTimes(2);
   });
 
   it('keeps a newer acquisition owning its proof when a revoked one finishes first', async () => {
@@ -339,14 +374,14 @@ describe('Proof watcher with real Send coordination', () => {
     try {
       const revoked = h.watcher.watchProof(mintUrl, ['send']);
       await h.subscribed.promise;
-      await h.eventBus.emit('mint:untrusted', { mintUrl });
+      const cleanup = h.watcher.stopWatchingMint(mintUrl);
       const current = h.watcher.watchProof(mintUrl, ['send']);
       for (let i = 0; i < 50 && h.subscribe.mock.calls.length < 2; i++) {
         await new Promise((done) => setTimeout(done, 0));
       }
       expect(h.subscribe).toHaveBeenCalledTimes(2);
       first.resolve();
-      await revoked;
+      await Promise.all([revoked, cleanup]);
       // The second acquisition still owns the proof, so a third request must not subscribe again.
       await h.watcher.watchProof(mintUrl, ['send']);
       expect(h.subscribe).toHaveBeenCalledTimes(2);

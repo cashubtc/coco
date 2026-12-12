@@ -24,6 +24,7 @@ import type { MintSwapOperation } from '../../operations/mintSwap/MintSwapOperat
 import type { MintSwapOperationService } from '../../operations/mintSwap/MintSwapOperationService.ts';
 import type { WalletService } from '../../services/WalletService.ts';
 import type { Logger } from '../../logging/Logger.ts';
+import { ControlledSocket } from '../fixtures/ControlledSocket.ts';
 import { deferred, mintSwapRuntimeConfig } from '../fixtures/MintSwapRuntime.ts';
 import {
   mintSwapFixture,
@@ -167,19 +168,20 @@ describe('Mint Swap real runtime boundaries', () => {
         return outputProofs(child.outputData);
       },
     );
-    spyOn(Manager.prototype as unknown as Runtime, 'createSubscriptionManager').mockImplementation(
-      function (this: Runtime) {
-        return new SubscriptionManager(
-          new PollingTransport(
-            this.mintAdapter,
-            { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
-            undefined,
-            this.quoteLifecycle,
-          ),
+    const pollingOnly = spyOn(
+      Manager.prototype as unknown as Runtime,
+      'createSubscriptionManager',
+    ).mockImplementation(function (this: Runtime) {
+      return new SubscriptionManager(
+        new PollingTransport(
           this.mintAdapter,
-        );
-      },
-    );
+          { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
+          undefined,
+          this.quoteLifecycle,
+        ),
+        this.mintAdapter,
+      );
+    });
     if (!initialize) {
       sourceState = 'PAID';
       destinationState = 'PAID';
@@ -228,6 +230,7 @@ describe('Mint Swap real runtime boundaries', () => {
     managers.push(manager);
     return {
       manager,
+      restoreTransport: () => pollingOnly.mockRestore(),
       runtime: manager as unknown as Runtime,
       repo,
       fixture,
@@ -440,6 +443,39 @@ describe('Mint Swap real runtime boundaries', () => {
       databases.push(database);
       return new SqlStorageRepositories({ database: new SqliteDb({ database }) });
     }
+
+    it('waits for the same late recovery subscription across overlapping revocations', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mint-swap-untrust-'));
+      directories.push(directory);
+      const { manager, destinationMintUrl, sockets } = await startPendingSwapWithSockets(
+        openStore(join(directory, 'wallet.sqlite')),
+      );
+      // A socket cannot hold local acquisition open. Gate only the return of its real handle.
+      const entered = deferred();
+      const release = deferred();
+      const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
+      spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
+        const handle = await subscribe(...args);
+        entered.resolve();
+        await release.promise;
+        return handle;
+      });
+      const completed: string[] = [];
+      const revoke = (id: string) =>
+        manager.mint.untrustMint(destinationMintUrl).then(() => completed.push(id));
+      const first = revoke('first');
+      const second = revoke('second');
+      try {
+        await within(entered.promise);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(completed).toEqual([]);
+      } finally {
+        release.resolve();
+        await within(Promise.all([first, second]));
+        await manager.dispose();
+      }
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    });
 
     /** Persist one parent state, then scan it from a new Session over the reopened database. */
     async function restartAndScan(
@@ -897,16 +933,36 @@ describe('Mint Swap real runtime boundaries', () => {
     });
   }
 
-  it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
-    const env = await setup();
-    let { manager, runtime } = env;
+  async function startPendingSwapWithSockets(store?: Repositories) {
+    const env = await setup({ repo: store });
+
     const { repo, fixture } = env;
     env.setSourceState('PENDING');
-    await manager.ops.mintSwap.execute('swap');
-    await runtime.mintSwapOperationService.reconcileInBackground('swap');
-    const before = await manager.ops.mintSwap.get('swap');
-    await manager.dispose();
-    manager = await initializeCoco({
+    await env.manager.ops.mintSwap.execute('swap');
+    const before = await env.manager.ops.mintSwap.refresh('swap');
+    expect(before.state).toBe('source_pending');
+    await env.manager.dispose();
+    env.restoreTransport();
+    const { sourceMintUrl, destinationMintUrl } = fixture.parent;
+    const sockets = new Map<string, ControlledSocket[]>();
+    const notifications: { mintUrl: string; connections: number }[] = [];
+    const manager = await initializeCoco({
+      webSocketFactory: (url) => {
+        const mintUrl = 'https://' + new URL(url).host;
+        const socket = new ControlledSocket();
+        sockets.set(mintUrl, [...(sockets.get(mintUrl) ?? []), socket]);
+        return socket;
+      },
+      plugins: [
+        {
+          name: 'observe-revocation',
+          onInit: (ctx) =>
+            ctx.on('mint:untrusted', ({ mintUrl }) => {
+              // A plugin registered before the watchers already sees local recovery setup.
+              notifications.push({ mintUrl, connections: sockets.get(mintUrl)?.length ?? 0 });
+            }),
+        },
+      ],
       repo,
       seedGetter: async () => new Uint8Array(64).fill(2),
       ...mintSwapRuntimeConfig,
@@ -921,30 +977,58 @@ describe('Mint Swap real runtime boundaries', () => {
       },
     });
     managers.push(manager);
-    runtime = manager as unknown as Runtime;
     expect(await manager.ops.mintSwap.get('swap')).toEqual(before);
-    await manager.mint.untrustMint(fixture.parent.sourceMintUrl);
-    await manager.mint.untrustMint(fixture.parent.destinationMintUrl);
-    const subscriptions = manager.subscriptions as unknown as {
-      subscriptions: Map<string, { mintUrl: string; filters: string[] }>;
-    };
-    const active = [...subscriptions.subscriptions.values()];
-    expect(
-      active.some(
-        (sub) =>
-          sub.mintUrl === fixture.parent.sourceMintUrl && sub.filters.includes('source-quote'),
-      ),
-    ).toBe(true);
-    expect(
-      active.some(
-        (sub) =>
-          sub.mintUrl === fixture.parent.destinationMintUrl &&
-          sub.filters.includes('destination-quote'),
-      ),
-    ).toBe(true);
-    const observed = await runtime.quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-      { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'destination-quote' },
-      { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'unrelated' },
+    return { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl };
+  }
+
+  it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
+    const { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl } =
+      await startPendingSwapWithSockets();
+    env.setDestinationState('UNPAID');
+    await manager.quotes.mint.import({
+      mintUrl: destinationMintUrl,
+      method: 'bolt11',
+      quote: env.destinationResponse('unrelated'),
+    });
+    const [source] = sockets.get(sourceMintUrl)!;
+    const [destination] = sockets.get(destinationMintUrl)!;
+    await manager.mint.untrustMint(sourceMintUrl);
+    expect(source!.closed).toBe(true);
+    expect(destination!.closed).toBe(false);
+    expect(sockets.get(sourceMintUrl)).toHaveLength(2);
+    const sourceRecovery = sockets.get(sourceMintUrl)![1]!;
+    // No socket opens or acknowledges anything until after the command returns.
+    sourceRecovery.emit('open');
+    expect(sourceRecovery.requests.map((r) => r.params)).toEqual([
+      expect.objectContaining({ kind: 'bolt11_melt_quote', filters: ['source-quote'] }),
+    ]);
+    await manager.mint.untrustMint(destinationMintUrl);
+    expect(destination!.closed).toBe(true);
+    expect(sourceRecovery.closed).toBe(false);
+    expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    const destinationRecovery = sockets.get(destinationMintUrl)![1]!;
+    destinationRecovery.emit('open');
+    expect(destinationRecovery.requests.map((r) => r.params)).toEqual([
+      expect.objectContaining({ kind: 'bolt11_mint_quote', filters: ['destination-quote'] }),
+    ]);
+    expect(notifications).toEqual([
+      { mintUrl: sourceMintUrl, connections: 2 },
+      { mintUrl: destinationMintUrl, connections: 2 },
+    ]);
+    expect(await manager.mint.isTrustedMint(sourceMintUrl)).toBe(false);
+    expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(false);
+    await expect(
+      manager.quotes.mint.import({
+        mintUrl: destinationMintUrl,
+        method: 'bolt11',
+        quote: env.destinationResponse('unrelated'),
+      }),
+    ).rejects.toThrow('not trusted');
+    env.setDestinationState('PAID');
+    const { quoteLifecycle } = manager as unknown as Runtime;
+    const observed = await quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+      { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
+      { mintUrl: destinationMintUrl, quoteId: 'unrelated' },
     ]);
     expect(
       observed.outcomes.find((value) => value.identity.quoteId === 'destination-quote')?.status,
@@ -952,13 +1036,11 @@ describe('Mint Swap real runtime boundaries', () => {
     expect(observed.outcomes.find((value) => value.identity.quoteId === 'unrelated')?.status).toBe(
       'failed',
     );
-    expect(
-      (await repo.mintRepository.getMintByUrl(fixture.parent.destinationMintUrl))?.trusted,
-    ).toBe(false);
+    expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(false);
     await manager.dispose();
     await expect(
-      runtime.quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-        { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'destination-quote' },
+      quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+        { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
       ]),
     ).rejects.toThrow('not trusted');
   });

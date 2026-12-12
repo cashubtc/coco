@@ -1344,7 +1344,7 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint:untrusted', { mintUrl });
+    await watcher.handleMintUntrusted(mintUrl);
 
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 

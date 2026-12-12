@@ -146,7 +146,6 @@ export class MeltQuoteWatcherService {
   private readonly interests = new QuoteWatchInterests();
   private readonly records: QuoteWatchRecords<QuoteWatchRecord>;
   private offQuoteUpdated?: () => void;
-  private offUntrusted?: () => void;
 
   constructor(
     subs: SubscriptionManager,
@@ -219,14 +218,6 @@ export class MeltQuoteWatcherService {
       });
     });
 
-    this.offUntrusted = this.bus.on('mint:untrusted', async ({ mintUrl }) => {
-      try {
-        if (this.running) await this.own(this.handleMintUntrusted(mintUrl));
-      } catch (err) {
-        this.logger?.error('Failed to stop watching melt quotes on untrust', { mintUrl, err });
-      }
-    });
-
     if (this.options.watchExistingPendingQuotesOnStart) {
       try {
         const quotes = await this.quoteLifecycle.getPendingMeltQuotes();
@@ -260,14 +251,6 @@ export class MeltQuoteWatcherService {
         this.offQuoteUpdated();
       } finally {
         this.offQuoteUpdated = undefined;
-      }
-    }
-
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } finally {
-        this.offUntrusted = undefined;
       }
     }
 
@@ -505,7 +488,12 @@ export class MeltQuoteWatcherService {
     return this.records.stopWatching(key);
   }
 
-  private async handleMintUntrusted(mintUrl: string): Promise<void> {
+  handleMintUntrusted(mintUrl: string): Promise<void> {
+    if (!this.running) return Promise.resolve();
+    return this.own(this.rebuildRecoveryWatches(mintUrl));
+  }
+
+  private async rebuildRecoveryWatches(mintUrl: string): Promise<void> {
     const normalized = normalizeMintUrl(mintUrl);
     const recovery = this.records
       .values()
@@ -515,7 +503,7 @@ export class MeltQuoteWatcherService {
       );
     // Manager has closed this mint's transport. Retire every old record before rebuilding
     // only interests whose exact recovery permission is still owned after cleanup.
-    await this.stopWatchingMint(normalized);
+    await this.records.stopWatchingMint(normalized);
     if (!this.running) return;
     for (const quote of recovery) {
       if (!this.running) return;
@@ -526,9 +514,5 @@ export class MeltQuoteWatcherService {
       if (record.start) await record.start;
       else if (!record.stop) await this.activateWatchRecord(record, policy);
     }
-  }
-
-  stopWatchingMint(mintUrl: string): Promise<void> {
-    return this.records.stopWatchingMint(mintUrl);
   }
 }

@@ -157,6 +157,7 @@ export class MintService {
     private readonly metadata: MintMetadataRefreshDependencies,
     logger?: Logger,
     eventBus?: EventBus<CoreEvents>,
+    private readonly onTrustRevoked?: (mintUrl: string) => Promise<void>,
   ) {
     this.mintRepo = mintRepo;
     this.keysetRepo = keysetRepo;
@@ -553,7 +554,8 @@ export class MintService {
   }
 
   /**
-   * Commits a trust decision, then refreshes stale metadata on a best-effort basis.
+   * Commits a trust decision and completes session cleanup before announcing a revocation.
+   * Metadata refresh follows on a best-effort basis.
    *
    * Once the trust decision is stored, a failed metadata refresh is logged and the stored
    * metadata is returned, so a committed change is never reported as a failed command. Without
@@ -565,6 +567,7 @@ export class MintService {
   ): Promise<{ mint: Mint; keysets: Keyset[] }> {
     this.logger?.info(trusted ? 'Trusting mint' : 'Untrusting mint', { mintUrl });
     await this.mintRepo.setMintTrusted(mintUrl, trusted);
+    if (!trusted) await this.onTrustRevoked?.(mintUrl);
     await this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
     let metadata: { mint: Mint; keysets: Keyset[] };
     try {
