@@ -11,6 +11,7 @@ import {
   type MintQueries,
 } from '@core/mints/MintMetadata.ts';
 import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
+import { MintScopedLock } from '../operations/MintScopedLock.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import {
   KeysetSyncError,
@@ -144,6 +145,8 @@ export interface MintMetadataRefreshDependencies {
 }
 
 export class MintService {
+  private readonly trustChanges = new MintScopedLock();
+  private readonly revocations = new Map<string, Promise<void>>();
   private readonly mintRepo: MintRepository;
   private readonly keysetRepo: KeysetRepository;
   private readonly mintAdapter: MintAdapter;
@@ -543,6 +546,37 @@ export class MintService {
   }
 
   /**
+   * Keep a later trust grant behind revocation publication, without delaying another
+   * revocation's invalidation of late subscriptions. Manager joins overlapping cleanups.
+   */
+  private async commitTrust(mintUrl: string, trusted: boolean): Promise<void> {
+    let publication: Promise<void>;
+    const unlock = await this.trustChanges.acquire(mintUrl);
+    try {
+      const previous = this.revocations.get(mintUrl);
+      if (trusted && previous) await previous;
+      await this.mintRepo.setMintTrusted(mintUrl, trusted);
+      if (trusted) {
+        this.eventBus?.emit('mint:trusted', { mintUrl });
+        return;
+      }
+
+      const cleanup = this.onTrustRevoked?.(mintUrl);
+      publication = Promise.all([previous, cleanup]).then(() => {
+        this.eventBus?.emit('mint:untrusted', { mintUrl });
+      });
+      this.revocations.set(mintUrl, publication);
+    } finally {
+      unlock();
+    }
+    try {
+      await publication;
+    } finally {
+      if (this.revocations.get(mintUrl) === publication) this.revocations.delete(mintUrl);
+    }
+  }
+
+  /**
    * Commits a trust decision and completes session cleanup before announcing a revocation.
    * Metadata refresh follows on a best-effort basis.
    *
@@ -555,9 +589,7 @@ export class MintService {
     trusted: boolean,
   ): Promise<{ mint: Mint; keysets: Keyset[] }> {
     this.logger?.info(trusted ? 'Trusting mint' : 'Untrusting mint', { mintUrl });
-    await this.mintRepo.setMintTrusted(mintUrl, trusted);
-    if (!trusted) await this.onTrustRevoked?.(mintUrl);
-    this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
+    await this.commitTrust(mintUrl, trusted);
     let metadata: { mint: Mint; keysets: Keyset[] };
     try {
       metadata = await this.ensureUpdatedMint(mintUrl);

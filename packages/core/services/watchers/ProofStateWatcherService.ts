@@ -1,6 +1,10 @@
 import type { ProofState } from '@cashu/cashu-ts';
 import type { EventBus, CoreEvents } from '@core/events';
-import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
+import {
+  includeRepeatedSpent,
+  type SubscriptionManager,
+  type UnsubscribeHandler,
+} from '@core/infra/SubscriptionManager.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import type { MintService } from '../MintService';
 import type {
@@ -231,10 +235,10 @@ export class ProofStateWatcherService {
       mintUrl,
       'proof_state',
       [...byY.keys()],
-      ({ Y, state }) => {
+      includeRepeatedSpent<ProofStateNotification>(({ Y, state }) => {
         const watch = byY.get(Y);
         if (state === 'SPENT' && watch) this.runIfActive(() => this.observeSpent(watch));
-      },
+      }),
     );
 
     // Notifications can retire any subset of the batch before subscribe returns.

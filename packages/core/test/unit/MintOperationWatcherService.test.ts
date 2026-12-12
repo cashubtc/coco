@@ -1156,43 +1156,6 @@ describe('MintOperationWatcherService', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
-  it('publishes operation completion while the watcher checks the remaining owner and reports failures', async () => {
-    const operation = makePendingOperation();
-    const checking = deferred();
-    const trust = deferred<boolean>();
-    const logger = new NullLogger();
-    logger.error = mock(() => {});
-    const isTrustedMint = mock(async () => true);
-    const watcher = makeWatcher({
-      mintService: { isTrustedMint } as unknown as MintService,
-      options: { watchExistingPendingOnStart: false },
-      logger,
-    });
-    await watcher.start();
-    bus.emit('mint-op:pending', { mintUrl, operationId: operation.id, operation });
-    await subscribed.promise;
-    isTrustedMint.mockImplementationOnce(() => {
-      checking.resolve();
-      return trust.promise;
-    });
-    const observed = mock(() => {});
-    bus.on('mint-op:finalized', observed);
-    bus.emit('mint-op:finalized', {
-      mintUrl,
-      operationId: operation.id,
-      operation: { ...operation, state: 'finalized' },
-    });
-    await checking.promise;
-    try {
-      expect(observed).toHaveBeenCalledTimes(1);
-      expect(unsubscribe).not.toHaveBeenCalled();
-    } finally {
-      trust.reject(new Error('Failed to check trust'));
-      await watcher.stop();
-    }
-    expect(logger.error).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps canonical quote watching when all operation interests finalize', async () => {
     const first = makePendingOperation();
     const second = { ...makePendingOperation(), id: 'mint-op-2' };

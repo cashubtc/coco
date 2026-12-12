@@ -98,11 +98,11 @@ scans also retain their declaration paths. No automatic registration retry timer
 network failure is different from local registration failure: subscription setup does not wait for
 remote acceptance.
 
-Removing operation interest withdraws it immediately and waits for any cleanup it requires. Canonical
-and other operation interests keep shared watches active. Stopping the watcher or revoking trust in
-a mint invalidates affected records before waiting for acquisition and unsubscribe cleanup, including
-records already being retired. Old acquisitions and callbacks cannot take ownership of replacement
-watches.
+The processor withdraws operation interest immediately. The watcher finishes cleanup asynchronously
+and keeps shared watches active for canonical quotes and other interested operations. Stopping the
+watcher or revoking trust in a mint invalidates affected records before waiting for acquisition and
+unsubscribe cleanup, including records already being retired. Old acquisitions and callbacks cannot
+take ownership of replacement watches.
 
 ## MeltSettlementProcessor
 

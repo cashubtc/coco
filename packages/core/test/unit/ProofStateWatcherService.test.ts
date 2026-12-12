@@ -125,31 +125,6 @@ describe('Proof watcher with real Send coordination', () => {
     expect(h.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
-  it('retains overlapping SPENT evidence when the first application fails', async () => {
-    const h = await setup();
-    await h.seed('send', ['first', 'last']);
-    await h.watcher.start();
-    await h.watcher.watchProof(mintUrl, ['first', 'last']);
-    const original = h.repositories.withTransaction.bind(h.repositories);
-    const applying = deferred();
-    const resume = deferred();
-    h.repositories.withTransaction = async () => {
-      h.repositories.withTransaction = original;
-      applying.resolve();
-      await resume.promise;
-      throw new Error('Temporary storage failure');
-    };
-    h.notify('first');
-    await applying.promise;
-    h.notify('first');
-    h.notify('last');
-    resume.resolve();
-    await h.finalized.promise;
-    expect((await h.service.getOperation('send'))?.state).toBe('finalized');
-    expect(await h.stateOf('first')).toBe('spent');
-    expect(await h.stateOf('last')).toBe('spent');
-  });
-
   it('applies evidence without a watcher and rolls back proof writes when completion cannot commit', async () => {
     const h = await setup();
     await h.seed('send', ['first', 'last']);

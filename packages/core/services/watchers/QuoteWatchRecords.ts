@@ -38,10 +38,6 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
     return this.byKey.get(key);
   }
 
-  values(): R[] {
-    return [...this.byKey.values()];
-  }
-
   isCurrent(record: R): boolean {
     return this.byKey.get(quoteWatchKey(record)) === record;
   }
@@ -89,8 +85,9 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
     return task;
   }
 
-  /** Retire every record for a mint and wait for that mint's outstanding cleanup. */
-  async stopWatchingMint(mintUrl: string): Promise<void> {
+  /** Invalidate both recovery permissions and physical records before yielding. */
+  async handleMintUntrusted(mintUrl: string): Promise<void> {
+    this.options.interests.clearRecovery(mintUrl);
     const prefix = `${normalizeMintUrl(mintUrl)}::`;
     const cleanup = [...this.byKey.keys()]
       .filter((key) => key.startsWith(prefix))
@@ -99,6 +96,17 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
       if (key.startsWith(prefix)) cleanup.push(...retired);
     }
     await Promise.all(cleanup);
+  }
+
+  /** Join local setup for fresh Mint Swap declarations only. */
+  async waitForRecoverySetup(mintUrl: string): Promise<void> {
+    const prefix = `${normalizeMintUrl(mintUrl)}::`;
+    const starts: Promise<void>[] = [];
+    for (const [key, record] of this.byKey) {
+      if (key.startsWith(prefix) && this.options.interests.hasRecovery(key) && record.start)
+        starts.push(record.start);
+    }
+    await Promise.all(starts);
   }
 
   /** Retire every record before awaiting any acquisition or unsubscribe. */

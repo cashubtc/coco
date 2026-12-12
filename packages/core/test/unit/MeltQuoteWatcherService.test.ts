@@ -525,7 +525,12 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(2);
     trusted = false;
-    await watcher.handleMintUntrusted(mintUrl);
+    const revocation = watcher.handleMintUntrusted(mintUrl);
+    expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(false);
+    await revocation;
+    watcher.registerInterest({ mintUrl, method: 'bolt11', quoteId, owner });
+    await watcher.waitForRecoverySetup(mintUrl);
+    expect(subscribe).toHaveBeenCalledTimes(3);
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(true);
     await watcher.removeInterest(owner);
@@ -1141,6 +1146,12 @@ describe('MeltQuoteWatcherService', () => {
     await flushPromises();
     // A declaration while the old subscription closes builds the replacement record.
     watcher.registerOperationInterest(operationInterest());
+    watcher.registerInterest({
+      mintUrl,
+      method: 'bolt11',
+      quoteId,
+      owner: { kind: 'mint-swap', id: 'swap-1', recovery: true },
+    });
     cleanup.resolve();
     await untrusted;
     await new Promise<void>((resolve) => setImmediate(resolve));
