@@ -690,8 +690,7 @@ describe('Mint Swap real runtime boundaries', () => {
     setSourceState('PENDING');
     await manager.ops.mintSwap.execute('swap');
     expect((await manager.ops.melt.get('source-child'))?.state).toBe('pending');
-    // The pending child's initial check runs on a timer; let it skip so it cannot settle the child
-    // after the parent stops.
+    // Let the pending child's initial check skip while the parent is still active.
     await within(skips(1));
     setSourceState('PAID');
     // PAID is observed while the parent is active, so the processor leaves the child alone.
