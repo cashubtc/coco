@@ -300,6 +300,7 @@ export class Manager {
   private transactionRunner: CoreTransactionRunner;
   private readonly pluginHost: PluginHost;
   private subscriptionRepair?: Promise<void>;
+  private readonly mintRevocations = new Map<string, Set<Promise<void>>>();
   private readonly mintRequestProvider: MintRequestProvider;
   private readonly mintAdapter: MintAdapter;
   private disposed = false;
@@ -510,18 +511,44 @@ export class Manager {
     // Point ext to pluginHost's extensions storage
     this.ext = this.pluginHost.getExtensions() as PluginExtensions;
 
-    // Close subscriptions for untrusted mints
-    this.eventBus.on('mint:untrusted', ({ mintUrl }) => {
-      this.logger.info('Mint untrusted, closing subscriptions', { mintUrl });
-      this.subscriptions.closeMint(mintUrl);
-    });
-
     // Invalidate wallet cache when auth state changes so next getWallet() picks up the new authProvider
     const clearWalletCache = ({ mintUrl }: { mintUrl: string }) => {
       this.walletService.clearCache(mintUrl);
     };
     this.eventBus.on('auth-session:updated', clearWalletCache);
     this.eventBus.on('auth-session:deleted', clearWalletCache);
+  }
+
+  /** Retire all owners before awaiting any one acquisition or unsubscribe. */
+  private async handleMintUntrusted(mintUrl: string): Promise<void> {
+    this.subscriptions.closeMint(mintUrl);
+    this.mintOperationProcessor?.discardCollectedClaims(mintUrl);
+    // Each revocation invalidates the handles present at its commit. During overlapping cleanup
+    // only one watcher may have seen the old recovery record, so both commands join its rebuild.
+    const pending = this.mintRevocations.get(mintUrl) ?? new Set<Promise<void>>();
+    this.mintRevocations.set(mintUrl, pending);
+    const cleanup = Promise.allSettled([
+      this.mintOperationWatcher?.handleMintUntrusted(mintUrl),
+      this.meltQuoteWatcher?.handleMintUntrusted(mintUrl),
+      this.proofStateWatcher?.stopWatchingMint(mintUrl),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          this.logger.error('Failed to retire watches for untrusted mint', {
+            mintUrl,
+            err: result.reason,
+          });
+        }
+      }
+    });
+    pending.add(cleanup);
+    try {
+      await cleanup;
+    } finally {
+      pending.delete(cleanup);
+      if (!pending.size) this.mintRevocations.delete(mintUrl);
+    }
+    while (pending.size) await Promise.all(pending);
   }
 
   on<E extends keyof CoreEvents>(
@@ -831,6 +858,7 @@ export class Manager {
       },
       mintLogger,
       this.eventBus,
+      (mintUrl) => this.handleMintUntrusted(mintUrl),
     );
     const keypairDerivation = new KeypairDerivation(() => seedService.getSeed());
     const p2pkSigner = new KeypairP2pkSigner(repositories.keyRingRepository);
