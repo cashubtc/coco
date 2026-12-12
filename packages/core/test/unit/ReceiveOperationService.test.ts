@@ -213,18 +213,24 @@ describe('Receive preparation and execution', () => {
     const repos = new ReceiveTestRepositories();
     const env = await createReceiveEnvironment(repos);
     const prepared = await env.prepare();
-    let delivered = 0;
-    env.eventBus.on('proofs:saved', async () => {
-      expect(repos.transactionOpen).toBe(false);
-      expect(env.service.isOperationLocked(prepared.id)).toBe(false);
-      expect((await env.service.getOperation(prepared.id))?.state).toBe('finalized');
-      delivered++;
+    const delivered: Array<Promise<unknown>> = [];
+    env.eventBus.on('proofs:saved', () => {
+      const active = repos.transactionOpen;
+      const locked = env.service.isOperationLocked(prepared.id);
+      delivered.push(
+        env.service.getOperation(prepared.id).then((op) => ({
+          active,
+          locked,
+          state: op?.state,
+        })),
+      );
       throw new Error('Listener failure');
     });
     const finalized = await env.service.execute(prepared);
     expect(finalized.state).toBe('finalized');
-    expect(delivered).toBe(1);
-    expect(env.logger.warn).toHaveBeenCalled();
+    expect(await Promise.all(delivered)).toEqual([
+      { active: false, locked: false, state: 'finalized' },
+    ]);
     expect(await env.service.execute(prepared.id)).toEqual(finalized);
     expect(env.remote.receive).toHaveBeenCalledTimes(1);
   });

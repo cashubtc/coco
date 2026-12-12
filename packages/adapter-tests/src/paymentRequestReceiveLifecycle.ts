@@ -20,14 +20,17 @@ export function runPaymentRequestReceiveLifecycleTests(
   const sessions = new Set<Manager>();
   const stores: (() => Promise<void>)[] = [];
 
-  async function createWallet() {
+  async function createWallet(beforeSeedLoad?: () => Promise<void>) {
     const { repositories, dispose } = await createRepositories();
     stores.push(dispose);
     const seed = crypto.getRandomValues(new Uint8Array(64));
     return async (handler?: TransportHandler | ((ingest: IngestPayload) => TransportHandler)) => {
       const manager = await initializeCoco({
         repo: repositories,
-        seedGetter: async () => seed,
+        seedGetter: async () => {
+          if (beforeSeedLoad) await beforeSeedLoad();
+          return seed;
+        },
         logger,
         plugins: handler
           ? [
@@ -244,24 +247,28 @@ export function runPaymentRequestReceiveLifecycleTests(
 
     it('keeps an in-flight payment claim alive when activation fails', async () => {
       const payload = await fundedPayload();
-      const open = await createWallet();
-      const prepared = Promise.withResolvers<void>();
+      const preparing = Promise.withResolvers<void>();
       const resume = Promise.withResolvers<void>();
+      let activating = false;
+      // Pause Receive preparation after the attempt is recorded. Event listeners cannot
+      // hold execution while activation fails.
+      const open = await createWallet(async () => {
+        if (!activating) return;
+        preparing.resolve();
+        await resume.promise;
+      });
       let claim: ReturnType<Manager['paymentRequests']['incoming']['ingestPayload']> | undefined;
       const receiver = await open({
         type: 'post',
         async activate() {
+          activating = true;
           claim = receiver.paymentRequests.incoming.ingestPayload(payload, { transport: 'post' });
-          await Promise.race([prepared.promise, claim]);
+          await Promise.race([preparing.promise, claim]);
           throw new Error('Activation interrupted');
         },
         deactivate() {},
       });
       await receiver.mint.addMint(mintUrl, { trusted: true });
-      const unsubscribe = receiver.on('receive-op:prepared', async () => {
-        prepared.resolve();
-        await resume.promise;
-      });
       const incoming = receiver.paymentRequests.incoming;
       try {
         await expect(
@@ -279,7 +286,6 @@ export function runPaymentRequestReceiveLifecycleTests(
         );
       } finally {
         resume.resolve();
-        unsubscribe();
         await claim;
       }
       const [request] = await incoming.list();

@@ -84,15 +84,12 @@ export class MintOperationProcessor {
     this.logger?.info('MintOperationProcessor started');
 
     // Subscribe to canonical quote updates and resolve all affected local operations.
-    this.offQuoteUpdated = this.bus.on(
-      'mint-quote:updated',
-      async ({ mintUrl, method, quoteId }) => {
-        this.scheduleQuoteClaim(mintUrl, method, quoteId);
-      },
-    );
+    this.offQuoteUpdated = this.bus.on('mint-quote:updated', ({ mintUrl, method, quoteId }) => {
+      this.scheduleQuoteClaim(mintUrl, method, quoteId);
+    });
 
     // Subscribe to pending operations so newly created operations reassess their canonical quote.
-    this.offPending = this.bus.on('mint-op:pending', async ({ operation }) => {
+    this.offPending = this.bus.on('mint-op:pending', ({ operation }) => {
       if (operation.state !== 'pending') {
         return;
       }

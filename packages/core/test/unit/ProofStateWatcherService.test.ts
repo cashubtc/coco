@@ -105,15 +105,10 @@ describe('Proof watcher with real Send coordination', () => {
     h.eventBus.on('send:finalized', ({ operationId }) => {
       finalized.push(operationId);
     });
-    // Send logs listener failures instead of rethrowing them, so record what the listener saw and
-    // assert it after delivery.
-    const committedAtPublication: unknown[] = [];
-    h.eventBus.on('proofs:state-changed', async ({ secrets }) => {
+    const committedAtPublication: Promise<unknown>[] = [];
+    h.eventBus.on('proofs:state-changed', ({ secrets }) => {
       if (!secrets.includes('last')) return;
-      committedAtPublication.push({
-        proof: await h.stateOf('last'),
-        send: (await h.service.getOperation('send'))?.state,
-      });
+      committedAtPublication.push(Promise.all([h.stateOf('last'), h.service.getOperation('send')]));
     });
     const spent = h.whenSpent('first');
     h.notify('first');
@@ -123,7 +118,9 @@ describe('Proof watcher with real Send coordination', () => {
     h.notify('last');
     await Promise.all([h.finalized.promise, h.released.promise]);
     await h.service.applyProofStateObservation('send', ['first', 'last']);
-    expect(committedAtPublication).toEqual([{ proof: 'spent', send: 'finalized' }]);
+    expect(await Promise.all(committedAtPublication)).toMatchObject([
+      ['spent', { state: 'finalized' }],
+    ]);
     expect(finalized).toEqual(['send']);
     expect(h.unsubscribe).toHaveBeenCalledTimes(1);
   });
@@ -247,7 +244,7 @@ describe('Proof watcher with real Send coordination', () => {
     const h = await setup();
     await h.seed('send', ['proof'], 'spent');
     await h.watcher.start();
-    await h.eventBus.emit('proofs:state-changed', {
+    h.eventBus.emit('proofs:state-changed', {
       mintUrl,
       secrets: ['proof'],
       state: 'inflight',
@@ -275,7 +272,7 @@ describe('Proof watcher with real Send coordination', () => {
     await h.watcher.start();
     expect(h.subscribe).not.toHaveBeenCalled();
     const proofs = await h.seed('new');
-    await h.eventBus.emit('send:pending', {
+    h.eventBus.emit('send:pending', {
       mintUrl,
       operationId: 'new',
       operation: pendingSend('new', proofs),
@@ -383,7 +380,7 @@ describe('Proof watcher with real Send coordination', () => {
     const watching = h.watcher.watchProof(mintUrl, ['first']);
     await reading.promise;
     await proofs.setProofState(mintUrl, ['first'], 'spent');
-    await h.eventBus.emit('proofs:state-changed', { mintUrl, secrets: ['first'], state: 'spent' });
+    h.eventBus.emit('proofs:state-changed', { mintUrl, secrets: ['first'], state: 'spent' });
     resume.resolve();
     await watching;
     expect(h.subscribe).not.toHaveBeenCalled();

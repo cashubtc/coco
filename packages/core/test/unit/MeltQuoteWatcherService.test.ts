@@ -603,7 +603,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -627,7 +627,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -656,7 +656,7 @@ describe('MeltQuoteWatcherService', () => {
       });
 
       await watcher.start();
-      await bus.emit('melt-quote:updated', {
+      bus.emit('melt-quote:updated', {
         mintUrl,
         method: 'bolt11',
         quoteId,
@@ -704,7 +704,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'onchain',
       quoteId,
@@ -777,14 +777,14 @@ describe('MeltQuoteWatcherService', () => {
     const watcher = makeWatcher({ logger });
     await watcher.start();
     const identity = { mintUrl, method: 'bolt11' as const, quoteId };
-    await bus.emit('melt-quote:updated', { ...identity, quote: makeBolt11Quote() });
+    bus.emit('melt-quote:updated', { ...identity, quote: makeBolt11Quote() });
     await subscribed.promise;
     unsubscribe.mockImplementationOnce(async () => {
       retiring.resolve();
       await cleanup.promise;
       throw new Error('Unsubscribe failed');
     });
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       ...identity,
       quote: makeBolt11Quote({ expiry: pastExpiry() }),
     });
@@ -811,7 +811,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -827,7 +827,7 @@ describe('MeltQuoteWatcherService', () => {
 
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -888,7 +888,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -1066,14 +1066,14 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote,
     });
     await subscribed.promise;
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,

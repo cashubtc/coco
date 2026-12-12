@@ -101,7 +101,7 @@ describe('MintOperationProcessor', () => {
   it('claims accounting-ready BOLT11 quotes from mint-quote:updated', async () => {
     await processor.start();
 
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'bolt11',
       quoteId: 'quote-1',
@@ -134,7 +134,7 @@ describe('MintOperationProcessor', () => {
     );
     await processor.start();
 
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'bolt11',
       quoteId: 'complete-quote',
@@ -155,7 +155,7 @@ describe('MintOperationProcessor', () => {
   it('claims onchain balance quotes with locally claimable value from mint-quote:updated', async () => {
     await processor.start();
 
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'onchain',
       quoteId: 'onchain-quote-1',
@@ -202,7 +202,7 @@ describe('MintOperationProcessor', () => {
     );
 
     await processor.start();
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'onchain',
       quoteId: 'onchain-quote-empty',
@@ -232,7 +232,7 @@ describe('MintOperationProcessor', () => {
     );
 
     await processor.start();
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'onchain',
       quoteId: 'onchain-quote-error',
@@ -297,7 +297,7 @@ describe('MintOperationProcessor', () => {
     );
 
     await processor.start();
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'onchain',
       quoteId: 'onchain-quote-disabled',
@@ -326,7 +326,7 @@ describe('MintOperationProcessor', () => {
   it('claims an accounting-ready quote from mint-op:pending', async () => {
     await processor.start();
 
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl: 'https://mint.test',
       operationId: 'mint-op-2',
       operation: {
@@ -364,7 +364,7 @@ describe('MintOperationProcessor', () => {
     );
     await processor.start();
 
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl: 'https://mint.test',
       method: 'bolt11',
       quoteId: 'quote-4',
@@ -406,7 +406,7 @@ describe('MintOperationProcessor', () => {
     await processor.start();
 
     for (let i = 0; i < 3; i++) {
-      await bus.emit('mint-quote:updated', {
+      bus.emit('mint-quote:updated', {
         mintUrl: 'https://mint.test',
         method: 'bolt11',
         quoteId: 'quote-5',

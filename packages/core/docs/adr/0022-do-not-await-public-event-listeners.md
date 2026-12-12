@@ -2,31 +2,43 @@
 status: accepted
 ---
 
-# Do not await public event listeners
+# Invoke core event listeners without awaiting their promises
 
-A committed event can be published while the coordinator still holds an operation or mint lock.
-A listener that awaits a command using that lock would block the publisher from releasing it.
-The same cycle arises when a listener awaits Coco Session disposal and disposal drains the
-Background Processor that published the event.
+A coordinator can publish a committed event while holding an operation or mint lock. Waiting for
+a listener that needs the same lock prevents the coordinator from releasing it. The same cycle
+arises when a listener awaits Coco Session disposal and disposal drains the Background Processor
+that published the event.
 
-Coco takes a snapshot of registrations for each emission. When dispatch reaches a listener
-registered through `Manager` or `PluginContext`, it calls the listener immediately in registration
-order and continues without awaiting its result. Deferring the entire dispatch would let a command
-return before a Background Processor has scheduled its work. Internal listeners retain their
-existing awaited delivery while core still depends on that ordering.
+`EventBus.emit()` returns `void`. Each emission snapshots the registrations and invokes them
+synchronously in registration order. This applies equally to internal subscribers, applications
+and plugins. Deferring the entire dispatch would let a command return before a Background
+Processor has scheduled its work or a cache has been invalidated. Nested emissions take their
+own snapshots. A one-shot registration is consumed before calling the listener, even if a nested
+emission reaches it first.
 
-Synchronous throws and rejected promises are reported by event name only. Neither affects the
-committed result or later delivery. A one-shot registration is consumed before calling the
-listener, even if overlapping emissions captured it.
+The bus reports synchronous throws and rejected promises by event name only. Neither a listener
+failure nor a reporting failure interrupts delivery, changes the committed result or triggers
+another remote request.
 
 ## Consequences
+
+Coordinators publish after commit. When a listener needs to see unlocked state, the coordinator
+retains the committed snapshot and publishes after releasing its locks. Mint Swap does this for
+the parent and its children. Required coordination belongs in the command itself. For example,
+trust revocation retires subscriptions and restores authorized recovery observations before
+publishing `mint:untrusted`.
+
+Background Watchers and Background Processors accept work during dispatch and own its execution
+and shutdown. Their existing drain guarantees still apply. In particular, the proof-state watcher
+can leave started processing to finish under [ADR-0014](0014-let-proof-watcher-shutdown-finish-started-work.md).
+Removing the listener wait eliminates the original deadlock without changing that shutdown policy.
 
 Listener work can overlap other listeners, commands and disposal. Applications and plugins must
 track completion themselves when it matters. An application listener can await disposal.
 Plugin lifecycle hooks and returned cleanup functions remain awaited, so a cleanup must avoid
 waiting for work that depends on disposal completing.
 
-This changes no transaction boundaries, background owner shutdown guarantees or plugin authority.
 See [ADR-0011](0011-compose-wallet-transactions-in-the-owning-coordinator.md),
-[ADR-0014](0014-let-proof-watcher-shutdown-finish-started-work.md) and
+[ADR-0017](0017-fix-background-owner-selection-for-a-coco-session.md),
+[ADR-0020](0020-mint-swap-exclusively-coordinates-its-children.md) and
 [ADR-0021](0021-plugins-use-consumer-apis-and-registration-hooks.md).

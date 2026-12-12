@@ -524,8 +524,9 @@ when accounting is unchanged.
 
 ## Core events
 
-**Listener migration** — Coco calls application and plugin listeners in registration order and
-no longer waits for their promises. A listener can await a command on the same operation or mint.
+**Listener migration** — Coco starts all listeners synchronously in registration order, including
+application and plugin listeners. Coco no longer waits for their promises. A listener can await
+a command on the same operation or mint.
 Application listeners can also await `manager.dispose()`. If a caller needs a listener's result,
 track and await it explicitly. Neither command completion nor disposal guarantees that listener
 work has finished. Plugin lifecycle hooks and returned cleanups remain awaited.

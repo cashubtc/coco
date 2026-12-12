@@ -19,6 +19,7 @@ import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories
 import { buildYHexMapsForSecrets } from '../../utils.ts';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
+import { overrideTransactions } from '../overrideTransactions.ts';
 import { mintQuoteFromBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 
 const mintUrl = 'https://background.test';
@@ -315,10 +316,22 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     };
   }
 
-  function cacheOnPending(state: typeof meltState, incomplete = false) {
-    // Arrange historical evidence as the operation enters pending, before the processor
-    // reads the canonical quote under the operation lock.
-    coco.once('melt-op:pending', () => cacheMelt(state, incomplete));
+  // Arrange historical storage at the commit boundary, before the coordinator publishes
+  // pending interest. A listener cannot hold the operation lock while preparing this state.
+  async function openWithPendingEvidence(arrange: () => Promise<void>) {
+    let arranged = false;
+    sessionConfig.repo = overrideTransactions(repo, async (work) => {
+      const result = await repo.withTransaction(work);
+      if (
+        !arranged &&
+        (await repo.meltOperationRepository.getById('melt-op'))?.state === 'pending'
+      ) {
+        arranged = true;
+        await arrange();
+      }
+      return result;
+    });
+    await openSession({ processors: { meltSettlementProcessor: {} } });
   }
 
   async function cacheMelt(state: typeof meltState, incomplete = false) {
@@ -344,8 +357,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   it.each(['PAID', 'UNPAID'] as const)(
     'advances cached %s Melt evidence with confirmation only for nonpayment',
     async (state) => {
-      await openSession({ processors: { meltSettlementProcessor: {} } });
-      cacheOnPending(state);
+      await openWithPendingEvidence(() => cacheMelt(state));
       meltState = state;
       await executePendingMelt();
       await coco.dispose();
@@ -364,8 +376,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   it.each([false, true])(
     'leaves waiting or incomplete Melt evidence pending (incomplete=%s)',
     async (incomplete) => {
-      await openSession({ processors: { meltSettlementProcessor: {} } });
-      cacheOnPending(incomplete ? 'PAID' : 'PENDING', incomplete);
+      await openWithPendingEvidence(() => cacheMelt(incomplete ? 'PAID' : 'PENDING', incomplete));
       await executePendingMelt();
       await coco.dispose();
       const quote = await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' });
@@ -406,9 +417,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   });
 
   it('preserves input ownership when cached settlement conflicts with local proofs', async () => {
-    await openSession({ processors: { meltSettlementProcessor: {} } });
-    cacheOnPending('PAID');
-    coco.once('melt-op:pending', async () => {
+    await openWithPendingEvidence(async () => {
+      await cacheMelt('PAID');
       await repo.proofRepository.releaseProofs(mintUrl, ['melt-input']);
       await repo.proofRepository.setProofState(mintUrl, ['melt-input'], 'ready');
       await repo.proofRepository.reserveProofs(mintUrl, ['melt-input'], 'other-operation');
@@ -424,8 +434,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   });
 
   it('requires committed non-payment observation metadata before releasing Melt inputs', async () => {
-    await openSession({ processors: { meltSettlementProcessor: {} } });
-    coco.once('melt-op:pending', async () => {
+    await openWithPendingEvidence(async () => {
       await cacheMelt('UNPAID');
       const quote = (await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' }))!;
       if (adapter === 'sqlite') {
@@ -879,7 +888,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   );
 
   it.each(['dispose'] as const)(
-    'allows an awaited proof-state listener to call %s and releases the wire subscription',
+    'allows a proof-state listener to call %s and releases the wire subscription',
     async (stop) => {
       const secrets = ['spent-before-shutdown', 'still-inflight-after-shutdown'];
       const proofs = secrets.map((secret) => ({
@@ -1089,39 +1098,36 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     }
   });
 
-  it.each(['dispose'] as const)(
-    'allows an awaited Send completion listener to call %s',
-    async (stop) => {
-      await openSession({
-        watchers: { proofStateWatcher: { watchExistingInflightOnStart: false } },
+  it.each(['dispose'] as const)('allows a Send completion listener to call %s', async (stop) => {
+    await openSession({
+      watchers: { proofStateWatcher: { watchExistingInflightOnStart: false } },
+    });
+
+    await repo.proofRepository.saveProofs(mintUrl, [
+      {
+        id: keysetId,
+        amount: Amount.from(1),
+        C: keys['1'],
+        secret: 'stop-on-completion',
+        mintUrl,
+        unit: 'sat',
+        state: 'ready',
+      },
+    ]);
+    const operation = await coco.ops.send.prepare({ mintUrl, amount: 1 });
+    const completed = new Promise<void>((resolve) => {
+      coco.on('send:finalized', async () => {
+        await coco[stop]();
+        resolve();
       });
+    });
 
-      await repo.proofRepository.saveProofs(mintUrl, [
-        {
-          id: keysetId,
-          amount: Amount.from(1),
-          C: keys['1'],
-          secret: 'stop-on-completion',
-          mintUrl,
-          unit: 'sat',
-          state: 'ready',
-        },
-      ]);
-      const operation = await coco.ops.send.prepare({ mintUrl, amount: 1 });
-      const completed = new Promise<void>((resolve) => {
-        coco.on('send:finalized', async () => {
-          await coco[stop]();
-          resolve();
-        });
-      });
+    await coco.ops.send.execute(operation.id);
+    await completed;
 
-      await coco.ops.send.execute(operation.id);
-      await completed;
-
-      expect((await coco.ops.send.get(operation.id))?.state).toBe('finalized');
-      expect(requests).toEqual(['/v1/checkstate']);
-    },
-  );
+    expect((await coco.ops.send.get(operation.id))?.state).toBe('finalized');
+    expect(requests).toEqual(['/v1/checkstate']);
+  });
 
   it('reloads persisted startup evidence in a fresh Session with startup recovery', async () => {
     let directory: string | undefined;

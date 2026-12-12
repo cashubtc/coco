@@ -4,8 +4,6 @@ import { createSendEnvironment } from '../fixtures/SendEnvironment.ts';
 import { preparedSend, pendingSend } from '../fixtures/SendOperation.ts';
 import { testMintInfo, testMintKeysetId } from '../fixtures/MintMetadata.ts';
 import { deserializeOutputData } from '../../utils.ts';
-import { EventBus } from '../../events/EventBus';
-import type { CoreEvents } from '../../events/types';
 import type { CoreProof } from '../../types';
 import type {
   PreparedSendOperation,
@@ -175,18 +173,17 @@ describe('SendOperationService', () => {
     await proofRepo.saveProofs(mintUrl, [makeProof('proof-1', 100)]);
 
     const initOp = await service.init(mintUrl, unitAmount(100));
-    let persistedState: string | undefined;
-    let lockedDuringEvent = false;
-
-    eventBus.on('send:prepared', async ({ operationId }) => {
-      persistedState = (await sendOpRepo.getById(operationId))?.state;
+    const stored = Promise.withResolvers<SendOperation | null>();
+    let lockedDuringEvent: boolean | undefined;
+    eventBus.on('send:prepared', ({ operationId }) => {
       lockedDuringEvent = service.isOperationLocked(operationId);
+      stored.resolve(sendOpRepo.getById(operationId));
     });
 
     const preparedOp = await service.prepare(initOp);
 
     expect(preparedOp.state).toBe('prepared');
-    expect(persistedState).toBe('prepared');
+    expect((await stored.promise)?.state).toBe('prepared');
     expect(lockedDuringEvent).toBe(false);
   });
 
@@ -225,41 +222,43 @@ describe('SendOperationService', () => {
     await proofRepo.saveProofs(mintUrl, [makeProof('proof-1', 10), makeProof('proof-2', 10)]);
     const first = await service.init(mintUrl, unitAmount(10));
     const second = await service.init(mintUrl, unitAmount(10));
-    let nested: PreparedSendOperation | undefined;
+    const nested = Promise.withResolvers<PreparedSendOperation>();
 
     eventBus.once('send:prepared', async () => {
-      nested = await service.prepare(second);
+      nested.resolve(service.prepare(second));
+      await nested.promise;
     });
 
     const prepared = await service.prepare(first);
 
     expect(prepared.state).toBe('prepared');
-    expect(nested?.state).toBe('prepared');
-    expect(prepared.inputProofSecrets).not.toEqual(nested?.inputProofSecrets);
+    const next = await nested.promise;
+    expect(next.state).toBe('prepared');
+    expect(prepared.inputProofSecrets).not.toEqual(next.inputProofSecrets);
   });
 
   it('emits send:pending after the pending state is persisted', async () => {
     const preparedOp = await prepareExact();
-    let persistedState: string | undefined;
-    let lockedDuringEvent = false;
-    let proofStateDuringEvent: string | undefined;
+    const stored = Promise.withResolvers<SendOperation | null>();
+    const proof = Promise.withResolvers<CoreProof | null>();
+    const locks: boolean[] = [];
 
-    eventBus.on('send:pending', async ({ operationId }) => {
-      persistedState = (await sendOpRepo.getById(operationId))?.state;
-      lockedDuringEvent = service.isOperationLocked(operationId);
+    eventBus.on('send:pending', ({ operationId }) => {
+      locks.push(service.isOperationLocked(operationId));
+      stored.resolve(sendOpRepo.getById(operationId));
     });
-    eventBus.on('proofs:state-changed', async ({ secrets, state }) => {
+    eventBus.on('proofs:state-changed', ({ secrets, state }) => {
       if (state !== 'inflight') return;
-      proofStateDuringEvent = (await proofRepo.getProofBySecret(mintUrl, secrets[0]!))?.state;
-      lockedDuringEvent ||= service.isOperationLocked(preparedOp.id);
+      locks.push(service.isOperationLocked(preparedOp.id));
+      proof.resolve(proofRepo.getProofBySecret(mintUrl, secrets[0]!));
     });
 
     const result = await service.execute(preparedOp);
 
     expect(result.operation.state).toBe('pending');
-    expect(persistedState).toBe('pending');
-    expect(proofStateDuringEvent).toBe('inflight');
-    expect(lockedDuringEvent).toBe(false);
+    expect((await stored.promise)?.state).toBe('pending');
+    expect((await proof.promise)?.state).toBe('inflight');
+    expect(locks).toEqual([false, false]);
   });
 
   it.each(['exact', 'swap'] as const)(
@@ -344,7 +343,7 @@ describe('SendOperationService', () => {
     expect(result.operation.inputProofSecrets).toEqual(['proof-1']);
   });
 
-  it('logs a post-commit listener failure without misreporting the exact Send', async () => {
+  it('returns the committed exact Send when a listener fails', async () => {
     const preparedOp = await prepareExact();
     eventBus.on('send:pending', () => {
       throw new Error('listener failed');
@@ -354,10 +353,6 @@ describe('SendOperationService', () => {
 
     expect(result.operation.state).toBe('pending');
     expect((await sendOpRepo.getById(preparedOp.id))?.state).toBe('pending');
-    expect(logger.error).toHaveBeenCalledWith(
-      'Failed to publish committed Send event',
-      expect.objectContaining({ event: 'send:pending' }),
-    );
   });
 
   it('commits swap execution before transport and applies the response after transport', async () => {
@@ -494,19 +489,15 @@ describe('SendOperationService', () => {
         },
       ],
     });
-    eventBus = new EventBus<CoreEvents>({ throwOnError: true });
     eventBus.on('send:pending', () => {
       throw new Error('listener failed');
     });
-    service = buildService();
 
     const result = await service.execute(prepared);
 
     expect(result.operation.state).toBe('pending');
-    expect(logger.error).toHaveBeenCalledWith('Failed to publish committed Send event', {
-      event: 'send:pending',
-      error: expect.any(AggregateError),
-    });
+    expect(remote.swap).toHaveBeenCalledTimes(1);
+    expect((await sendOpRepo.getById(prepared.id))?.state).toBe('pending');
   });
 
   it('prepares and executes a custom-unit send without selecting sat proofs', async () => {
@@ -799,17 +790,18 @@ describe('SendOperationService', () => {
         observedAt: Math.floor(Date.now() / 1000),
       };
     });
-    let observedCommitted = false;
-    eventBus.on('mint:metadata-refreshed', async () => {
-      expect(repositories.transactionOpen).toBe(false);
-      expect((await repositories.mintRepository.getMintByUrl(mintUrl)).updatedAt).toBeGreaterThan(
-        0,
+    const observedCommitted = Promise.withResolvers<number>();
+    let active: boolean | undefined;
+    eventBus.on('mint:metadata-refreshed', () => {
+      active = repositories.transactionOpen;
+      observedCommitted.resolve(
+        repositories.mintRepository.getMintByUrl(mintUrl).then((mint) => mint.updatedAt),
       );
-      observedCommitted = true;
     });
     const prepared = await service.prepare(await service.init(mintUrl, unitAmount(10)));
     expect(prepared.state).toBe('prepared');
-    expect(observedCommitted).toBe(true);
+    expect(active).toBe(false);
+    expect(await observedCommitted.promise).toBeGreaterThan(0);
     expect(repositories.transactionCount).toBe(2);
     expect(metadataRemote.fetchMintMetadata).toHaveBeenCalledTimes(1);
   });
@@ -857,18 +849,29 @@ describe('SendOperationService', () => {
         C: 'reclaimed-signature',
       }));
     });
-    let observed = false;
-    eventBus.on('send:rolled-back', async ({ operationId }) => {
-      expect(repositories.transactionOpen).toBe(false);
-      expect((await sendOpRepo.getById(operationId))?.state).toBe('rolled_back');
-      expect(
-        (await proofRepo.getProofBySecret(mintUrl, 'reclaim-input'))?.usedByOperationId,
-      ).toBeUndefined();
-      expect((await proofRepo.getAvailableProofs(mintUrl)).length).toBeGreaterThan(0);
-      observed = true;
+    const observed = Promise.withResolvers<unknown>();
+    let active: boolean | undefined;
+    eventBus.on('send:rolled-back', ({ operationId }) => {
+      active = repositories.transactionOpen;
+      observed.resolve(
+        Promise.all([
+          sendOpRepo.getById(operationId),
+          proofRepo.getProofBySecret(mintUrl, 'reclaim-input'),
+          proofRepo.getAvailableProofs(mintUrl),
+        ]).then(([operation, input, available]) => ({
+          state: operation?.state,
+          owner: input?.usedByOperationId,
+          available: available.length > 0,
+        })),
+      );
     });
     await service.rollback(pending.operation.id);
-    expect(observed).toBe(true);
+    expect(active).toBe(false);
+    expect(await observed.promise).toEqual({
+      state: 'rolled_back',
+      owner: undefined,
+      available: true,
+    });
     expect(remote.reclaim).toHaveBeenCalledTimes(1);
     expect(repositories.transactionCount).toBe(4);
   });

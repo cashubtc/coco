@@ -28,7 +28,7 @@ function makeMocks() {
     deleteSession: mock(async () => {}),
     getValidSession: mock(async () => fakeSession),
     getSession: mock(async () => fakeSession),
-    emitUpdated: mock(async () => {}),
+    emitUpdated: mock(() => {}),
     hasSession: mock(async () => true),
   } as unknown as AuthSessionService;
 

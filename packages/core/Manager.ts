@@ -560,7 +560,7 @@ export class Manager {
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void {
-    return this.eventBus.on(event, handler, 'notify');
+    return this.eventBus.on(event, handler);
   }
 
   /** Like `on`, but delivers at most once, even across overlapping emissions. */
@@ -568,7 +568,7 @@ export class Manager {
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void {
-    return this.eventBus.once(event, handler, 'notify');
+    return this.eventBus.once(event, handler);
   }
 
   /** Register a trusted plugin on this Coco Session. */
@@ -766,10 +766,7 @@ export class Manager {
   private createEventBus(): EventBus<CoreEvents> {
     const eventLogger = this.getChildLogger('EventBus');
     return new EventBus<CoreEvents>({
-      onError: (args) => {
-        // Keep listener-failure diagnostics bounded.
-        eventLogger.error('Event handler failed', { event: args.event });
-      },
+      onError: ({ event }) => eventLogger.error('Event handler failed', { event }),
     });
   }
 
@@ -843,9 +840,7 @@ export class Manager {
   } {
     const mintLogger = this.getChildLogger('MintService');
     const walletLogger = this.getChildLogger('WalletService');
-    const walletRestoreLogger = this.getChildLogger('WalletRestoreService');
     const keyRingLogger = this.getChildLogger('KeyRingService');
-    const historyLogger = this.getChildLogger('HistoryService');
     const tokenLogger = this.getChildLogger('TokenService');
     const seedService = new SeedService(seedGetter);
     const transactionRunner = new RepositoryCoreTransactionRunner(
@@ -941,7 +936,6 @@ export class Manager {
       receiveOperationService,
       transactionRunner,
       this.mintRequestProvider,
-      walletRestoreLogger,
       this.outputDataCreator,
       this.eventBus,
     );
@@ -1055,14 +1049,9 @@ export class Manager {
       destinationOperationLock,
       mintScopedLock,
       eventBus: this.eventBus,
-      logger: this.getChildLogger('MintSwapOperationService'),
     });
 
-    const historyService = new HistoryService(
-      repositories.historyRepository,
-      this.eventBus,
-      historyLogger,
-    );
+    const historyService = new HistoryService(repositories.historyRepository, this.eventBus);
 
     const legacyMintQuoteRepository = repositories.legacyMintQuoteRepository;
 

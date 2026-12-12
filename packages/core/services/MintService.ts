@@ -203,7 +203,7 @@ export class MintService {
     };
     // Do not persist before successful sync; updateMint will persist on success
     const added = await this.updateMint(newMint);
-    await this.eventBus?.emit('mint:added', added);
+    this.eventBus?.emit('mint:added', added);
     this.logger?.info('Mint added', { mintUrl, trusted });
     return added;
   }
@@ -233,8 +233,8 @@ export class MintService {
 
   /**
    * May fetch remotely and independently commit metadata, even if the caller later fails.
-   * Fresh metadata needs no transaction. Returns after commit and attempted event publication;
-   * listener failures are logged and cannot turn an already committed refresh into a failure.
+   * Fresh metadata needs no transaction. Publish applied changes after commit, deferring
+   * to the caller when listeners must see an unlocked operation.
    * Older or equal-timestamp observations return the committed snapshot without publishing events.
    * Call only outside a Wallet transaction; runtime nesting rejection is not yet universal.
    */
@@ -248,23 +248,12 @@ export class MintService {
       tx.mintMetadata.applyObservation(observation),
     );
     if (result.applied) {
-      await publishOrDefer(async () => {
-        await this.publishCommittedEvent('mint:metadata-refreshed', { mintUrl });
-        await this.publishCommittedEvent('mint:updated', result.metadata);
+      publishOrDefer(() => {
+        this.eventBus?.emit('mint:metadata-refreshed', { mintUrl });
+        this.eventBus?.emit('mint:updated', result.metadata);
       }, defer);
     }
     return result.metadata;
-  }
-
-  private async publishCommittedEvent<E extends 'mint:metadata-refreshed' | 'mint:updated'>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.eventBus?.emit(event, payload, { throwOnError: true });
-    } catch {
-      this.logger?.error('Failed to publish committed mint metadata event', { event });
-    }
   }
 
   /** Compatibility wrapper; new internal callers use the explicitly committing action. */
@@ -568,7 +557,7 @@ export class MintService {
     this.logger?.info(trusted ? 'Trusting mint' : 'Untrusting mint', { mintUrl });
     await this.mintRepo.setMintTrusted(mintUrl, trusted);
     if (!trusted) await this.onTrustRevoked?.(mintUrl);
-    await this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
+    this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
     let metadata: { mint: Mint; keysets: Keyset[] };
     try {
       metadata = await this.ensureUpdatedMint(mintUrl);
@@ -578,7 +567,7 @@ export class MintService {
       this.logger?.warn('Mint metadata refresh failed after a trust change', { mintUrl, error });
       metadata = stored;
     }
-    await this.eventBus?.emit('mint:updated', metadata);
+    this.eventBus?.emit('mint:updated', metadata);
     return metadata;
   }
 
@@ -703,7 +692,7 @@ export class MintService {
     mint.mintInfo = mintInfo;
     mint.updatedAt = Math.floor(Date.now() / 1000);
     await this.mintRepo.addOrUpdateMint(mint);
-    await this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
+    this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
 
     const repoKeysets = excludeBlsKeysets(await this.keysetRepo.getKeysetsByMintUrl(mint.mintUrl));
     this.logger?.info('Mint updated', { mintUrl: mint.mintUrl, keysets: repoKeysets.length });
