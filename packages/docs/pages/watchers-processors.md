@@ -151,11 +151,16 @@ unowned ready and pending proofs are unaffected; other operation types retain th
 `watchExistingInflightOnStart: false` skips startup subscription discovery, but does not disable
 Operation Recovery. Live proof events and newly pending Sends remain observed while the watcher runs.
 
-`await coco.dispose()` stops proof observation and discovery, cancels pending discovery timers,
-and releases subscriptions, including those acquired during shutdown. Proof watcher shutdown waits
-for subscription acquisition and cleanup, but does not drain already-started notification processing
-or operation checks. Those calls may finish Wallet updates and publish events afterward. A proof or
-Send completion listener can await disposal without waiting on its own completion (ADR-0014).
+Send execution and proof updates can return while the watcher is still setting up subscriptions or
+reconciling proofs. Even if the mint immediately reports SPENT, `send:pending` precedes
+`send:finalized`. Subscribe before executing the Send to observe both events, or check its current
+state with `coco.ops.send.get(operationId)`.
+
+`await coco.dispose()` stops proof observation and discovery and waits for subscription acquisition
+and cleanup, including subscriptions acquired during shutdown. The proof watcher lets already-started
+notification processing and operation checks finish independently. Those calls may still update the
+Wallet and publish events after disposal. A proof or Send completion listener can await disposal
+without waiting on its own completion (ADR-0014).
 
 Disposal is not a completion barrier for started proof updates or Send completion. Keep caller-owned
 storage available while that work finishes. Other owners retain their own drain guarantees. Disposal
