@@ -269,7 +269,9 @@ describe('SendOperationService', () => {
         mode === 'exact' ? await prepareExact() : await makeSwapPrepared('event-order');
       remote.swap.mockResolvedValue({ keep: [], send: [makeProof('event-order-send', 100)] });
 
-      let notifySpent!: () => Promise<void>;
+      const acquired = Promise.withResolvers<void>();
+      const finalized = Promise.withResolvers<void>();
+      const unsubscribe = mock(async () => {});
       const subscriptions = {
         subscribe: async (
           _mintUrl: string,
@@ -277,15 +279,16 @@ describe('SendOperationService', () => {
           filters: string[],
           callback: SubscriptionCallback<{ Y: string; state: 'SPENT' }>,
         ) => {
-          notifySpent = async () => {
-            await callback({ Y: filters[0]!, state: 'SPENT' });
-          };
-          return { subId: 'event-order-sub', unsubscribe: async () => {} };
+          // The mint can report SPENT before local subscription setup has returned.
+          const payload = { Y: filters[0]!, state: 'SPENT' as const };
+          await Promise.all([callback(payload), callback(payload)]);
+          await acquired.promise;
+          return { subId: 'event-order-sub', unsubscribe };
         },
       };
       const watcher = new ProofStateWatcherService(
         subscriptions as unknown as SubscriptionManager,
-        { isTrustedMint: async () => true },
+        repositories.mintRepository,
         service,
         eventBus,
         logger,
@@ -299,26 +302,20 @@ describe('SendOperationService', () => {
       });
       eventBus.on('send:finalized', () => {
         events.push('finalized');
-      });
-      // Deliver the mint notification after the watcher subscribes, while the
-      // proof event that enabled watching is still being dispatched.
-      eventBus.on('proofs:state-changed', async ({ state }) => {
-        if (mode === 'exact' && state === 'inflight') await notifySpent();
-      });
-      eventBus.on('proofs:saved', async ({ proofs }) => {
-        if (mode === 'swap' && proofs.some((proof) => proof.state === 'inflight')) {
-          await notifySpent();
-        }
+        finalized.resolve();
       });
 
       try {
-        await service.execute(prepared);
-
-        expect((await sendOpRepo.getById(prepared.id))?.state).toBe('finalized');
+        const { operation } = await service.execute(prepared);
+        expect(operation.state).toBe('pending');
+        await finalized.promise;
+        expect((await service.getOperation(prepared.id))?.state).toBe('finalized');
         expect(events).toEqual(['pending', 'finalized']);
       } finally {
+        acquired.resolve();
         await watcher.stop();
       }
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
     },
   );
 
