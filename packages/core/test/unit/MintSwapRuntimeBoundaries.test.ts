@@ -1052,6 +1052,42 @@ describe('Mint Swap real runtime boundaries', () => {
     expect(env.issuance).not.toHaveBeenCalled();
   });
 
+  it('publishes revocation before a later trust decision while local setup is delayed', async () => {
+    const { manager, destinationMintUrl } = await startSwapWithSockets();
+    const events: string[] = [];
+    const checking = deferred();
+    const release = deferred();
+    const listener = deferred();
+    manager.once('mint:untrusted', async () => {
+      events.push('untrusted');
+      await listener.promise;
+    });
+    manager.once('mint:trusted', () => {
+      events.push('trusted');
+    });
+    const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
+    spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
+      const handle = await subscribe(...args);
+      checking.resolve();
+      await release.promise;
+      return handle;
+    });
+    const revoke = manager.mint.untrustMint(destinationMintUrl);
+    try {
+      await within(checking.promise);
+      const trust = manager.mint.trustMint(destinationMintUrl + '/');
+      // Let the later command run while the replacement's real handle is held.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      await within(Promise.all([revoke, trust]));
+      expect(events).toEqual(['untrusted', 'trusted']);
+      expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(true);
+    } finally {
+      release.resolve();
+      listener.resolve();
+    }
+  });
+
   it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
     const { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl } =
       await startSwapWithSockets();
