@@ -34,7 +34,6 @@ export class MintOperationProcessor {
   private stopping?: Promise<void>;
   private offQuoteUpdated?: () => void;
   private offPending?: () => void;
-  private offUntrusted?: () => void;
   private offMintSwapUpdated?: () => void;
   private claimingQuotes = new Set<string>();
   private quoteClaimsNeedingFollowUp = new Set<string>();
@@ -102,13 +101,6 @@ export class MintOperationProcessor {
       this.scheduleQuoteClaim(operation.mintUrl, operation.method, operation.quoteId, false);
     });
 
-    // Discard claims collected for an untrusted mint; claiming would contact it.
-    this.offUntrusted = this.bus.on('mint:untrusted', ({ mintUrl }) => {
-      for (const [key, ref] of this.collectedClaims) {
-        if (ref.mintUrl === mintUrl) this.collectedClaims.delete(key);
-      }
-    });
-
     // A stopped parent emits no quote event, so reschedule the claims it was coordinating.
     this.offMintSwapUpdated = this.bus.on('mint-swap:updated', ({ state }) => {
       if (!isMintSwapQuiescentState(state)) return;
@@ -120,6 +112,12 @@ export class MintOperationProcessor {
 
     if (this.autoClaimMintQuotes) {
       this.schedulePendingQuoteClaims();
+    }
+  }
+
+  discardCollectedClaims(mintUrl: string): void {
+    for (const [key, ref] of this.collectedClaims) {
+      if (ref.mintUrl === mintUrl) this.collectedClaims.delete(key);
     }
   }
 
@@ -150,16 +148,6 @@ export class MintOperationProcessor {
         // ignore
       } finally {
         this.offPending = undefined;
-      }
-    }
-
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } catch {
-        // ignore
-      } finally {
-        this.offUntrusted = undefined;
       }
     }
 

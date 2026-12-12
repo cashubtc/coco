@@ -99,9 +99,10 @@ network failure is different from local registration failure: subscription setup
 remote acceptance.
 
 Removing operation interest withdraws it immediately and waits for any cleanup it requires. Canonical
-and other operation interests keep shared watches active. Stopping or untrusting the watcher
-invalidates affected records before waiting for acquisition and unsubscribe cleanup, including records
-already being retired. Old acquisitions and callbacks cannot take ownership of replacement watches.
+and other operation interests keep shared watches active. Stopping the watcher or revoking trust in
+a mint invalidates affected records before waiting for acquisition and unsubscribe cleanup, including
+records already being retired. Old acquisitions and callbacks cannot take ownership of replacement
+watches.
 
 ## MeltSettlementProcessor
 
