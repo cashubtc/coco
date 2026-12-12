@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
+import { NullLogger } from '../../logging/NullLogger.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
 import type { PluginContext } from '../../plugin.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
@@ -532,6 +533,99 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     },
   );
 
+  it('publishes Mint completion while checking the remaining quote owner and reports a storage failure', async () => {
+    const checking = deferred();
+    const release = deferred();
+    const failure = new Error('Failed to check trust');
+    let issued = false;
+    repo.mintRepository = new Proxy(repo.mintRepository, {
+      get(target, key) {
+        if (key === 'isTrustedMint')
+          return async (url: string) => {
+            if (!issued) return target.isTrustedMint(url);
+            checking.resolve();
+            await release.promise;
+            throw failure;
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const errors: unknown[] = [];
+    const logger = new NullLogger();
+    logger.error = (message, context) => {
+      errors.push({ message, context });
+    };
+    sessionConfig.logger = logger;
+    await openSession({ watchers: { mintOperationWatcher: {} } });
+    const operation = await seedMint('PAID');
+    const subscription = await subscribed;
+    const finalized = deferred();
+    coco.once('proofs:saved', () => {
+      issued = true;
+    });
+    coco.once('mint-op:finalized', () => finalized.resolve());
+    try {
+      const command = coco.ops.mint.execute(operation.id);
+      await checking.promise;
+      const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
+      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
+      expect(await Promise.race([published, nextTurn])).toBe('finalized');
+      expect(socketRequests.some(({ method }) => method === 'unsubscribe')).toBe(false);
+    } finally {
+      release.resolve();
+      await coco.dispose();
+    }
+    expect(errors).toEqual([
+      {
+        message: 'Failed to remove mint operation watch interest',
+        context: { operationId: operation.id, err: failure },
+      },
+    ]);
+    expect(
+      socketRequests.filter(
+        ({ method, params }) =>
+          method === 'unsubscribe' && params.subId === subscription.params.subId,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('returns a pending Melt during its initial settlement check and drains that check on disposal', async () => {
+    await openWithPendingEvidence(() => cacheMelt('UNPAID'));
+    const checking = deferred();
+    const confirmation = deferred<Response>();
+    nextMeltCheck = () => {
+      checking.resolve();
+      return confirmation.promise;
+    };
+    const pending = deferred();
+    const completed: string[] = [];
+    coco.once('melt-op:pending', () => pending.resolve());
+    coco.on('melt-op:finalized', ({ operationId }) => {
+      completed.push(operationId);
+    });
+    try {
+      const command = executePendingMelt();
+      await checking.promise;
+      const published = Promise.all([command, pending.promise]).then(([result]) => result.state);
+      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
+      expect(await Promise.race([published, nextTurn])).toBe('pending');
+      let disposed = false;
+      const disposing = coco.dispose().then(() => {
+        disposed = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(disposed).toBe(false);
+      confirmation.resolve(Response.json(remoteMelt('PAID')));
+      await disposing;
+      expect(completed).toEqual(['melt-op']);
+      expect((await coco.ops.melt.get('melt-op'))?.state).toBe('finalized');
+      expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+    } finally {
+      confirmation.resolve(Response.json(remoteMelt('PAID')));
+    }
+  });
+
   it('publishes a finalized Melt while its quote subscription is retiring', async () => {
     await openSession({
       watchers: { meltQuoteWatcher: {} },
@@ -558,6 +652,15 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
       const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
       expect(await Promise.race([published, nextTurn])).toBe('finalized');
+      let disposed = false;
+      const disposing = coco.dispose().then(() => {
+        disposed = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(disposed).toBe(false);
+      release.resolve();
+      await disposing;
+      expect(socketRequests.filter(({ method }) => method === 'unsubscribe')).toHaveLength(1);
     } finally {
       release.resolve();
       await coco.dispose();
