@@ -46,6 +46,11 @@ export class QuoteWatchRecords<R extends QuoteWatchHandle> {
     return this.byKey.get(quoteWatchKey(record)) === record;
   }
 
+  /** A retired acquisition must not report a replacement's owners as its own. */
+  owners(record: R): QuoteWatchOwner[] {
+    return this.isCurrent(record) ? this.options.interests.owners(quoteWatchKey(record)) : [];
+  }
+
   ensure(key: string, create: () => R): R {
     let record = this.byKey.get(key);
     if (!record) this.byKey.set(key, (record = create()));

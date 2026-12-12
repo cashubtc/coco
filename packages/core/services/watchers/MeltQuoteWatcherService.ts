@@ -207,17 +207,16 @@ export class MeltQuoteWatcherService {
     this.running = true;
     this.logger?.info('MeltQuoteWatcherService started');
 
-    this.offQuoteUpdated = this.bus.on('melt-quote:updated', async ({ quote }) => {
-      try {
-        if (this.running) await this.own(this.handleCanonicalQuoteUpdate(quote));
-      } catch (err) {
+    this.offQuoteUpdated = this.bus.on('melt-quote:updated', ({ quote }) => {
+      if (!this.running) return;
+      this.own(this.handleCanonicalQuoteUpdate(quote)).catch((err) => {
         this.logger?.error('Failed to handle canonical melt quote update', {
           mintUrl: quote.mintUrl,
           method: quote.method,
           quoteId: quote.quoteId,
           err,
         });
-      }
+      });
     });
 
     this.offUntrusted = this.bus.on('mint:untrusted', async ({ mintUrl }) => {
@@ -347,8 +346,7 @@ export class MeltQuoteWatcherService {
     }
     const policy = this.getPolicy(quote.method);
     const record = this.ensureWatchRecord(quote, policy);
-    // An acquisition can itself publish a canonical observation. Never join that acquisition
-    // from its canonical event listener, which would wait on its own publication.
+    // A canonical update needs only to join the existing interest. Setup is already owned.
     if (record.start) return interest.kind === 'canonical' ? Promise.resolve() : record.start;
     if (record.stop) return Promise.resolve();
     return this.activateWatchRecord(record, policy, quote.quote);
@@ -395,7 +393,6 @@ export class MeltQuoteWatcherService {
   ): Promise<void> {
     const key = toKey(record.mintUrl, record.method, record.quoteId);
 
-    let unsubscribe: UnsubscribeHandler | undefined;
     try {
       // A replacement must not reuse a physical subscription that an old record is still closing.
       const retired = this.records.retiredCleanup(key);
@@ -432,31 +429,20 @@ export class MeltQuoteWatcherService {
           await this.own(this.handleSubscriptionPayload(record, payload));
         },
       );
-      unsubscribe = subscription.unsubscribe;
+      // Retirement waits for this acquisition and releases even a late handle.
+      record.stop = subscription.unsubscribe;
     } catch (err) {
       this.logger?.warn('Failed to start melt quote watch', {
         mintUrl: record.mintUrl,
         method: record.method,
         quoteId: record.quoteId,
-        owners: this.interests.owners(key),
+        owners: this.records.owners(record),
         err,
       });
       return;
     }
 
-    if (!this.current(record)) {
-      try {
-        await unsubscribe?.();
-      } catch (err) {
-        this.logger?.warn('Unsubscribe melt quote watcher failed', { key, err });
-      }
-      return;
-    }
-
-    record.stop = async () => {
-      await unsubscribe?.();
-    };
-
+    if (!this.current(record)) return;
     this.logger?.debug('Watching melt quote', {
       mintUrl: record.mintUrl,
       method: record.method,
