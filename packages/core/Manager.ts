@@ -527,9 +527,10 @@ export class Manager {
     // only one watcher may have seen the old recovery record, so both commands join its rebuild.
     const pending = this.mintRevocations.get(mintUrl) ?? new Set<Promise<void>>();
     this.mintRevocations.set(mintUrl, pending);
+    const refreshed = this.mintSwapOperationProcessor?.refreshRecoveryInterests(mintUrl);
     const cleanup = Promise.allSettled([
-      this.mintOperationWatcher?.handleMintUntrusted(mintUrl),
-      this.meltQuoteWatcher?.handleMintUntrusted(mintUrl),
+      this.mintOperationWatcher?.handleMintUntrusted(mintUrl, refreshed),
+      this.meltQuoteWatcher?.handleMintUntrusted(mintUrl, refreshed),
       this.proofStateWatcher?.stopWatchingMint(mintUrl),
     ]).then((results) => {
       for (const result of results) {

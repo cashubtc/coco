@@ -488,31 +488,8 @@ export class MeltQuoteWatcherService {
     return this.records.stopWatching(key);
   }
 
-  handleMintUntrusted(mintUrl: string): Promise<void> {
+  handleMintUntrusted(mintUrl: string, refreshed?: Promise<void>): Promise<void> {
     if (!this.running) return Promise.resolve();
-    return this.own(this.rebuildRecoveryWatches(mintUrl));
-  }
-
-  private async rebuildRecoveryWatches(mintUrl: string): Promise<void> {
-    const normalized = normalizeMintUrl(mintUrl);
-    const recovery = this.records
-      .values()
-      .filter(
-        (record) =>
-          record.mintUrl === normalized && this.interests.hasRecovery(quoteWatchKey(record)),
-      );
-    // Manager has closed this mint's transport. Retire every old record before rebuilding
-    // only interests whose exact recovery permission is still owned after cleanup.
-    await this.records.stopWatchingMint(normalized);
-    if (!this.running) return;
-    for (const quote of recovery) {
-      if (!this.running) return;
-      if (!this.interests.hasRecovery(quoteWatchKey(quote))) continue;
-      const policy = this.getPolicy(quote.method);
-      const record = this.ensureWatchRecord(quote, policy);
-      // A declaration during cleanup may already have started or installed the replacement.
-      if (record.start) await record.start;
-      else if (!record.stop) await this.activateWatchRecord(record, policy);
-    }
+    return this.own(this.records.handleMintUntrusted(mintUrl, refreshed));
   }
 }

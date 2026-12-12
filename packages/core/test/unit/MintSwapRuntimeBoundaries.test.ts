@@ -447,7 +447,7 @@ describe('Mint Swap real runtime boundaries', () => {
     it('waits for the same late recovery subscription across overlapping revocations', async () => {
       const directory = mkdtempSync(join(tmpdir(), 'mint-swap-untrust-'));
       directories.push(directory);
-      const { manager, destinationMintUrl, sockets } = await startPendingSwapWithSockets(
+      const { manager, destinationMintUrl, sockets } = await startSwapWithSockets(
         openStore(join(directory, 'wallet.sqlite')),
       );
       // A socket cannot hold local acquisition open. Gate only the return of its real handle.
@@ -933,14 +933,21 @@ describe('Mint Swap real runtime boundaries', () => {
     });
   }
 
-  async function startPendingSwapWithSockets(store?: Repositories) {
+  async function startSwapWithSockets(
+    store?: Repositories,
+    initial: 'prepared' | 'source_pending' = 'source_pending',
+  ) {
     const env = await setup({ repo: store });
 
     const { repo, fixture } = env;
-    env.setSourceState('PENDING');
-    await env.manager.ops.mintSwap.execute('swap');
-    const before = await env.manager.ops.mintSwap.refresh('swap');
-    expect(before.state).toBe('source_pending');
+    env.setDestinationState('UNPAID');
+    if (initial === 'source_pending') {
+      env.setSourceState('PENDING');
+      await env.manager.ops.mintSwap.execute('swap');
+      await env.manager.ops.mintSwap.refresh('swap');
+    } else env.setSourceState('UNPAID');
+    const before = await env.manager.ops.mintSwap.get('swap');
+    expect(before?.state).toBe(initial);
     await env.manager.dispose();
     env.restoreTransport();
     const { sourceMintUrl, destinationMintUrl } = fixture.parent;
@@ -981,9 +988,73 @@ describe('Mint Swap real runtime boundaries', () => {
     return { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl };
   }
 
+  it.each(['memory', 'sqlite'] as const)(
+    'restores both newly authorized quotes between parent scans (%s)',
+    async (backend) => {
+      const database = backend === 'sqlite' ? new Database(':memory:') : undefined;
+      const store =
+        database && new SqlStorageRepositories({ database: new SqliteDb({ database }) });
+      const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
+        await startSwapWithSockets(store, 'prepared');
+      try {
+        env.setSourceState('PENDING');
+        await manager.ops.mintSwap.execute('swap');
+        const pending = await manager.ops.mintSwap.refresh('swap');
+        expect(pending.state).toBe('source_pending');
+        env.sourceCheck.mockClear();
+        env.destinationCheck.mockClear();
+        for (const [mint, kind, quote] of [
+          [destinationMintUrl, 'bolt11_mint_quote', 'destination-quote'],
+          [sourceMintUrl, 'bolt11_melt_quote', 'source-quote'],
+        ] as const) {
+          const original = sockets.get(mint)![0]!;
+          await manager.mint.untrustMint(mint);
+          expect(original.closed).toBe(true);
+          expect(sockets.get(mint)).toHaveLength(2);
+          const replacement = sockets.get(mint)![1]!;
+          replacement.emit('open');
+          expect(replacement.requests.map((request) => request.params)).toEqual([
+            expect.objectContaining({ kind, filters: [quote] }),
+          ]);
+        }
+        expect(await manager.ops.mintSwap.get('swap')).toEqual(pending);
+        expect(env.melt).toHaveBeenCalledTimes(1);
+        expect(env.issuance).not.toHaveBeenCalled();
+        // Hybrid transport makes one initial poll for each replacement.
+        expect(env.sourceCheck.mock.calls.map(([, quote]) => quote)).toEqual(['source-quote']);
+        expect(env.destinationCheck.mock.calls.map(([, , quote]) => quote)).toEqual([
+          'destination-quote',
+        ]);
+      } finally {
+        await manager.dispose();
+        database?.close();
+      }
+    },
+  );
+
+  it('withdraws recovery when the parent stops between scans', async () => {
+    const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
+      await startSwapWithSockets();
+    const destination = await manager.quotes.mint.get({
+      mintUrl: destinationMintUrl,
+      quoteId: 'destination-quote',
+    });
+    if (destination?.method !== 'bolt11') throw new Error('Missing destination quote');
+    // Contradictory accounting stops the parent without completing either quote.
+    await env.repo.mintQuoteRepository.upsertMintQuote({ ...destination, amount: Amount.from(9) });
+    expect((await manager.ops.mintSwap.refresh('swap')).state).toBe('needs_attention');
+    for (const mint of [sourceMintUrl, destinationMintUrl]) {
+      await manager.mint.untrustMint(mint);
+      expect(sockets.get(mint)).toHaveLength(1);
+      expect(sockets.get(mint)![0]!.closed).toBe(true);
+    }
+    expect(env.melt).toHaveBeenCalledTimes(1);
+    expect(env.issuance).not.toHaveBeenCalled();
+  });
+
   it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
     const { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl } =
-      await startPendingSwapWithSockets();
+      await startSwapWithSockets();
     env.setDestinationState('UNPAID');
     await manager.quotes.mint.import({
       mintUrl: destinationMintUrl,

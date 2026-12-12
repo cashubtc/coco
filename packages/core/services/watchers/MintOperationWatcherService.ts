@@ -473,26 +473,8 @@ export class MintOperationWatcherService {
     return this.records.stopWatching(key);
   }
 
-  handleMintUntrusted(mintUrl: string): Promise<void> {
+  handleMintUntrusted(mintUrl: string, refreshed?: Promise<void>): Promise<void> {
     if (!this.running) return Promise.resolve();
-    return this.own(this.rebuildRecoveryWatches(mintUrl));
-  }
-
-  private async rebuildRecoveryWatches(mintUrl: string): Promise<void> {
-    const normalized = normalizeMintUrl(mintUrl);
-    const recovery = this.records
-      .values()
-      .filter(
-        (record) =>
-          record.mintUrl === normalized && this.interests.hasRecovery(quoteWatchKey(record)),
-      );
-    // Manager closes the mint transport. Keep logical authorization, retire stale handles,
-    // and rebuild only the interests still authorized when cleanup completes.
-    await this.records.stopWatchingMint(normalized);
-    if (!this.running) return;
-    await this.watchMintQuotes(
-      recovery.filter((record) => this.interests.hasRecovery(quoteWatchKey(record))),
-      null,
-    );
+    return this.own(this.records.handleMintUntrusted(mintUrl, refreshed));
   }
 }
