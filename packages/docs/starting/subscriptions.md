@@ -15,6 +15,31 @@ const off = coco.on('mint-quote:updated', ({ mintUrl, quoteId, quote }) => {
 off();
 ```
 
+## Event delivery
+
+Coco calls `on` and `once` listeners in registration order. Each listener starts when dispatch
+reaches it. Coco continues immediately when the listener returns a promise, so asynchronous work
+can overlap and finish in a different order. A synchronous exception or rejected promise is
+reported by event name and does not prevent other listeners from running.
+
+Each emission uses a snapshot. Calling the returned unsubscribe function or using `off` with
+the original `on` handler affects future emissions. A `once` listener runs at most once even if
+emissions overlap.
+
+**Migrating async listeners** — Previously, awaiting a Wallet command also waited for its event
+listeners. Now you can await another command on the same operation or mint inside a listener,
+or await `coco.dispose()`. If you need a follow-up action to finish before proceeding, await it
+explicitly. For example, when a screen initiates a refresh, it can render the result directly.
+
+```ts
+const quote = await coco.quotes.mint.refresh({ mintUrl, quoteId });
+await renderQuote(quote);
+```
+
+Disposal can finish while listener work is still running. Keep any resources that work uses
+available until it finishes. [Plugins](../pages/plugins.md#subscribe-to-events) follow the same
+delivery rules.
+
 ## Websocket Factory
 
 Coco will try to use the global `WebSocket` object by default. As this is not available in all environments, you can also pass a `WebsocketFactory` via [CocoConfig](../pages/coco-config.md).

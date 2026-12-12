@@ -524,18 +524,24 @@ export class Manager {
     this.eventBus.on('auth-session:deleted', clearWalletCache);
   }
 
+  /**
+   * Subscribe in registration order. Coco reports failures and continues without waiting
+   * for listener promises. Track any work you need to await, including across disposal.
+   * @returns A function that unsubscribes from future emissions.
+   */
   on<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void {
-    return this.eventBus.on(event, handler);
+    return this.eventBus.on(event, handler, 'notify');
   }
 
+  /** Like `on`, but delivers at most once, even across overlapping emissions. */
   once<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void {
-    return this.eventBus.once(event, handler);
+    return this.eventBus.once(event, handler, 'notify');
   }
 
   /** Register a trusted plugin on this Coco Session. */
@@ -553,7 +559,8 @@ export class Manager {
   /**
    * End this Session and release its resources. The proof watcher may finish already-started
    * processing afterward (ADR-0014); keep storage available for that work. Other owners retain
-   * their drain guarantees. This is not a barrier for every explicit operation.
+   * their drain guarantees. Disposal awaits plugin lifecycle cleanup. Explicit commands and
+   * public event listeners can still be running when it resolves.
    */
   async dispose(): Promise<void> {
     if (this.disposePromise) {
@@ -585,6 +592,7 @@ export class Manager {
     this.subscriptions.closeAll();
   }
 
+  /** Remove an `on` listener from future emissions using its original function. */
   off<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
