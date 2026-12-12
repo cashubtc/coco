@@ -1,10 +1,7 @@
 /** Enqueue a committed event for publication after the owning coordinator releases its locks. */
-export type DeferPublication = (publish: () => Promise<void>) => void;
+export type DeferPublication = (publish: () => void) => void;
 
-export async function publishOrDefer(
-  publish: () => Promise<void>,
-  defer?: DeferPublication,
-): Promise<void> {
+export function publishOrDefer(publish: () => void, defer?: DeferPublication): void {
   if (defer) defer(publish);
-  else await publish();
+  else publish();
 }

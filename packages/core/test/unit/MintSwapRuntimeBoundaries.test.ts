@@ -1107,21 +1107,13 @@ describe('Mint Swap real runtime boundaries', () => {
         }));
         spyOn(Date, 'now').mockReturnValue(1_000_000);
       }
-      let called = false;
-      const unblock = deferred();
-      const off = manager.on(event, async () => {
-        if (called) return;
-        called = true;
-        await Promise.race([manager.ops.mintSwap.refresh('swap'), unblock.promise]);
+      const refreshed = deferred<MintSwapOperation>();
+      manager.once(event, async () => {
+        refreshed.resolve(manager.ops.mintSwap.refresh('swap'));
+        await refreshed.promise;
       });
-      try {
-        await within(manager.ops.mintSwap.execute('swap'));
-        expect((await within(manager.ops.mintSwap.refresh('swap'))).state).toBe('completed');
-        expect(called).toBe(true);
-      } finally {
-        off();
-        unblock.resolve();
-      }
+      await within(manager.ops.mintSwap.execute('swap'));
+      expect((await within(refreshed.promise)).state).toBe('completed');
     });
   }
 
@@ -1145,23 +1137,24 @@ describe('Mint Swap real runtime boundaries', () => {
       state: 'UNPAID',
     }));
     const events: string[] = [];
-    const unblock = deferred();
-    const off = (['mint-quote:updated', 'melt-quote:updated'] as const).map((event) =>
-      manager.on(event, async () => {
+    const refreshes: Promise<MintSwapOperation>[] = [];
+    for (const event of ['mint-quote:updated', 'melt-quote:updated'] as const) {
+      manager.once(event, async () => {
         events.push(event);
-        await Promise.race([manager.ops.mintSwap.refresh('created-swap'), unblock.promise]);
-      }),
-    );
-    try {
-      expect(
-        (await within(manager.ops.mintSwap.prepare({ ...fixture.parent, id: 'created-swap' })))
-          .state,
-      ).toBe('prepared');
-      expect(events).toEqual(['mint-quote:updated', 'melt-quote:updated']);
-    } finally {
-      off.forEach((unsubscribe) => unsubscribe());
-      unblock.resolve();
+        const refresh = manager.ops.mintSwap.refresh('created-swap');
+        refreshes.push(refresh);
+        await refresh;
+      });
     }
+    const prepared = await within(
+      manager.ops.mintSwap.prepare({ ...fixture.parent, id: 'created-swap' }),
+    );
+    expect(prepared.state).toBe('prepared');
+    expect(events).toEqual(['mint-quote:updated', 'melt-quote:updated']);
+    expect((await within(Promise.all(refreshes))).map((op) => op.state)).toEqual([
+      'prepared',
+      'prepared',
+    ]);
   });
 
   it('settles a shared wallet build before publishing its metadata events', async () => {
@@ -1173,19 +1166,15 @@ describe('Mint Swap real runtime boundaries', () => {
       keysets: await repo.keysetRepository.getKeysetsByMintUrl(mintUrl),
       observedAt: 10_000,
     }));
-    let called = false;
-    const unblock = deferred();
-    const off = manager.on('mint:metadata-refreshed', async ({ mintUrl }) => {
-      called = true;
-      await Promise.race([runtime.walletService.getWallet(mintUrl, 'sat'), unblock.promise]);
+    const nested = deferred<Wallet>();
+    manager.once('mint:metadata-refreshed', async ({ mintUrl }) => {
+      nested.resolve(runtime.walletService.getWallet(mintUrl, 'sat'));
+      await nested.promise;
     });
-    try {
-      await within(runtime.walletService.getWallet(fixture.parent.destinationMintUrl, 'sat'));
-      expect(called).toBe(true);
-    } finally {
-      off();
-      unblock.resolve();
-    }
+    const wallet = await within(
+      runtime.walletService.getWallet(fixture.parent.destinationMintUrl, 'sat'),
+    );
+    expect(await within(nested.promise)).toBe(wallet);
   });
 
   it('does not log listener errors or quote/proof event payloads', async () => {
@@ -1238,22 +1227,14 @@ describe('Mint Swap real runtime boundaries', () => {
         return env.sourceResponse();
       },
     );
-    let called = false;
-    const unblock = deferred();
-    const off = manager.on('melt-quote:updated', async () => {
-      if (called) return;
-      called = true;
-      await Promise.race([manager.ops.mintSwap.refresh('swap'), unblock.promise]);
+    const refreshed = deferred<MintSwapOperation>();
+    manager.once('melt-quote:updated', async () => {
+      refreshed.resolve(manager.ops.mintSwap.refresh('swap'));
+      await refreshed.promise;
     });
-    try {
-      await within(manager.ops.mintSwap.execute('swap'));
-      expect((await within(manager.ops.mintSwap.refresh('swap'))).state).toBe('completed');
-      expect(called).toBe(true);
-      expect(payment).toHaveBeenCalledTimes(1);
-    } finally {
-      off();
-      unblock.resolve();
-    }
+    await within(manager.ops.mintSwap.execute('swap'));
+    expect((await within(refreshed.promise)).state).toBe('completed');
+    expect(payment).toHaveBeenCalledTimes(1);
   });
 
   for (const leg of ['source', 'destination'] as const) {

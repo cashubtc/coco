@@ -76,12 +76,12 @@ describe('Mint Swap Manager runtime', () => {
   for (const automatic of [undefined, false]) {
     it(`prepares and executes with ${automatic === false ? 'background processing disabled' : 'default configuration'}`, async () => {
       const { manager, fixture } = await setup({ automatic });
-      const hints: Array<{ revision: number; state: string }> = [];
-      manager.on('mint-swap:updated', async (hint) => {
-        expect((await manager.ops.mintSwap.get(hint.operationId))!.revision).toBeGreaterThanOrEqual(
-          hint.revision,
-        );
-        hints.push(hint);
+      const hints: Array<{ revision: number; stored: Promise<number> }> = [];
+      manager.on('mint-swap:updated', ({ operationId, revision }) => {
+        hints.push({
+          revision,
+          stored: manager.ops.mintSwap.get(operationId).then((op) => op!.revision),
+        });
       });
       const prepared = await manager.ops.mintSwap.prepare({
         ...fixture.parent,
@@ -103,6 +103,9 @@ describe('Mint Swap Manager runtime', () => {
       expect((await manager.ops.mintSwap.execute('swap')).state).toBe('completed');
       expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
       expect((await manager.ops.mintSwap.waitForOutcome('swap')).status).toBe('completed');
+      for (const { revision, stored } of hints) {
+        expect(await stored).toBeGreaterThanOrEqual(revision);
+      }
     });
   }
 
@@ -332,14 +335,16 @@ describe('Mint Swap Manager runtime', () => {
       },
     );
     fixture.setSourceState('PENDING');
-    manager.once('mint-swap:updated', async () => {
-      await manager.ops.mintSwap.refresh('swap');
+    const refreshed = deferred<string>();
+    manager.once('mint-swap:updated', () => {
+      refreshed.resolve(manager.ops.mintSwap.refresh('swap').then((op) => op.state));
     });
     manager.on('mint-swap:updated', () => {
       throw new Error(secret);
     });
     expect((await manager.ops.mintSwap.execute('swap')).state).toBe('source_pending');
     expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
+    expect(await refreshed.promise).toBe('source_pending');
     expect(JSON.stringify(logs)).not.toContain(secret);
   });
 

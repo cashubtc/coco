@@ -75,9 +75,9 @@ export class WalletService {
     const existing = this.inFlight.get(cacheKey);
     if (existing) return existing;
 
-    // The shared build must settle before listeners run: a listener may need a coordinator
-    // that is itself awaiting this wallet. Publication belongs to the initiating caller.
-    const publications: Array<() => Promise<void>> = [];
+    // A listener requesting this Wallet Instance must see the completed build.
+    // The initiating caller owns publication and can defer it until its locks are released.
+    const publications: Array<() => void> = [];
     const promise = this.buildWallet(normalizedMintUrl, normalizedUnit, (publish) =>
       publications.push(publish),
     ).finally(() => {
@@ -87,7 +87,7 @@ export class WalletService {
     try {
       return await promise;
     } finally {
-      for (const publish of publications) await publishOrDefer(publish, defer);
+      for (const publish of publications) publishOrDefer(publish, defer);
     }
   }
 

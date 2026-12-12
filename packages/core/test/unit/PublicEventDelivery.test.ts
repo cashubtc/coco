@@ -16,7 +16,11 @@ describe.each(['memory', 'sqlite'] as const)('public event delivery (%s)', (adap
   let mint: FakeBatchMint;
   let coco: Manager;
 
-  async function start(automatic = false, plugins: Plugin[] = []) {
+  async function start(
+    automatic = false,
+    plugins: Plugin[] = [],
+    seedGetter = async () => new Uint8Array(64).fill(5),
+  ) {
     mint = new FakeBatchMint(mintUrl);
     mint.install();
     database = adapter === 'sqlite' ? new Database(':memory:') : undefined;
@@ -26,7 +30,7 @@ describe.each(['memory', 'sqlite'] as const)('public event delivery (%s)', (adap
     coco = await initializeCoco({
       repo,
       plugins,
-      seedGetter: async () => new Uint8Array(64).fill(5),
+      seedGetter,
       requestRateLimit: { disabled: true },
       watchers: {
         mintOperationWatcher: { disabled: true },
@@ -56,6 +60,34 @@ describe.each(['memory', 'sqlite'] as const)('public event delivery (%s)', (adap
     mint.quotes.get(quoteId)!.amountPaid = 8;
     return coco.quotes.mint.refresh({ mintUrl, quoteId });
   }
+
+  it('invalidates cached Wallet Instances immediately on login and logout', async () => {
+    let locked = false;
+    await start(false, [], async () => {
+      if (locked) throw new Error('Wallet Seed unavailable');
+      return new Uint8Array(64).fill(5);
+    });
+    const createQuote = () => coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 8 });
+    const release = Promise.withResolvers<void>();
+    coco.once('auth-session:updated', () => release.promise);
+    coco.once('auth-session:deleted', () => release.promise);
+    try {
+      // An unlocked quote can use an existing Wallet Instance without reloading the seed.
+      await createQuote();
+      locked = true;
+      await createQuote();
+      await coco.auth.login(mintUrl, { access_token: 'test-token' });
+      await expect(createQuote()).rejects.toThrow('Wallet Seed unavailable');
+
+      locked = false;
+      await createQuote();
+      locked = true;
+      await coco.auth.logout(mintUrl);
+      await expect(createQuote()).rejects.toThrow('Wallet Seed unavailable');
+    } finally {
+      release.resolve();
+    }
+  });
 
   it('schedules and drains automatic claims while an earlier plugin is still waiting', async () => {
     const release = Promise.withResolvers<void>();

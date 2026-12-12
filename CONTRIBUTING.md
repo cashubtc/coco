@@ -218,7 +218,10 @@ conventions, package boundaries, transaction rules and behavioral guarantees.
 
 We use `bun:test` across most packages, plus Vitest for some adapter coverage.
 Use the [behavior testing standards](CODING_STANDARDS.md#test-behavior) to choose meaningful coverage
-and handle asynchronous behavior.
+and handle asynchronous behavior. Core invokes listeners synchronously, and asynchronous listener
+work can outlive the publishing command. In tests, subscribe before triggering the command and
+await the specific event, follow-up work or owner drain you need to assert. Keep assertions in
+the test body so listener failure isolation cannot hide a failed check.
 
 Run `bun run test:coverage:core` for core unit coverage and `bun run test:integration core --coverage`
 for core integration coverage, written to `packages/core/coverage/integration/lcov.info`. Codecov

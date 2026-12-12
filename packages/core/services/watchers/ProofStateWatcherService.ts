@@ -93,8 +93,8 @@ export class ProofStateWatcherService {
 
   /**
    * Stop accepting work and release subscriptions, including acquisitions already in progress.
-   * Started operation checks and notification processing may finish and publish events afterward;
-   * awaiting them here would deadlock an event listener that awaits stop().
+   * Started operation checks and notification processing may still finish and publish
+   * events afterward under ADR-0014.
    */
   stop(): Promise<void> {
     if (this.stopping) return this.stopping;

@@ -488,7 +488,7 @@ export class QuoteLifecycle {
 
     const { quote, remoteStateChanged } =
       await this.resolveAndPersistMintQuoteObservation(refreshed);
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }
 
@@ -574,7 +574,7 @@ export class QuoteLifecycle {
       amount: getMintQuoteAmount(persistedQuote)?.toString(),
       unit: persistedQuote.unit,
     });
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('mint-quote:updated', {
           mintUrl: persistedQuote.mintUrl,
@@ -911,7 +911,7 @@ export class QuoteLifecycle {
       }
     }
     for (const result of persisted) {
-      await this.emitMintQuoteUpdatedIfNeeded(result.quote, result.remoteStateChanged);
+      this.emitMintQuoteUpdatedIfNeeded(result.quote, result.remoteStateChanged);
     }
 
     const persistedByQuoteId = new Map(
@@ -1070,7 +1070,7 @@ export class QuoteLifecycle {
         validateAccounting: true,
       },
     );
-    await this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
+    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
     return imported as MintQuote<M>;
   }
 
@@ -1269,7 +1269,7 @@ export class QuoteLifecycle {
       method,
       snapshot,
     );
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }
 
@@ -1294,7 +1294,7 @@ export class QuoteLifecycle {
         return candidate;
       },
     );
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
     return quote;
   }
 
@@ -1320,7 +1320,7 @@ export class QuoteLifecycle {
         return applyBolt11MintQuoteStateFallback(existing, state, observedAt);
       },
     );
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
 
     return quote;
   }
@@ -1495,7 +1495,7 @@ export class QuoteLifecycle {
       release();
     }
     const { quote, remoteQuoteChanged } = observation;
-    await this.emitMeltQuoteUpdatedIfNeeded(quote, remoteQuoteChanged, defer);
+    this.emitMeltQuoteUpdatedIfNeeded(quote, remoteQuoteChanged, defer);
     return quote;
   }
 
@@ -1566,16 +1566,16 @@ export class QuoteLifecycle {
     );
   }
 
-  private async emitMintQuoteUpdatedIfNeeded(
+  private emitMintQuoteUpdatedIfNeeded(
     quote: MintQuote,
     remoteStateChanged: boolean,
     defer?: DeferPublication,
-  ): Promise<void> {
+  ): void {
     if (!remoteStateChanged) {
       return;
     }
 
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('mint-quote:updated', {
           mintUrl: quote.mintUrl,
@@ -1591,16 +1591,16 @@ export class QuoteLifecycle {
     return this.meltQuoteRepository.upsertMeltQuote(canonicalQuote);
   }
 
-  private async emitMeltQuoteUpdatedIfNeeded(
+  private emitMeltQuoteUpdatedIfNeeded(
     quote: MeltQuote,
     remoteQuoteChanged: boolean,
     defer?: DeferPublication,
-  ): Promise<void> {
+  ): void {
     if (!remoteQuoteChanged) {
       return;
     }
 
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('melt-quote:updated', {
           mintUrl: quote.mintUrl,

@@ -169,7 +169,7 @@ is neither process death nor a universal barrier against explicit commands.
 The Mint and Melt quote watchers instead drain the work they own, including publishing quote events
 from their notifications. Application listeners for `mint-quote:updated` and `melt-quote:updated`
 can await `coco.dispose()`. [Event delivery](../starting/subscriptions.md#event-delivery) continues
-without waiting for public listener promises.
+without waiting for listener promises.
 
 ## Repairing foreground networking
 

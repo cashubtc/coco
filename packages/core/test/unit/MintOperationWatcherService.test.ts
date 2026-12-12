@@ -365,8 +365,8 @@ describe('MintOperationWatcherService', () => {
     await entered.promise;
     const removal = watcher.removeInterest(owner);
     const operation = makePendingOperation();
-    await bus.emit('mint-op:pending', { mintUrl, operationId: operation.id, operation });
-    await bus.emit('mint-quote:updated', { ...identity, quote: makeBolt11Quote() });
+    bus.emit('mint-op:pending', { mintUrl, operationId: operation.id, operation });
+    bus.emit('mint-quote:updated', { ...identity, quote: makeBolt11Quote() });
     watcher.registerInterest({ ...identity, owner });
     expect(subscribe).toHaveBeenCalledTimes(1);
     release.resolve();
@@ -567,7 +567,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -628,7 +628,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -682,7 +682,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -748,7 +748,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -799,7 +799,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -837,12 +837,12 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
     });
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -867,7 +867,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -988,7 +988,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1029,7 +1029,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1069,7 +1069,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1110,7 +1110,7 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'finalized' },
@@ -1131,19 +1131,19 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote,
     });
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
     });
 
-    await bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'finalized' },
@@ -1169,7 +1169,7 @@ describe('MintOperationWatcherService', () => {
       logger,
     });
     await watcher.start();
-    await bus.emit('mint-op:pending', { mintUrl, operationId: operation.id, operation });
+    bus.emit('mint-op:pending', { mintUrl, operationId: operation.id, operation });
     await subscribed.promise;
     isTrustedMint.mockImplementationOnce(() => {
       checking.resolve();
@@ -1177,7 +1177,7 @@ describe('MintOperationWatcherService', () => {
     });
     const observed = mock(() => {});
     bus.on('mint-op:finalized', observed);
-    const publication = bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'finalized' },
@@ -1188,7 +1188,6 @@ describe('MintOperationWatcherService', () => {
       expect(unsubscribe).not.toHaveBeenCalled();
     } finally {
       trust.reject(new Error('Failed to check trust'));
-      await publication;
       await watcher.stop();
     }
     expect(logger.error).toHaveBeenCalledTimes(1);
@@ -1210,14 +1209,14 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: first.id,
       operation: { ...first, state: 'finalized' },
     });
     expect(unsubscribe).not.toHaveBeenCalled();
 
-    await bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: second.id,
       operation: { ...second, state: 'finalized' },
@@ -1242,7 +1241,7 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-op:failed', {
+    bus.emit('mint-op:failed', {
       mintUrl,
       operationId: operation.id,
       operation: makeFailedOperation(operation),
@@ -1268,7 +1267,7 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-op:executing', {
+    bus.emit('mint-op:executing', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'executing' } as unknown as MintOperation,
@@ -1299,7 +1298,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1307,7 +1306,7 @@ describe('MintOperationWatcherService', () => {
     await subscribed.promise;
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-quote:updated', {
+    bus.emit('mint-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -1336,7 +1335,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1366,17 +1365,17 @@ describe('MintOperationWatcherService', () => {
     await waitForSubscribeCalls(1);
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('mint-op:executing', {
+    bus.emit('mint-op:executing', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'executing' } as unknown as MintOperation,
     });
-    await bus.emit('mint-op:finalized', {
+    bus.emit('mint-op:finalized', {
       mintUrl,
       operationId: operation.id,
       operation: { ...operation, state: 'finalized' } as unknown as FinalizedMintOperation,
     });
-    await bus.emit('mint-op:failed', {
+    bus.emit('mint-op:failed', {
       mintUrl,
       operationId: operation.id,
       operation: makeFailedOperation(operation as unknown as PendingMintOperation),
@@ -1389,7 +1388,7 @@ describe('MintOperationWatcherService', () => {
   });
 
   const expectWatchKeptWhenOperationEventArrivesDuringAcquisition = async (
-    emitOperationEvent: (operation: PendingMintOperation) => Promise<void>,
+    emitOperationEvent: (operation: PendingMintOperation) => void,
   ) => {
     const operation = makePendingOperation();
     const release = deferred();
@@ -1406,7 +1405,7 @@ describe('MintOperationWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('mint-op:pending', {
+    bus.emit('mint-op:pending', {
       mintUrl,
       operationId: operation.id,
       operation,
@@ -1414,7 +1413,7 @@ describe('MintOperationWatcherService', () => {
     await subscribed.promise;
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await emitOperationEvent(operation);
+    emitOperationEvent(operation);
 
     release.resolve();
     await acquired.promise;

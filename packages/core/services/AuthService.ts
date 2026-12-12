@@ -169,7 +169,7 @@ export class AuthService {
     this.mintAdapter.setAuthProvider(mintUrl, provider);
     this.logger?.info('Auth session restored', { mintUrl, expired });
 
-    await this.authSessionService.emitUpdated(mintUrl);
+    this.authSessionService.emitUpdated(mintUrl);
 
     return true;
   }

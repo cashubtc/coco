@@ -17,14 +17,18 @@ off();
 
 ## Event delivery
 
-Coco calls `on` and `once` listeners in registration order. Each listener starts when dispatch
-reaches it. Coco continues immediately when the listener returns a promise, so asynchronous work
-can overlap and finish in a different order. A synchronous exception or rejected promise is
-reported by event name and does not prevent other listeners from running.
+Coco calls `on` and `once` listeners synchronously in registration order. This applies to
+applications, plugins and Coco's own subscribers. Keep synchronous work short. As soon as a
+listener returns a promise, Coco continues dispatch, so asynchronous work can overlap and finish
+in a different order. Coco reports failures by event name only and continues calling listeners.
 
 Each emission uses a snapshot. Calling the returned unsubscribe function or using `off` with
 the original `on` handler affects future emissions. A `once` listener runs at most once even if
-emissions overlap.
+emissions overlap. A listener can trigger another event before the current dispatch finishes.
+
+A command can return while a watcher is still setting up a subscription or a processor is
+advancing an operation. For example, `quotes.melt.refresh()` returns the canonical quote.
+Use `ops.melt.refresh()` to check the operation itself.
 
 **Migrating async listeners** — Previously, awaiting a Wallet command also waited for its event
 listeners. Now you can await another command on the same operation or mint inside a listener,

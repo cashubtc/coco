@@ -62,12 +62,15 @@ describe.each(['memory', 'sqlite'] as const)(
       eventBus.on('send:finalized', ({ operationId }) => {
         finalizations.push(operationId);
       });
-      let committedTogether = false;
-      eventBus.on('proofs:state-changed', async ({ secrets }) => {
+      const committedTogether: Promise<unknown>[] = [];
+      eventBus.on('proofs:state-changed', ({ secrets }) => {
         if (!secrets.includes('last')) return;
-        committedTogether =
-          (await ops.get(operationId))?.state === 'finalized' &&
-          (await repositories.proofRepository.getProofBySecret(mintUrl, 'last'))?.state === 'spent';
+        committedTogether.push(
+          Promise.all([
+            ops.get(operationId),
+            repositories.proofRepository.getProofBySecret(mintUrl, 'last'),
+          ]),
+        );
       });
       await send.applyProofStateObservation(operationId, ['first']);
       expect((await ops.get(operationId))?.state).toBe('pending');
@@ -76,7 +79,9 @@ describe.each(['memory', 'sqlite'] as const)(
       );
       await send.applyProofStateObservation(operationId, ['last']);
       await send.applyProofStateObservation(operationId, ['last']);
-      expect(committedTogether).toBe(true);
+      expect(await Promise.all(committedTogether)).toMatchObject([
+        [{ state: 'finalized' }, { state: 'spent' }],
+      ]);
       expect(finalizations).toEqual([operationId]);
       expect(
         (await repositories.proofRepository.getProofBySecret(mintUrl, 'last'))?.usedByOperationId,
