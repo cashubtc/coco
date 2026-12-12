@@ -286,9 +286,14 @@ export class MeltQuoteWatcherService {
     this.registerInterest({ ...interest, owner: { kind: 'operation', id: interest.operationId } });
   }
 
-  /** @internal Ordinary and parent owners have independent identities and cleanup. */
-  removeOperationInterest(operationId: string): Promise<void> {
-    return this.removeInterest({ kind: 'operation', id: operationId });
+  /**
+   * @internal Acknowledge local withdrawal to the settlement processor immediately.
+   * The watcher drains cleanup on stop, independently of terminal operation publication.
+   */
+  async removeOperationInterest(operationId: string): Promise<void> {
+    this.removeInterest({ kind: 'operation', id: operationId }).catch((err) => {
+      this.logger?.error('Failed to remove melt operation watch interest', { operationId, err });
+    });
   }
 
   private async handleCanonicalQuoteUpdate(quote: MeltQuote): Promise<void> {

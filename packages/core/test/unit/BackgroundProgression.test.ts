@@ -521,6 +521,39 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     },
   );
 
+  it('publishes a finalized Melt while its quote subscription is retiring', async () => {
+    await openSession({
+      watchers: { meltQuoteWatcher: {} },
+      processors: { meltSettlementProcessor: {} },
+    });
+    const operation = await executePendingMelt();
+    await subscribed;
+    const retiring = deferred();
+    const release = deferred();
+    const finalized = deferred();
+    coco.once('melt-op:finalized', () => finalized.resolve());
+    const unsubscribe = coco.subscriptions.unsubscribe.bind(coco.subscriptions);
+    const transport = spyOn(coco.subscriptions, 'unsubscribe').mockImplementation(
+      async (...args) => {
+        retiring.resolve();
+        await release.promise;
+        await unsubscribe(...args);
+      },
+    );
+    try {
+      meltState = 'PAID';
+      const command = coco.ops.melt.refresh(operation.id);
+      await retiring.promise;
+      const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
+      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
+      expect(await Promise.race([published, nextTurn])).toBe('finalized');
+    } finally {
+      release.resolve();
+      await coco.dispose();
+      transport.mockRestore();
+    }
+  });
+
   it('lets a watcher persist polling evidence while processing is disabled', async () => {
     await openSession({ watchers: { meltQuoteWatcher: {} } });
     meltState = 'PAID';

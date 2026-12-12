@@ -235,6 +235,7 @@ describe('MeltQuoteWatcherService', () => {
       }
       expect(unsubscribe).not.toHaveBeenCalled();
       await watcher.removeOperationInterest('replacement');
+      await unsubscribed.promise;
       expect(unsubscribe).toHaveBeenCalledTimes(1);
       await watcher.stop();
     },
@@ -311,7 +312,9 @@ describe('MeltQuoteWatcherService', () => {
     await callbacks[0]!(payload);
     expect(recordMeltQuoteObservation).toHaveBeenCalledTimes(1);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+    unsubscribed = deferred();
     await watcher.removeOperationInterest('replacement');
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     await watcher.stop();
   });
@@ -498,6 +501,7 @@ describe('MeltQuoteWatcherService', () => {
     await watcher.removeInterest(owner);
     expect(unsubscribe).not.toHaveBeenCalled();
     await watcher.removeOperationInterest('same-id');
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     await watcher.stop();
   });
@@ -833,7 +837,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -871,7 +875,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -915,7 +919,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -1004,7 +1008,7 @@ describe('MeltQuoteWatcherService', () => {
 
   it('coalesces overlapping watch requests while subscribe is pending', async () => {
     const resolveSubscribe: Array<() => void> = [];
-    const firstUnsubscribe = mock(async () => {});
+    const firstUnsubscribe = mock(async () => unsubscribed.resolve());
     subscribe = mock(
       (
         _mintUrl: string,
@@ -1049,6 +1053,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(firstUnsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-2');
+    await unsubscribed.promise;
     expect(firstUnsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
