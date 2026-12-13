@@ -52,7 +52,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let originalFetch: typeof fetch;
   let requests: string[];
   let meltState: 'PENDING' | 'PAID' | 'UNPAID';
-  let nextMeltCheck: (() => Promise<Response>) | undefined;
+  let meltChecks: Array<() => Response | Promise<Response>>;
   let mintState: 'UNPAID' | 'PAID' | 'ISSUED';
   let proofState: 'UNSPENT' | 'SPENT';
   let socketRequests: WsRequest[];
@@ -125,12 +125,10 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       feePpk: 0,
     });
     requests = [];
-    nextMeltCheck = undefined;
+    meltChecks = [];
     socketRequests = [];
-    let subscriptionSent!: (request: WsRequest) => void;
-    subscribed = new Promise((resolve) => {
-      subscriptionSent = resolve;
-    });
+    const subscription = deferred<WsRequest>();
+    subscribed = subscription.promise;
     meltState = 'PENDING';
     mintState = 'PAID';
     proofState = 'SPENT';
@@ -144,8 +142,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     ): unknown => {
       if (path === '/v1/melt/bolt11') return { ...remoteMelt('PENDING'), quote: body.quote };
       if (path.startsWith('/v1/melt/quote/bolt11/')) {
-        const check = nextMeltCheck;
-        nextMeltCheck = undefined;
+        const check = meltChecks.shift();
         return check ? check() : { ...remoteMelt(meltState), quote: path.split('/').pop() };
       }
       if (path.startsWith('/v1/mint/quote/bolt11/')) return remoteMint(mintState);
@@ -211,7 +208,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
         send(data) {
           const request = JSON.parse(data) as WsRequest;
           socketRequests.push(request);
-          if (request.method === 'subscribe') subscriptionSent(request);
+          if (request.method === 'subscribe') subscription.resolve(request);
         },
         close() {},
         removeEventListener() {},
@@ -300,21 +297,62 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     return coco.ops.melt.execute(prepared.id);
   }
 
+  function trackMeltFinalizations() {
+    const finalized: string[] = [];
+    coco.on('melt-op:finalized', ({ operationId }) => {
+      finalized.push(operationId);
+    });
+    return finalized;
+  }
+
+  function expectMeltRequests(quoteChecks: number) {
+    expect(requests).toEqual([
+      '/v1/melt/bolt11',
+      ...Array(quoteChecks).fill('/v1/melt/quote/bolt11/melt'),
+    ]);
+  }
+
+  function holdMeltCheck() {
+    const entered = deferred();
+    const response = deferred<Response>();
+    meltChecks.push(() => {
+      entered.resolve();
+      return response.promise;
+    });
+    return { entered: entered.promise, respond: response.resolve };
+  }
+
+  function failedMeltCheck() {
+    return Response.json({ code: 10000, detail: 'check failed' }, { status: 400 });
+  }
+
   // Hold the real operation lock through transport I/O. A failed request leaves any
   // concurrently committed evidence for the processor to assess after the lock is released.
   async function blockMeltRefresh(operationId: string) {
-    const checking = Promise.withResolvers<void>();
-    const response = Promise.withResolvers<Response>();
-    nextMeltCheck = () => {
-      checking.resolve();
-      return response.promise;
-    };
+    const check = holdMeltCheck();
     const refreshing = coco.ops.melt.refresh(operationId);
-    await checking.promise;
+    await check.entered;
     return async () => {
-      response.resolve(Response.json({ code: 10000, detail: 'check failed' }, { status: 400 }));
+      check.respond(failedMeltCheck());
       await expect(refreshing).rejects.toThrow();
     };
+  }
+
+  async function holdBackgroundConfirmation() {
+    await openSession({ processors: { meltSettlementProcessor: {} } });
+    const operation = await executePendingMelt();
+    // UNPAID requires a second, fresh check under the operation lock before rollback.
+    meltChecks.push(() => Response.json(remoteMelt('UNPAID')));
+    const confirmation = holdMeltCheck();
+    await coco.quotes.melt.refresh({ mintUrl, quoteId: operation.quoteId });
+    await confirmation.entered;
+    return { operation, respond: confirmation.respond };
+  }
+
+  async function expectPending(work: Promise<unknown>) {
+    // Let runnable work finish while the transport is still blocked.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(Bun.peek.status(work)).toBe('pending');
   }
 
   // Arrange historical storage at the commit boundary, before the coordinator publishes
@@ -410,11 +448,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     }
     await coco.dispose();
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('pending');
-    expect(requests).toEqual([
-      '/v1/melt/bolt11',
-      '/v1/melt/quote/bolt11/melt',
-      '/v1/melt/quote/bolt11/melt',
-    ]);
+    expectMeltRequests(2);
   });
 
   it('preserves input ownership when cached settlement conflicts with local proofs', async () => {
@@ -506,20 +540,12 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
                 quote: { ...remoteMint('PAID'), amount: Amount.from(1) },
               })
             : coco.quotes.melt.refresh({ mintUrl, quoteId: 'melt' });
-        await entered.promise;
-        const published = Promise.all([command, observed.promise]).then(() => true);
-        const nextTurn = new Promise<boolean>((resolve) => setImmediate(() => resolve(false)));
-        expect(await Promise.race([published, nextTurn])).toBe(true);
-
-        let disposed = false;
-        const disposing = coco.dispose().then(() => {
-          disposed = true;
-        });
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(disposed).toBe(false);
+        await Promise.all([command, observed.promise, entered.promise]);
+        const disposing = coco.dispose();
+        await expectPending(disposing);
         release.resolve();
         await retiring.promise;
-        expect(disposed).toBe(false);
+        await expectPending(disposing);
         cleanup.resolve();
         await disposing;
         expect(transport).toHaveBeenCalledTimes(1);
@@ -566,11 +592,12 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     });
     coco.once('mint-op:finalized', () => finalized.resolve());
     try {
-      const command = coco.ops.mint.execute(operation.id);
-      await checking.promise;
-      const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
-      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
-      expect(await Promise.race([published, nextTurn])).toBe('finalized');
+      const [result] = await Promise.all([
+        coco.ops.mint.execute(operation.id),
+        finalized.promise,
+        checking.promise,
+      ]);
+      expect(result.state).toBe('finalized');
       expect(socketRequests.some(({ method }) => method === 'unsubscribe')).toBe(false);
     } finally {
       release.resolve();
@@ -592,37 +619,26 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
 
   it('returns a pending Melt during its initial settlement check and drains that check on disposal', async () => {
     await openWithPendingEvidence(() => cacheMelt('UNPAID'));
-    const checking = deferred();
-    const confirmation = deferred<Response>();
-    nextMeltCheck = () => {
-      checking.resolve();
-      return confirmation.promise;
-    };
+    const confirmation = holdMeltCheck();
     const pending = deferred();
-    const completed: string[] = [];
+    const completed = trackMeltFinalizations();
     coco.once('melt-op:pending', () => pending.resolve());
-    coco.on('melt-op:finalized', ({ operationId }) => {
-      completed.push(operationId);
-    });
     try {
-      const command = executePendingMelt();
-      await checking.promise;
-      const published = Promise.all([command, pending.promise]).then(([result]) => result.state);
-      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
-      expect(await Promise.race([published, nextTurn])).toBe('pending');
-      let disposed = false;
-      const disposing = coco.dispose().then(() => {
-        disposed = true;
-      });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(disposed).toBe(false);
-      confirmation.resolve(Response.json(remoteMelt('PAID')));
+      const [result] = await Promise.all([
+        executePendingMelt(),
+        pending.promise,
+        confirmation.entered,
+      ]);
+      expect(result.state).toBe('pending');
+      const disposing = coco.dispose();
+      await expectPending(disposing);
+      confirmation.respond(Response.json(remoteMelt('PAID')));
       await disposing;
       expect(completed).toEqual(['melt-op']);
       expect((await coco.ops.melt.get('melt-op'))?.state).toBe('finalized');
-      expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+      expectMeltRequests(1);
     } finally {
-      confirmation.resolve(Response.json(remoteMelt('PAID')));
+      confirmation.respond(failedMeltCheck());
     }
   });
 
@@ -647,17 +663,14 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     );
     try {
       meltState = 'PAID';
-      const command = coco.ops.melt.refresh(operation.id);
-      await retiring.promise;
-      const published = Promise.all([command, finalized.promise]).then(([result]) => result.state);
-      const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
-      expect(await Promise.race([published, nextTurn])).toBe('finalized');
-      let disposed = false;
-      const disposing = coco.dispose().then(() => {
-        disposed = true;
-      });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(disposed).toBe(false);
+      const [result] = await Promise.all([
+        coco.ops.melt.refresh(operation.id),
+        finalized.promise,
+        retiring.promise,
+      ]);
+      expect(result.state).toBe('finalized');
+      const disposing = coco.dispose();
+      await expectPending(disposing);
       release.resolve();
       await disposing;
       expect(socketRequests.filter(({ method }) => method === 'unsubscribe')).toHaveLength(1);
@@ -681,7 +694,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     await coco.dispose();
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('pending');
     expect((await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' }))?.change).toEqual([]);
-    expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+    expectMeltRequests(1);
   });
 
   it('repairs watcher delivery while keeping a processor explicitly disabled', async () => {
@@ -707,7 +720,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     await coco.dispose();
     expect((await coco.quotes.melt.get({ mintUrl, quoteId: 'melt' }))?.state).toBe('PAID');
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('pending');
-    expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+    expectMeltRequests(1);
   });
 
   it('runs one-time Mint recovery with every background owner omitted', async () => {
@@ -782,16 +795,13 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     await completed;
     await coco.dispose();
     expect((await coco.ops.melt.get('melt-op'))?.state).toBe('finalized');
-    expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+    expectMeltRequests(1);
   });
 
   it('settles a single PAID observation initiated during pending publication', async () => {
     await openSession({ processors: { meltSettlementProcessor: {} } });
     meltState = 'PAID';
-    let finalized = 0;
-    coco.on('melt-op:finalized', () => {
-      finalized++;
-    });
+    const finalized = trackMeltFinalizations();
     const observed = Promise.withResolvers<string>();
     coco.once('melt-op:pending', async () => {
       const refresh = coco.quotes.melt.refresh({ mintUrl, quoteId: 'melt' });
@@ -803,58 +813,53 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     expect(state).toBe('PAID');
     await coco.dispose();
     expect((await coco.ops.melt.get(operation.id))?.state).toBe('finalized');
-    expect(finalized).toBe(1);
+    expect(finalized).toEqual([operation.id]);
     expect((await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.state).toBe(
       'spent',
     );
-    expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
+    expectMeltRequests(1);
   });
 
-  it('returns the settled operation when explicit refresh overlaps PAID processing', async () => {
-    await openSession({ processors: { meltSettlementProcessor: {} } });
-    const operation = await executePendingMelt();
-    let finalized = 0;
-    coco.on('melt-op:finalized', () => {
-      finalized++;
-    });
-    meltState = 'PAID';
-    await coco.quotes.melt.refresh({ mintUrl, quoteId: operation.quoteId });
-    const refreshed = await coco.ops.melt.refresh(operation.id);
+  it.each(['PAID', 'PENDING'] as const)(
+    'queues explicit refresh behind a background confirmation that returns %s',
+    async (state) => {
+      const { operation, respond } = await holdBackgroundConfirmation();
+      const finalized = trackMeltFinalizations();
+      meltState = 'PAID';
+      const refreshing = coco.ops.melt.refresh(operation.id);
+      try {
+        await expectPending(refreshing);
+      } finally {
+        respond(Response.json(remoteMelt(state)));
+      }
 
-    expect(refreshed.state).toBe('finalized');
+      expect((await refreshing).state).toBe('finalized');
+      await coco.dispose();
+      expect(finalized).toEqual([operation.id]);
+      // Only a still-pending operation needs an additional explicit quote check.
+      expectMeltRequests(state === 'PAID' ? 2 : 3);
+    },
+  );
+
+  it('settles PAID evidence received during a failed background confirmation', async () => {
+    const { operation, respond } = await holdBackgroundConfirmation();
+    const finalized = trackMeltFinalizations();
+    try {
+      meltState = 'PAID';
+      const paid = await coco.quotes.melt.refresh({ mintUrl, quoteId: operation.quoteId });
+      expect(paid.state).toBe('PAID');
+      expect((await coco.ops.melt.get(operation.id))?.state).toBe('pending');
+    } finally {
+      respond(failedMeltCheck());
+    }
+
     await coco.dispose();
-    expect(finalized).toBe(1);
-    expect(requests).toEqual(['/v1/melt/bolt11', '/v1/melt/quote/bolt11/melt']);
-  });
-
-  it('still refreshes explicitly if background confirmation leaves the Melt pending', async () => {
-    await openSession({ processors: { meltSettlementProcessor: {} } });
-    const operation = await executePendingMelt();
-    const confirming = Promise.withResolvers<void>();
-    const confirmation = Promise.withResolvers<Response>();
-    nextMeltCheck = async () => {
-      nextMeltCheck = () => {
-        confirming.resolve();
-        return confirmation.promise;
-      };
-      return Response.json(remoteMelt('UNPAID'));
-    };
-
-    const quote = await coco.quotes.melt.refresh({ mintUrl, quoteId: operation.quoteId });
-    await confirming.promise;
-    meltState = 'PAID';
-    const refreshing = coco.ops.melt.refresh(operation.id);
-    confirmation.resolve(Response.json(remoteMelt('PENDING')));
-
-    expect(quote.state).toBe('UNPAID');
-    expect((await refreshing).state).toBe('finalized');
-    await coco.dispose();
-    expect(requests).toEqual([
-      '/v1/melt/bolt11',
-      '/v1/melt/quote/bolt11/melt',
-      '/v1/melt/quote/bolt11/melt',
-      '/v1/melt/quote/bolt11/melt',
-    ]);
+    expect((await coco.ops.melt.get(operation.id))?.state).toBe('finalized');
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.state).toBe(
+      'spent',
+    );
+    expect(finalized).toEqual([operation.id]);
+    expectMeltRequests(3);
   });
 
   it('drains PAID settlement queued behind a failing operation refresh on disposal', async () => {
@@ -862,11 +867,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     const operation = await executePendingMelt();
     const failRefresh = await blockMeltRefresh(operation.id);
     let stopping: Promise<void>;
-    let disposed = false;
-    let finalized = 0;
-    coco.on('melt-op:finalized', () => {
-      finalized++;
-    });
+    const finalized = trackMeltFinalizations();
 
     try {
       meltState = 'PAID';
@@ -877,34 +878,24 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
         state: 'inflight',
         usedByOperationId: operation.id,
       });
-      stopping = coco.dispose().then(() => {
-        disposed = true;
-      });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(disposed).toBe(false);
+      stopping = coco.dispose();
+      await expectPending(stopping);
     } finally {
       await failRefresh();
     }
     await stopping;
     expect((await coco.ops.melt.get(operation.id))?.state).toBe('finalized');
-    expect(finalized).toBe(1);
+    expect(finalized).toEqual([operation.id]);
     expect((await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.state).toBe(
       'spent',
     );
-    expect(requests).toEqual([
-      '/v1/melt/bolt11',
-      '/v1/melt/quote/bolt11/melt',
-      '/v1/melt/quote/bolt11/melt',
-    ]);
+    expectMeltRequests(2);
   });
 
   it('deduplicates terminal events from overlapping runtime observations', async () => {
     await openSession({ processors: { meltSettlementProcessor: {} } });
     const operation = await executePendingMelt();
-    let finalized = 0;
-    coco.on('melt-op:finalized', () => {
-      finalized++;
-    });
+    const finalized = trackMeltFinalizations();
     meltState = 'PAID';
     await Promise.all([
       coco.quotes.melt.refresh({ mintUrl, quoteId: operation.quoteId }),
@@ -912,12 +903,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     ]);
     await coco.dispose();
     expect((await coco.ops.melt.get(operation.id))?.state).toBe('finalized');
-    expect(finalized).toBe(1);
-    expect(requests).toEqual([
-      '/v1/melt/bolt11',
-      '/v1/melt/quote/bolt11/melt',
-      '/v1/melt/quote/bolt11/melt',
-    ]);
+    expect(finalized).toEqual([operation.id]);
+    expectMeltRequests(2);
   });
 
   it('handles newly pending Melts when startup discovery is disabled', async () => {
@@ -990,6 +977,20 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     },
   );
 
+  function notifySpent(subscription: WsRequest, secret: string) {
+    const { yHexBySecret } = buildYHexMapsForSecrets([secret]);
+    receiveSocketMessage({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'subscribe',
+        params: {
+          subId: subscription.params.subId,
+          payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
+        },
+      }),
+    });
+  }
+
   async function watchPendingSend(secrets: string[]) {
     const proofs = secrets.map((secret) => ({
       id: keysetId,
@@ -1009,24 +1010,11 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     const subscription = await subscribed;
     // Subscription setup commits its local bookkeeping after the wire request is sent.
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const { yHexBySecret } = buildYHexMapsForSecrets(secrets);
-    const notifySpent = (secret: string) =>
-      receiveSocketMessage({
-        data: JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'subscribe',
-          params: {
-            subId: subscription.params.subId,
-            payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
-          },
-        }),
-      });
-
-    return { subscription, notifySpent };
+    return subscription;
   }
 
   it('retains overlapping SPENT evidence after a failed write while deduplicating public notifications', async () => {
-    const { subscription, notifySpent } = await watchPendingSend(['first', 'last']);
+    const subscription = await watchPendingSend(['first', 'last']);
     const observed: string[] = [];
     coco.subscriptions.addCallback<{ Y: string; state: string }>(
       subscription.params.subId,
@@ -1049,10 +1037,10 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       await resume.promise;
       throw new Error('Temporary storage failure');
     };
-    notifySpent('first');
+    notifySpent(subscription, 'first');
     await applying.promise;
-    notifySpent('first');
-    notifySpent('last');
+    notifySpent(subscription, 'first');
+    notifySpent(subscription, 'last');
     resume.resolve();
     await finalized.promise;
     expect(observed).toHaveLength(2);
@@ -1063,46 +1051,38 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       expect((await repo.proofRepository.getProofBySecret(mintUrl, secret))?.state).toBe('spent');
   });
 
-  it.each(['dispose'] as const)(
-    'allows a proof-state listener to call %s and releases the wire subscription',
-    async (stop) => {
-      const secrets = ['spent-before-shutdown', 'still-inflight-after-shutdown'];
-      const { subscription, notifySpent } = await watchPendingSend(secrets);
-      let eventsReceived = 0;
-      const stopped = new Promise<void>((resolve, reject) => {
-        coco.on('proofs:state-changed', async ({ state }) => {
-          if (state !== 'spent') return;
-          eventsReceived += 1;
-          try {
-            await coco[stop]();
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        });
-      });
-      notifySpent(secrets[0]!);
-      await stopped;
+  it('allows a proof-state listener to dispose and releases the wire subscription', async () => {
+    const secrets = ['spent-before-shutdown', 'still-inflight-after-shutdown'];
+    const subscription = await watchPendingSend(secrets);
+    let eventsReceived = 0;
+    const stopped = deferred();
+    coco.on('proofs:state-changed', ({ state }) => {
+      if (state !== 'spent') return;
+      eventsReceived++;
+      stopped.resolve(coco.dispose());
+      return stopped.promise;
+    });
+    notifySpent(subscription, secrets[0]!);
+    await stopped.promise;
 
-      expect((await repo.proofRepository.getProofBySecret(mintUrl, secrets[0]!))?.state).toBe(
-        'spent',
-      );
-      expect(
-        socketRequests.filter(
-          (request) =>
-            request.method === 'unsubscribe' && request.params.subId === subscription.params.subId,
-        ),
-      ).toHaveLength(1);
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, secrets[0]!))?.state).toBe(
+      'spent',
+    );
+    expect(
+      socketRequests.filter(
+        (request) =>
+          request.method === 'unsubscribe' && request.params.subId === subscription.params.subId,
+      ),
+    ).toHaveLength(1);
 
-      // A late notification must not change the remaining proof or publish another event.
-      notifySpent(secrets[1]!);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect((await repo.proofRepository.getProofBySecret(mintUrl, secrets[1]!))?.state).toBe(
-        'inflight',
-      );
-      expect(eventsReceived).toBe(1);
-    },
-  );
+    // A late notification must not change the remaining proof or publish another event.
+    notifySpent(subscription, secrets[1]!);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, secrets[1]!))?.state).toBe(
+      'inflight',
+    );
+    expect(eventsReceived).toBe(1);
+  });
 
   it('subscribes to Sends while legacy startup recovery waits without duplicate discovery checks', async () => {
     const input = {
@@ -1196,17 +1176,6 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
         if (operationId === 'ordinary-send') ordinaryCompleted();
         if (operationId === 'legacy-send') legacyCompleted();
       });
-      const notifySpent = (subscription: WsRequest, secret: string) =>
-        receiveSocketMessage({
-          data: JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'subscribe',
-            params: {
-              subId: subscription.params.subId,
-              payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
-            },
-          }),
-        });
       notifySpent(ordinarySubscription!, ordinary.secret);
       await ordinaryDone;
       expect((await repo.sendOperationRepository.getById('ordinary-send'))?.state).toBe(
@@ -1244,7 +1213,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     }
   });
 
-  it.each(['dispose'] as const)('allows a Send completion listener to call %s', async (stop) => {
+  it('allows a Send completion listener to dispose the session', async () => {
     await openSession({
       watchers: { proofStateWatcher: { watchExistingInflightOnStart: false } },
     });
@@ -1261,15 +1230,14 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       },
     ]);
     const operation = await coco.ops.send.prepare({ mintUrl, amount: 1 });
-    const completed = new Promise<void>((resolve) => {
-      coco.on('send:finalized', async () => {
-        await coco[stop]();
-        resolve();
-      });
+    const stopped = deferred();
+    coco.once('send:finalized', () => {
+      stopped.resolve(coco.dispose());
+      return stopped.promise;
     });
 
     await coco.ops.send.execute(operation.id);
-    await completed;
+    await stopped.promise;
 
     expect((await coco.ops.send.get(operation.id))?.state).toBe('finalized');
     expect(requests).toEqual(['/v1/checkstate']);

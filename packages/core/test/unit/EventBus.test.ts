@@ -63,7 +63,7 @@ describe('EventBus', () => {
     expect(delivered.mock.calls).toEqual([['inner']]);
   });
 
-  it('applies unsubscribe, off and new registrations to the next snapshot', () => {
+  it('deduplicates listeners and applies subscription changes to the next snapshot', () => {
     const bus = new EventBus<Events>();
     const calls: string[] = [];
     const second = () => {
@@ -78,6 +78,7 @@ describe('EventBus', () => {
       bus.off('message', second);
       bus.on('message', third);
     });
+    bus.on('message', second);
     bus.on('message', second);
 
     bus.emit('message', 'first snapshot');

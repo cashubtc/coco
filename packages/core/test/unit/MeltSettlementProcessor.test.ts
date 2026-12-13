@@ -4,11 +4,7 @@ import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import type { MeltQuote } from '../../models/MeltQuote.ts';
-import type {
-  FinalizedMeltOperation,
-  PendingMeltOperation,
-  RolledBackMeltOperation,
-} from '../../operations/melt/MeltOperation.ts';
+import type { PendingMeltOperation } from '../../operations/melt/MeltOperation.ts';
 import type { MeltOperationService } from '../../operations/melt/MeltOperationService.ts';
 import { MeltQuoteWatcherService } from '../../services/watchers/MeltQuoteWatcherService.ts';
 import { MeltSettlementProcessor } from '../../services/watchers/MeltSettlementProcessor.ts';
@@ -65,16 +61,6 @@ describe('MeltSettlementProcessor', () => {
     createdAt: Date.now(),
     updatedAt: Date.now(),
     ...overrides,
-  });
-
-  const makeFinalizedOperation = (): FinalizedMeltOperation => ({
-    ...makePendingOperation(),
-    state: 'finalized',
-  });
-
-  const makeRolledBackOperation = (): RolledBackMeltOperation => ({
-    ...makePendingOperation(),
-    state: 'rolled_back',
   });
 
   const emitPending = (operation = makePendingOperation()) =>
@@ -222,49 +208,23 @@ describe('MeltSettlementProcessor', () => {
     expect(advancePendingOperation).not.toHaveBeenCalled();
   });
 
-  it('collapses in-flight duplicate checks into one follow-up for the same operation', async () => {
+  it('drains one follow-up for repeated notifications before removing interest on stop', async () => {
     await processor.start();
-    await registerPendingAndClearInitialCheck();
-
     const check = Promise.withResolvers<'stay_pending'>();
     advancePendingOperation.mockReturnValueOnce(check.promise);
-    await waitForCheck(emitQuoteUpdated);
+    await waitForCheck(emitPending);
     emitQuoteUpdated();
     emitQuoteUpdated();
-
-    expect(advancePendingOperation).toHaveBeenCalledTimes(1);
-
-    check.resolve('stay_pending');
-    await processor.stop();
-    expect(advancePendingOperation).toHaveBeenCalledTimes(2);
-  });
-
-  it('reattempts watcher registration for duplicate pending interest without concurrent checks', async () => {
-    await processor.start();
-    await registerPendingAndClearInitialCheck();
-    registerOperationInterest.mockClear();
-
-    const check = Promise.withResolvers<'stay_pending'>();
-    advancePendingOperation.mockReturnValueOnce(check.promise);
-    await waitForCheck(emitQuoteUpdated);
-
-    expect(advancePendingOperation).toHaveBeenCalledTimes(1);
-
     emitPending();
-
-    expect(registerOperationInterest).toHaveBeenCalledTimes(1);
-    expect(registerOperationInterest).toHaveBeenCalledWith({
-      operationId: 'melt-op-1',
-      mintUrl,
-      method: 'bolt11',
-      quoteId,
-    });
+    expect(registerOperationInterest).toHaveBeenCalledTimes(2);
     expect(advancePendingOperation).toHaveBeenCalledTimes(1);
 
+    const stopped = processor.stop();
+    expect(removeOperationInterest).not.toHaveBeenCalled();
     check.resolve('stay_pending');
-    await processor.stop();
-
+    await stopped;
     expect(advancePendingOperation).toHaveBeenCalledTimes(2);
+    expect(removeOperationInterest).toHaveBeenCalledWith('melt-op-1');
   });
 
   it('logs processor failures without retrying until a future notification arrives', async () => {
@@ -292,37 +252,26 @@ describe('MeltSettlementProcessor', () => {
     expect(advancePendingOperation).toHaveBeenCalledTimes(2);
   });
 
-  it('removes operation interest when an operation finalizes', async () => {
-    await processor.start();
-    await registerPendingAndClearInitialCheck();
+  it.each(['finalized', 'rolled_back'] as const)(
+    'removes interest when an operation is %s',
+    async (state) => {
+      await processor.start();
+      const operation = makePendingOperation();
+      await registerPendingAndClearInitialCheck(operation);
 
-    bus.emit('melt-op:finalized', {
-      mintUrl,
-      operationId: 'melt-op-1',
-      operation: makeFinalizedOperation(),
-    });
-    emitQuoteUpdated();
-    await processor.stop();
+      const identity = { mintUrl, operationId: operation.id };
+      if (state === 'finalized') {
+        bus.emit('melt-op:finalized', { ...identity, operation: { ...operation, state } });
+      } else {
+        bus.emit('melt-op:rolled-back', { ...identity, operation: { ...operation, state } });
+      }
+      emitQuoteUpdated();
+      await processor.stop();
 
-    expect(removeOperationInterest).toHaveBeenCalledWith('melt-op-1');
-    expect(advancePendingOperation).not.toHaveBeenCalled();
-  });
-
-  it('removes operation interest when an operation rolls back', async () => {
-    await processor.start();
-    await registerPendingAndClearInitialCheck();
-
-    bus.emit('melt-op:rolled-back', {
-      mintUrl,
-      operationId: 'melt-op-1',
-      operation: makeRolledBackOperation(),
-    });
-    emitQuoteUpdated();
-    await processor.stop();
-
-    expect(removeOperationInterest).toHaveBeenCalledWith('melt-op-1');
-    expect(advancePendingOperation).not.toHaveBeenCalled();
-  });
+      expect(removeOperationInterest).toHaveBeenCalledWith(operation.id);
+      expect(advancePendingOperation).not.toHaveBeenCalled();
+    },
+  );
 
   it('reports running state and removes registered interests on stop', async () => {
     expect(processor.isRunning()).toBe(false);
@@ -342,26 +291,7 @@ describe('MeltSettlementProcessor', () => {
     expect(advancePendingOperation).not.toHaveBeenCalled();
   });
 
-  it('waits for in-flight checks before removing interests on stop', async () => {
-    await processor.start();
-    await registerPendingAndClearInitialCheck();
-
-    const check = Promise.withResolvers<'stay_pending'>();
-    advancePendingOperation.mockReturnValueOnce(check.promise);
-    await waitForCheck(emitQuoteUpdated);
-
-    const stopped = processor.stop();
-
-    expect(removeOperationInterest).not.toHaveBeenCalled();
-
-    check.resolve('stay_pending');
-    await stopped;
-
-    expect(removeOperationInterest).toHaveBeenCalledWith('melt-op-1');
-    expect(processor.isRunning()).toBe(false);
-  });
-
-  it('retries registration after registrar registration fails', async () => {
+  it('checks cached evidence despite failed registration and retries on new interest', async () => {
     const err = new Error('watch unavailable');
     registerOperationInterest.mockImplementationOnce(() => {
       throw err;
@@ -373,6 +303,7 @@ describe('MeltSettlementProcessor', () => {
     expect(registerOperationInterest).toHaveBeenCalledTimes(1);
     expect(removeOperationInterest).not.toHaveBeenCalled();
     expect(advancePendingOperation).toHaveBeenCalledTimes(1);
+    expect(advancePendingOperation).toHaveBeenCalledWith('melt-op-1');
     expect(warn).toHaveBeenCalledWith('Failed to register melt quote operation watch interest', {
       operationId: 'melt-op-1',
       mintUrl,
@@ -390,43 +321,18 @@ describe('MeltSettlementProcessor', () => {
     expect(advancePendingOperation).toHaveBeenCalledWith('melt-op-1');
   });
 
-  it('does not register startup pending operations after stop', async () => {
-    let resolvePendingOperations: ((operations: PendingMeltOperation[]) => void) | undefined;
-    getPendingOperations.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolvePendingOperations = resolve;
-        }),
-    );
-
-    const starting = processor.start();
-    await Promise.resolve();
-
-    await processor.stop();
-
-    resolvePendingOperations?.([makePendingOperation({ id: 'late-startup-pending' })]);
-    await starting;
-
-    expect(registerOperationInterest).not.toHaveBeenCalled();
-    expect(advancePendingOperation).not.toHaveBeenCalled();
-  });
-
-  it('ignores discovery that completes after final stop', async () => {
-    let releaseDiscovery!: (operations: PendingMeltOperation[]) => void;
-    getPendingOperations.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          releaseDiscovery = resolve;
-        }),
-    );
+  it('ignores late startup discovery even if start is called again after final stop', async () => {
+    const discovery = Promise.withResolvers<PendingMeltOperation[]>();
+    getPendingOperations.mockReturnValueOnce(discovery.promise);
     const starting = processor.start();
     await processor.stop();
     await processor.start();
-    releaseDiscovery([makePendingOperation({ id: 'previous-run' })]);
+    discovery.resolve([makePendingOperation()]);
     await starting;
+
+    expect(processor.isRunning()).toBe(false);
     expect(registerOperationInterest).not.toHaveBeenCalled();
     expect(advancePendingOperation).not.toHaveBeenCalled();
-    await processor.stop();
   });
 
   it('normalizes mint URLs before registering watcher interest', async () => {
@@ -443,14 +349,11 @@ describe('MeltSettlementProcessor', () => {
   });
 
   it('advances cached evidence without waiting for watcher-owned setup', async () => {
-    let resolveTrust!: (trusted: boolean) => void;
-    const trust = new Promise<boolean>((resolve) => {
-      resolveTrust = resolve;
-    });
+    const trust = Promise.withResolvers<boolean>();
     const subscribe = mock(async () => ({ subId: 'test', unsubscribe: async () => {} }));
     const watcher = new MeltQuoteWatcherService(
       { subscribe } as unknown as ConstructorParameters<typeof MeltQuoteWatcherService>[0],
-      { isTrustedMint: () => trust } as unknown as ConstructorParameters<
+      { isTrustedMint: () => trust.promise } as unknown as ConstructorParameters<
         typeof MeltQuoteWatcherService
       >[1],
       {} as ConstructorParameters<typeof MeltQuoteWatcherService>[2],
@@ -474,19 +377,9 @@ describe('MeltSettlementProcessor', () => {
     expect(advancePendingOperation).toHaveBeenCalledWith('melt-op-1');
     expect(subscribe).not.toHaveBeenCalled();
     const stopping = processor.stop();
-    resolveTrust(true);
+    trust.resolve(true);
     await stopping;
     expect(subscribe).not.toHaveBeenCalled();
     await watcher.stop();
-  });
-
-  it('evaluates cached evidence even when observation registration fails', async () => {
-    registerOperationInterest.mockImplementationOnce(() => {
-      throw new Error('observation unavailable');
-    });
-    await processor.start();
-    await waitForCheck(emitPending);
-    expect(advancePendingOperation).toHaveBeenCalledWith('melt-op-1');
-    await processor.stop();
   });
 });

@@ -534,26 +534,6 @@ describe('initializeCoco', () => {
       ]);
     });
 
-    it('uses the original listener snapshot when subscriptions change during delivery', async () => {
-      await seedOutputCreatorMint(false);
-      const manager = await createManager({ ...baseConfig, ...disabledRuntime });
-      const original = mock(() => {});
-      const later = mock(() => {});
-      manager.once('mint:trusted', () => {
-        manager.off('mint:trusted', original);
-        manager.on('mint:trusted', later);
-      });
-      manager.on('mint:trusted', original);
-      manager.on('mint:trusted', original);
-
-      await manager.mint.trustMint(mintUrl);
-      expect(original).toHaveBeenCalledTimes(1);
-      expect(later).not.toHaveBeenCalled();
-      await manager.mint.trustMint(secondMintUrl);
-      expect(original).toHaveBeenCalledTimes(1);
-      expect(later).toHaveBeenCalledTimes(1);
-    });
-
     it('delivers once across overlapping mint trust events', async () => {
       await seedOutputCreatorMint(false);
       const delivered = mock(() => {});
