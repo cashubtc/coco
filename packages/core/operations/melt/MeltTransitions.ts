@@ -172,6 +172,7 @@ export const beginMeltExecution = defineTransition<
   await tx.mintMetadata.assertCanMelt(current.mintUrl, current.method, current.unit);
   const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
     current.mintUrl,
+    current.unit,
     getOutputKeysetIds(current.changeOutputData, current.swapOutputData),
   );
   if (inactiveKeysetIds.length > 0) {

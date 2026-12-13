@@ -75,9 +75,9 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Executes or resumes a mint operation and returns its latest persisted state.
    *
-   * A pending standalone Mint whose saved output keyset is confirmed inactive—or whose initial
-   * submission is rejected with a definitive keyset error (NUT-00 12001–12003)—transitions to
-   * `failed`, releasing the quote so a fresh Mint Operation can claim it on an active keyset.
+   * A complete BOLT11 quote uses Restore with the saved outputs. For a claimable quote,
+   * confirmed retirement before submission or an initial NUT-00 12001–12003 rejection lets
+   * a new Mint Operation replace the failed one. An omitted keyset alone leaves the plan pending.
    * Once execution has been submitted ambiguously, recovery retains the exact committed request.
    * Concurrent calls join active local execution, while terminal outcomes are returned as-is.
    */

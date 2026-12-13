@@ -428,6 +428,32 @@ export async function runKeysetRepositoryContract(
       }
     });
 
+    it('retains omitted signing keys for Restore until the mint advertises them again', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const keyset = { ...createDummyKeyset(), active: true, keypairs: { '1': '02aa' } };
+        const keys = repositories.keysetRepository;
+        await keys.addKeyset(keyset);
+        await repositories.withTransaction((scope) =>
+          scope.keysetRepository.updateKeyset({
+            ...keyset,
+            active: false,
+            unlisted: true,
+          }),
+        );
+        const stored = await keys.getKeysetById(keyset.mintUrl, keyset.id);
+        expect(stored?.active).toBe(false);
+        expect(stored?.unlisted).toBe(true);
+        expect(stored?.keypairs['1']).toBe('02aa');
+        const list = await keys.getKeysetsByMintUrl(keyset.mintUrl);
+        expect(list.find((k) => k.id === keyset.id)?.unlisted).toBe(true);
+        await keys.addKeyset(keyset);
+        expect((await keys.getKeysetById(keyset.mintUrl, keyset.id))?.unlisted).toBe(undefined);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('rolls back the full transaction when a keyset write conflicts', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

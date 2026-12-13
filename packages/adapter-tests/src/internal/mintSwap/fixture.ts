@@ -315,6 +315,8 @@ export async function mintSwapFixture(
       },
     }),
     walletService: {
+      getWallet: async (...args) =>
+        (await dependencies.walletService.getWalletWithActiveKeysetId(...args)).wallet,
       getWalletWithActiveKeysetId: async () => {
         assertRemote();
         return {

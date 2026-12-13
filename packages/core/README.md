@@ -429,15 +429,19 @@ automatic claims for it. Enabled watchers finish local setup for the exact quote
 for Mint Swap recovery. Setup failures are logged and the command does not wait for remote
 acknowledgement. Recovery leaves the mint untrusted.
 
-Outside Sweep, Coco never loads a mint's keysets inside an operation. When any mint request fails
-with a keyset rejection (NUT-00 codes 12000–12999), Coco immediately marks that mint's cached
-metadata stale and invalidates its cached Wallet Instance so the next operation refreshes metadata
-regardless of the normal 5-minute TTL. Initial submission also checks saved output keysets before
-marking an operation `executing`: a prepared Send, Receive or Melt with a confirmed-inactive output
-keyset rejects with `OutputKeysetInactiveError` while staying `prepared` and cancellable (one-shot
-`send()` and `receive()` cancel automatically); a standalone Mint with a retired output keyset or
-an initial 12001–12003 rejection transitions to `failed` so a fresh operation can claim the quote on
-an active keyset.
+A keyset rejection (NUT-00 codes 12000–12999) invalidates the mint's cached Wallet Instance.
+The next metadata check refreshes the mint even within the usual five-minute cache lifetime.
+Coco plans new outputs only on advertised active keysets. If the mint omits a keyset, Coco
+retains its keys for Restore and blocks new submissions using it. Omission alone does not
+establish retirement or allow replacement of a saved plan.
+
+When the mint explicitly retires an output keyset, a prepared Send, Receive or Melt rejects
+with `OutputKeysetInactiveError` and stays cancellable. The one-shot `wallet.receive()` helper
+cancels the prepared Receive automatically. A standalone Mint with a claimable quote fails
+on confirmed retirement or an initial 12001–12003 rejection. A replacement can then use fresh
+outputs. Allocated counters remain consumed. An ambiguous submission keeps its exact request,
+and a completed BOLT11 quote uses Restore without another issuance request. A funded Mint Swap
+keeps its pending destination and original outputs if their keyset retires.
 
 ### WalletApi
 

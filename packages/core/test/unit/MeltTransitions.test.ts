@@ -484,6 +484,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         }),
       } satisfies Pick<MintService, 'isTrustedMint' | 'refreshAndCommitIfStale'>;
       const walletService = {
+        getWallet: async () => ({}) as Wallet,
         getWalletWithActiveKeysetId: async () => ({
           wallet: {} as Wallet,
           keysetId,
@@ -491,7 +492,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
           keys: { id: keysetId, unit: 'sat', keys: testMintKeypairs },
           unit: 'sat',
         }),
-      } satisfies Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+      } satisfies Pick<WalletService, 'getWalletWithActiveKeysetId' | 'getWallet'>;
       const response = {
         quote: quoteId,
         request,
@@ -1274,6 +1275,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         }),
       },
       walletService: {
+        getWallet: async () => ({}) as Wallet,
         getWalletWithActiveKeysetId: async () => ({
           wallet: {} as any,
           keysetId: activeKeys.id,

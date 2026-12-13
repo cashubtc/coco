@@ -190,15 +190,15 @@ import {
   ProofValidationError,
 } from '@cashu/coco-core';
 
-const prepared = await coco.ops.send.prepare({ mintUrl, amount });
 try {
+  const prepared = await coco.ops.send.prepare({ mintUrl, amount });
   const { token } = await coco.ops.send.execute(prepared.id);
 } catch (error) {
   if (error instanceof OutputKeysetInactiveError) {
     // The mint retired the keyset the outputs were planned on. Nothing was sent and the
     // operation remains prepared, so cancel it and prepare again.
-    await coco.ops.send.cancel(prepared.id);
-    console.error('Send cancelled; prepare it again');
+    await coco.ops.send.cancel(error.operationId);
+    console.error('Send cancelled. Prepare it again.');
   } else if (error instanceof UnknownMintError) {
     console.error('Mint is not trusted');
   } else if (error instanceof ProofValidationError) {

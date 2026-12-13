@@ -133,3 +133,18 @@ export function createMintOperation<M extends MintMethod>(
     updatedAt: now,
   };
 }
+
+/** Only the first submission can establish non-issuance from these NUT-00 codes (ADR-0018). */
+export function isDefinitiveKeysetRejection(code: string | undefined): boolean {
+  return code === '12001' || code === '12002' || code === '12003';
+}
+
+/** Keep other terminal failures, including invalid quote identity, out of replacement claims. */
+export function canReplaceMint(operation: MintOperation): boolean {
+  const failure = operation.terminalFailure;
+  return (
+    operation.state === 'failed' &&
+    failure?.retryable === true &&
+    (failure.code === 'output_keyset_inactive' || isDefinitiveKeysetRejection(failure.code))
+  );
+}

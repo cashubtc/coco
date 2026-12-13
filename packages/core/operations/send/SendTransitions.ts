@@ -225,6 +225,7 @@ export const beginSendExecution = defineTransition<
   }
   const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
     current.mintUrl,
+    current.unit,
     getOutputKeysetIds(current.outputData),
   );
   if (inactiveKeysetIds.length > 0) {

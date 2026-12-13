@@ -16,43 +16,31 @@ export function getOutputKeysetIds(
   return [...ids];
 }
 
-/**
- * The output keyset IDs that `keysets` explicitly mark inactive (`active === false`).
- * Missing keysets are not reported: absent metadata is not evidence of retirement.
- */
-export function findInactiveKeysetIds(
-  keysets: readonly Pick<Keyset, 'id' | 'active'>[],
-  keysetIds: readonly string[],
-): string[] {
-  const inactive: string[] = [];
-  for (const id of new Set(keysetIds)) {
-    const match = keysets.find((keyset) => keyset.id === id);
-    if (match && match.active === false) inactive.push(id);
-  }
-  return inactive;
-}
-
-/**
- * Check new outputs against stored mint keysets before authorizing submission.
- * KeyChain checks unit normalization, keyset version, and verified keys; new outputs also require
- * an active hex keyset ID.
- */
-export function assertActiveOutputKeysets(
+/** Return confirmed retirements. Missing, omitted or incompatible keys cannot authorize
+ * new outputs, but are not evidence that a saved plan can be replaced. */
+export function checkOutputKeysets(
   mintUrl: string,
   keysets: readonly Keyset[],
   unit: string,
-  ...plans: readonly (SerializedOutputData | undefined)[]
-): void {
-  const keysetIds = getOutputKeysetIds(...plans);
-  if (keysetIds.length === 0) return;
+  keysetIds: readonly string[],
+): string[] {
+  if (keysetIds.length === 0) return [];
+  const inactive: string[] = [];
+  for (const id of keysetIds) {
+    const keyset = keysets.find((entry) => entry.id === id);
+    if (!keyset || keyset.unlisted)
+      throw new ProofValidationError(`Output keyset ${id} is unavailable`);
+    if (!keyset.active) inactive.push(id);
+  }
+  if (inactive.length) return inactive;
   const keyChain = createKeyChain(mintUrl, normalizeKeysetUnit(unit), keysets);
   for (const id of keysetIds) {
-    if (!id) throw new ProofValidationError('Missing output keyset ID');
     const keyset = keyChain.getKeyset(id);
     if (!keyset.hasHexId || !keyset.isActive) {
       throw new ProofValidationError(`Keyset ${id} cannot issue new outputs`);
     }
   }
+  return [];
 }
 
 /**
@@ -69,11 +57,10 @@ export function assertSubmittableOutputKeysets(
   ...plans: readonly (SerializedOutputData | undefined)[]
 ): void {
   const keysetIds = getOutputKeysetIds(...plans);
-  const inactiveKeysetIds = findInactiveKeysetIds(keysets, keysetIds);
+  const inactiveKeysetIds = checkOutputKeysets(mintUrl, keysets, unit, keysetIds);
   if (inactiveKeysetIds.length > 0) {
     throw new OutputKeysetInactiveError(operationType, operationId, mintUrl, inactiveKeysetIds);
   }
-  assertActiveOutputKeysets(mintUrl, keysets, unit, ...plans);
 }
 
 /**

@@ -1654,6 +1654,10 @@ const MIGRATIONS: readonly Migration[] = [
     id: '046_keyset_final_expiry',
     sql: `ALTER TABLE coco_cashu_keysets ADD COLUMN finalExpiry INTEGER`,
   },
+  {
+    id: '047_keyset_unlisted',
+    sql: `ALTER TABLE coco_cashu_keysets ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0`,
+  },
 ];
 
 // Export for testing

@@ -31,8 +31,6 @@ export interface MintRequestProviderOptions {
     refillPerMinute: number;
     bypassPathPrefixes: string[];
   }>;
-  /** Called synchronously when any mint request fails with a NUT-00 12000–12999 keyset error. */
-  onKeysetRejection?: KeysetRejectionHandler;
   logger?: Logger;
 }
 
@@ -47,7 +45,7 @@ export class MintRequestProvider {
   private readonly limiters = new Map<string, RequestRateLimiter>();
   private keysetRejectionHandler?: KeysetRejectionHandler;
   private readonly options: Required<
-    Omit<MintRequestProviderOptions, 'configForMint' | 'logger' | 'disabled' | 'onKeysetRejection'>
+    Omit<MintRequestProviderOptions, 'configForMint' | 'logger' | 'disabled'>
   > & {
     configForMint?: MintRequestProviderOptions['configForMint'];
     disabled: boolean;
@@ -55,7 +53,6 @@ export class MintRequestProvider {
   };
 
   constructor(options?: MintRequestProviderOptions) {
-    this.keysetRejectionHandler = options?.onKeysetRejection;
     this.options = {
       capacity: options?.capacity ?? 20,
       refillPerMinute: options?.refillPerMinute ?? 20,

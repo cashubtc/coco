@@ -8,6 +8,9 @@ export interface Keyset {
   unit: string;
   keypairs: KeysetKeypairs;
   active: boolean;
+  /** A formerly active keyset omitted from the latest verified list. Retain its keys for
+   * Restore and exclude it from issuance without asserting that the mint retired it. */
+  unlisted?: true;
   feePpk: number;
   /** NUT-02 final expiry in Unix seconds, committed to by V2 keyset IDs. */
   finalExpiry?: number;

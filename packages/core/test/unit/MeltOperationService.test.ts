@@ -173,7 +173,11 @@ describe('MeltOperationService coordinator', () => {
         recordMeltQuoteObservation: mock(async (value: any) => value),
       },
       mintService: { refreshAndCommitIfStale: mock(async () => ({ keysets: [] })) },
-      walletService: { getWalletWithActiveKeysetId: mock(async () => ({ wallet: {} })) },
+      walletService: {
+        getWalletWithActiveKeysetId: mock(async () => ({ wallet: {} })),
+        getWallet: async () =>
+          (await dependencies.walletService.getWalletWithActiveKeysetId()).wallet,
+      },
       mintAdapter: {},
       eventBus: bus,
     };

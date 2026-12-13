@@ -923,6 +923,29 @@ describe('QuoteLifecycle mint quote polling', () => {
     },
   );
 
+  it('clears polling downgrade on a committed forced refresh within the same second', async () => {
+    await persistBolt11Quote('quote-a');
+    await persistBolt11Quote('quote-b');
+    (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockRejectedValueOnce(
+      new HttpResponseError('not implemented', 405),
+    );
+    await quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+      { mintUrl, quoteId: 'quote-a' },
+      { mintUrl, quoteId: 'quote-b' },
+    ]);
+    expect(await quoteLifecycle.getMintQuotePollingLimit(mintUrl, 'bolt11')).toBe(1);
+    const mint = await mintRepository.getMintByUrl(mintUrl);
+    mintAdapter.fetchMintMetadata = mock(async () => ({
+      mintUrl,
+      mintInfo: mint.mintInfo,
+      keysets: [],
+      observedAt: mint.updatedAt,
+    }));
+    mintService.markMetadataStale(mintUrl);
+    await mintService.refreshAndCommitIfStale(mintUrl);
+    expect(await quoteLifecycle.getMintQuotePollingLimit(mintUrl, 'bolt11')).toBe(100);
+  });
+
   it('does not carry downgrade state into a new Coco Session', async () => {
     await persistBolt11Quote('quote-a');
     await persistBolt11Quote('quote-b');

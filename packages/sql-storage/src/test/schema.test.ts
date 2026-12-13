@@ -61,6 +61,7 @@ const EXPECTED_MIGRATION_IDS = [
   '044_receive_operation_revision',
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
+  '047_keyset_unlisted',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {

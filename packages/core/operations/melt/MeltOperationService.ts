@@ -22,7 +22,6 @@ import type {
 } from './MeltMethodHandler';
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
-import type { DeferPublication } from '../../events/DeferredPublication.ts';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
@@ -78,7 +77,7 @@ export interface MeltOperationServiceDependencies {
   loadSeed: () => Promise<Uint8Array>;
   quoteLifecycle: MeltQuoteLifecycle;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId' | 'getWallet'>;
   mintAdapter: MintAdapter;
   eventBus: EventBus<CoreEvents>;
   logger?: Logger;
@@ -179,10 +178,9 @@ export class MeltOperationService {
     operationId: string,
     options: { feeIndex?: number },
   ): Promise<PreparedMeltOperation> {
-    // Refresh metadata outside the mint lock so mint:updated listeners never deadlock on it.
-    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
     const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
     try {
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
       const activeKeys = createKeyChain(quote.mintUrl, quote.unit, metadata.keysets)
         .getCheapestKeyset()
         .toMintKeys();
@@ -246,8 +244,6 @@ export class MeltOperationService {
     operationId: string,
   ): Promise<PendingMeltOperation | FinalizedMeltOperation> {
     const releaseLock = await this.operationIdLock.acquire(operationId);
-    const metadataPublications: Array<() => Promise<void>> = [];
-    const deferMetadata: DeferPublication = (publish) => metadataPublications.push(publish);
     try {
       const current = await this.dependencies.meltOperationQueries.getById(operationId);
       if (!current || current.state !== 'prepared') {
@@ -255,10 +251,7 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(
-        current.mintUrl,
-        deferMetadata,
-      );
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
       assertSubmittableOutputKeysets(
         'melt',
         operationId,
@@ -289,7 +282,6 @@ export class MeltOperationService {
         const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
           executing.mintUrl,
           executing.unit,
-          deferMetadata,
         );
         if (executing.needsSwap) {
           const swapped = await handler.swap({
@@ -324,7 +316,6 @@ export class MeltOperationService {
       }
     } finally {
       releaseLock();
-      for (const publish of metadataPublications) await publish();
     }
   }
 
@@ -770,7 +761,7 @@ export class MeltOperationService {
       operation.mintUrl,
       operation.inputProofSecrets,
     );
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
     );

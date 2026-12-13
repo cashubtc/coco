@@ -1186,14 +1186,16 @@ describe('SendOperationService', () => {
 
   it('cancels the prepared operation and releases proofs when one-shot send() hits OutputKeysetInactiveError', async () => {
     await proofRepo.saveProofs(mintUrl, [makeProof('one-shot-input', 100)]);
-    eventBus.once('send:prepared', async () => {
-      const stored = (await repositories.keysetRepository.getKeysetById(mintUrl, keysetId))!;
-      await repositories.keysetRepository.updateKeyset({ ...stored, active: false });
+    const stored = (await repositories.keysetRepository.getKeysetById(mintUrl, keysetId))!;
+    const retirement = Promise.withResolvers<void>();
+    eventBus.once('send:prepared', () => {
+      retirement.resolve(repositories.keysetRepository.updateKeyset({ ...stored, active: false }));
     });
 
     await expect(
       service.send(mintUrl, { amount: Amount.from(30), unit: 'sat' }),
     ).rejects.toBeInstanceOf(OutputKeysetInactiveError);
+    await retirement.promise;
 
     expect(await sendOpRepo.getByState('prepared')).toEqual([]);
     expect((await sendOpRepo.getByState('rolled_back')).length).toBe(1);

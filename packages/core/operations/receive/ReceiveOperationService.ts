@@ -204,10 +204,7 @@ export class ReceiveOperationService {
           `Cannot execute operation in state '${current.state}'. Expected 'prepared'.`,
         );
       // Metadata loading can fail without turning a never-submitted operation into executing.
-      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(
-        current.mintUrl,
-        (publish) => publications.push(publish),
-      );
+      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(current.mintUrl);
       assertSubmittableOutputKeysets(
         'receive',
         id,

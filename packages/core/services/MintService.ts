@@ -1,10 +1,4 @@
-import {
-  Amount,
-  Keyset as CashuKeyset,
-  isBlsKeyset,
-  type AmountLike,
-  type Keys,
-} from '@cashu/cashu-ts';
+import { Amount, type AmountLike } from '@cashu/cashu-ts';
 import {
   MINT_REFRESH_TTL_S,
   type MintMetadata,
@@ -13,13 +7,7 @@ import {
 import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
 import { MintScopedLock } from '../operations/MintScopedLock.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
-import {
-  KeysetSyncError,
-  KeysetVerificationError,
-  MintFetchError,
-  ProofValidationError,
-  UnknownMintError,
-} from '../models/Error';
+import { ProofValidationError, UnknownMintError } from '../models/Error';
 import type { Mint } from '../models/Mint';
 import type { Keyset } from '../models/Keyset';
 import type { MintAdapter } from '../infra/MintAdapter';
@@ -30,11 +18,6 @@ import type { MintInfo } from '../types';
 import type { Logger } from '../logging/Logger.ts';
 import { normalizeMintUrl } from '../utils';
 import { DEFAULT_UNIT, normalizeUnit, normalizeUnitAmount, type UnitAmount } from '../amounts.ts';
-
-function excludeBlsKeysets<T extends { id: string }>(keysets: T[]): T[] {
-  // TODO: Admit BLS keysets after every proof-state lookup uses curve-aware Y derivation.
-  return keysets.filter((keyset) => !isBlsKeyset(keyset.id));
-}
 
 function supportsNut29MintQuoteCheckFromInfo(mintInfo: MintInfo, method: string): boolean {
   const nuts = mintInfo.nuts as unknown;
@@ -144,6 +127,8 @@ export interface MintMetadataRefreshDependencies {
   transactionRunner: CoreTransactionRunner;
 }
 
+type MetadataChangeListener = (mintUrl: string, committed?: MintMetadata) => void;
+
 export class MintService {
   private readonly trustChanges = new MintScopedLock();
   private readonly revocations = new Map<string, Promise<void>>();
@@ -154,7 +139,8 @@ export class MintService {
   private readonly logger?: Logger;
   private readonly staleGeneration = new Map<string, number>();
   private nextStaleToken = 0;
-  private readonly metadataChangeListeners = new Set<(mintUrl: string) => void>();
+  private readonly metadataCommits = new MintScopedLock();
+  private readonly metadataChangeListeners = new Set<MetadataChangeListener>();
 
   constructor(
     mintRepo: MintRepository,
@@ -198,39 +184,14 @@ export class MintService {
       return this.ensureUpdatedMint(mintUrl);
     }
 
-    const now = Math.floor(Date.now() / 1000);
-    const newMint: Mint = {
-      mintUrl,
-      name: mintUrl,
-      mintInfo: {} as MintInfo,
-      trusted,
-      createdAt: now,
-      updatedAt: 0,
-    };
-    // Do not persist before successful sync; updateMint will persist on success
-    const added = await this.updateMint(newMint);
+    const added = await this.refreshMetadata(mintUrl, { kind: 'add', trusted });
     this.eventBus?.emit('mint:added', added);
     this.logger?.info('Mint added', { mintUrl, trusted });
     return added;
   }
 
-  async updateMintData(mintUrl: string): Promise<{ mint: Mint; keysets: Keyset[] }> {
-    mintUrl = normalizeMintUrl(mintUrl);
-    const mint = await this.mintRepo.getMintByUrl(mintUrl).catch(() => null);
-    if (!mint) {
-      // Mint doesn't exist, create it as untrusted
-      const now = Math.floor(Date.now() / 1000);
-      const newMint: Mint = {
-        mintUrl,
-        name: mintUrl,
-        mintInfo: {} as MintInfo,
-        trusted: false,
-        createdAt: now,
-        updatedAt: 0,
-      };
-      return this.updateMint(newMint);
-    }
-    return this.updateMint(mint);
+  async updateMintData(mintUrl: string): Promise<MintMetadata> {
+    return this.refreshMetadata(normalizeMintUrl(mintUrl), { kind: 'explicit' });
   }
 
   async isTrustedMint(mintUrl: string): Promise<boolean> {
@@ -242,7 +203,7 @@ export class MintService {
    * mint is committed or marked stale—always before `mint:metadata-refreshed` / `mint:updated`
    * listeners run, so derived caches (such as `WalletService`) stay coherent with storage.
    */
-  onMetadataChanged(listener: (mintUrl: string) => void): () => void {
+  onMetadataChanged(listener: MetadataChangeListener): () => void {
     this.metadataChangeListeners.add(listener);
     return () => {
       this.metadataChangeListeners.delete(listener);
@@ -260,9 +221,9 @@ export class MintService {
     this.notifyMetadataChanged(mintUrl);
   }
 
-  private notifyMetadataChanged(mintUrl: string): void {
+  private notifyMetadataChanged(mintUrl: string, committed?: MintMetadata): void {
     for (const listener of this.metadataChangeListeners) {
-      listener(mintUrl);
+      listener(mintUrl, committed);
     }
   }
 
@@ -275,30 +236,52 @@ export class MintService {
    * Call only outside a Wallet transaction; runtime nesting rejection is not yet universal.
    */
   async refreshAndCommitIfStale(mintUrl: string, defer?: DeferPublication): Promise<MintMetadata> {
-    mintUrl = normalizeMintUrl(mintUrl);
+    return this.refreshMetadata(normalizeMintUrl(mintUrl), { kind: 'if-stale', defer });
+  }
+
+  private async refreshMetadata(
+    mintUrl: string,
+    request:
+      | { kind: 'add'; trusted: boolean }
+      | { kind: 'explicit' }
+      | { kind: 'if-stale'; defer?: DeferPublication },
+  ): Promise<MintMetadata> {
     const cached = await this.metadata.queries.getMetadata(mintUrl);
+    if (request.kind === 'explicit') this.markMetadataStale(mintUrl);
     const staleToken = this.staleGeneration.get(mintUrl);
     if (
+      request.kind === 'if-stale' &&
       staleToken === undefined &&
       cached &&
       cached.mint.updatedAt >= Math.floor(Date.now() / 1000) - MINT_REFRESH_TTL_S
     )
       return cached;
+
     const observation = await this.mintAdapter.fetchMintMetadata(mintUrl, cached?.keysets ?? []);
-    const result = await this.metadata.transactionRunner.run((tx) =>
-      tx.mintMetadata.applyObservation(observation, {
-        force: staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken,
-      }),
-    );
-    if (staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken) {
-      this.staleGeneration.delete(mintUrl);
+    // Fetches may overlap. Serialize only the decision to accept a timestamp tie and the
+    // corresponding commit, so retries use fixed inputs and a delayed response cannot win a tie.
+    const release = await this.metadataCommits.acquire(mintUrl);
+    let result;
+    try {
+      const force = staleToken !== undefined && this.staleGeneration.get(mintUrl) === staleToken;
+      const trustNewMint = request.kind === 'add' && request.trusted;
+      result = await this.metadata.transactionRunner.run((tx) =>
+        tx.mintMetadata.applyObservation(observation, { force, trustNewMint }),
+      );
+      if (force && this.staleGeneration.get(mintUrl) === staleToken)
+        this.staleGeneration.delete(mintUrl);
+      if (result.applied) this.notifyMetadataChanged(mintUrl, result.metadata);
+    } finally {
+      release();
     }
     if (result.applied) {
-      this.notifyMetadataChanged(mintUrl);
-      publishOrDefer(() => {
-        this.eventBus?.emit('mint:metadata-refreshed', { mintUrl });
-        this.eventBus?.emit('mint:updated', result.metadata);
-      }, defer);
+      publishOrDefer(
+        () => {
+          this.eventBus?.emit('mint:metadata-refreshed', { mintUrl });
+          if (request.kind === 'if-stale') this.eventBus?.emit('mint:updated', result.metadata);
+        },
+        request.kind === 'if-stale' ? request.defer : undefined,
+      );
     }
     return result.metadata;
   }
@@ -701,82 +684,5 @@ export class MintService {
 
   private parseOptionalAmount(amount: AmountLike | null | undefined): Amount | null {
     return amount === undefined || amount === null ? null : Amount.from(amount);
-  }
-
-  private async updateMint(mint: Mint): Promise<{ mint: Mint; keysets: Keyset[] }> {
-    const staleToken = this.staleGeneration.get(mint.mintUrl);
-    let mintInfo;
-    try {
-      this.logger?.debug('Fetching mint info', { mintUrl: mint.mintUrl });
-      mintInfo = await this.mintAdapter.fetchMintInfo(mint.mintUrl);
-    } catch (err) {
-      this.logger?.error('Failed to fetch mint info', { mintUrl: mint.mintUrl, err });
-      throw new MintFetchError(mint.mintUrl, undefined, err);
-    }
-
-    let keysets;
-    try {
-      this.logger?.debug('Fetching keysets', { mintUrl: mint.mintUrl });
-      ({ keysets } = await this.mintAdapter.fetchKeysets(mint.mintUrl));
-      keysets = excludeBlsKeysets(keysets);
-    } catch (err) {
-      this.logger?.error('Failed to fetch keysets', { mintUrl: mint.mintUrl, err });
-      throw new MintFetchError(mint.mintUrl, 'Failed to fetch keysets', err);
-    }
-    await Promise.all(
-      keysets.map(async (ks) => {
-        const existingKeyset = await this.keysetRepo.getKeysetById(mint.mintUrl, ks.id);
-        try {
-          // A v2 keyset id commits to its keys and advertised metadata. Reuse cached keys only
-          // while they still derive the current entry; otherwise fetch and verify the complete
-          // keyset before allowing its unit or fee metadata to change.
-          const keypairs =
-            existingKeyset &&
-            CashuKeyset.verifyKeysetId({ ...ks, keys: existingKeyset.keypairs as Keys })
-              ? existingKeyset.keypairs
-              : await this.mintAdapter.fetchKeysForId(mint.mintUrl, ks);
-          return this.keysetRepo.addKeyset({
-            mintUrl: mint.mintUrl,
-            id: ks.id,
-            unit: ks.unit,
-            keypairs,
-            active: ks.active,
-            feePpk: ks.input_fee_ppk || 0,
-            finalExpiry: ks.final_expiry,
-          });
-        } catch (err) {
-          // Refusing one keyset's keys must not cost the Wallet the keysets that did verify.
-          if (err instanceof KeysetVerificationError) {
-            this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
-              mintUrl: mint.mintUrl,
-              keysetId: ks.id,
-              err,
-            });
-            return;
-          }
-          this.logger?.error('Failed to sync keyset', {
-            mintUrl: mint.mintUrl,
-            keysetId: ks.id,
-            err,
-          });
-          if (err instanceof KeysetSyncError) throw err;
-          throw new KeysetSyncError(mint.mintUrl, ks.id, undefined, err);
-        }
-      }),
-    );
-
-    // Persist mint updates only after successful fetch and keyset sync
-    mint.mintInfo = mintInfo;
-    mint.updatedAt = Math.floor(Date.now() / 1000);
-    await this.mintRepo.addOrUpdateMint(mint);
-    if (staleToken !== undefined && this.staleGeneration.get(mint.mintUrl) === staleToken) {
-      this.staleGeneration.delete(mint.mintUrl);
-    }
-    this.notifyMetadataChanged(mint.mintUrl);
-    this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
-
-    const repoKeysets = excludeBlsKeysets(await this.keysetRepo.getKeysetsByMintUrl(mint.mintUrl));
-    this.logger?.info('Mint updated', { mintUrl: mint.mintUrl, keysets: repoKeysets.length });
-    return { mint, keysets: repoKeysets };
   }
 }

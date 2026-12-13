@@ -132,6 +132,7 @@ export interface KeysetRow {
   unit?: string;
   keypairs: string; // JSON string
   active: number; // 0/1
+  unlisted?: boolean;
   feePpk: number;
   finalExpiry?: number;
   updatedAt: number;

@@ -268,6 +268,57 @@ describe.each(['memory', 'sqlite'] as const)(
       }
     }
 
+    it('does not repopulate the wallet cache from a read overtaken by a committed refresh', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      await repositories.mintRepository.addNewMint({ ...original, updatedAt: now });
+      await repositories.keysetRepository.addKeyset(keyset);
+      const provider = new MintRequestProvider();
+      provider.getRequestFn =
+        () =>
+        async <T>({ endpoint }: { endpoint: string }): Promise<T> => {
+          if (endpoint.endsWith('/v1/info')) return testMintInfo as T;
+          if (endpoint.endsWith('/v1/keysets')) {
+            return {
+              keysets: [{ id: keyset.id, unit: keyset.unit, active: false, input_fee_ppk: 0 }],
+            } as T;
+          }
+          throw new Error(`Unexpected endpoint: ${endpoint}`);
+        };
+      const captured = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      let delayFirstRead = true;
+      const queries = new StoredMintQueries(repositories.mintRepository, {
+        async getKeysetsByMintUrl(url) {
+          const snapshot = await repositories.keysetRepository.getKeysetsByMintUrl(url);
+          if (delayFirstRead) {
+            delayFirstRead = false;
+            captured.resolve();
+            await resume.promise;
+          }
+          return snapshot;
+        },
+      });
+      const service = new MintService(
+        repositories.mintRepository,
+        repositories.keysetRepository,
+        new MintAdapter(provider),
+        { queries, transactionRunner: new RepositoryCoreTransactionRunner(repositories) },
+      );
+      const wallets = new WalletService(
+        service,
+        new SeedService(async () => new Uint8Array(64).fill(1)),
+        provider,
+      );
+      const older = wallets.getWallet(mintUrl, 'sat');
+      await captured.promise;
+      service.markMetadataStale(mintUrl);
+      const newer = await wallets.getWallet(mintUrl, 'sat');
+      expect(newer.keyChain.getKeyset(keyset.id).isActive).toBe(false);
+      resume.resolve();
+      await older;
+      expect(await wallets.getWallet(mintUrl, 'sat')).toBe(newer);
+    });
+
     it('returns missing or stale stored metadata without opening a transaction or refreshing it', async () => {
       const queries = new StoredMintQueries(
         repositories.mintRepository,
@@ -293,6 +344,36 @@ describe.each(['memory', 'sqlite'] as const)(
       expect(result.metadata.mint.trusted).toBe(false);
       expect(result.metadata.mint.mintInfo.name).toBe('Refreshed');
       expect(result.metadata.keysets[0]?.active).toBe(false);
+    });
+
+    it('keeps historical keys across reloads without treating omission as retirement', async () => {
+      await repositories.mintRepository.addNewMint(original);
+      await repositories.keysetRepository.addKeyset(keyset);
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      await runner.run((tx) => tx.mintMetadata.applyObservation({ ...observation, keysets: [] }));
+      const queries = new StoredMintQueries(
+        repositories.mintRepository,
+        repositories.keysetRepository,
+      );
+      const stored = await queries.getMetadata(mintUrl);
+      expect(stored?.keysets[0]).toMatchObject({
+        active: false,
+        unlisted: true,
+        keypairs: testMintKeypairs,
+      });
+      await expect(
+        runner.run((tx) => tx.mintMetadata.findInactiveKeysets(mintUrl, 'sat', [keyset.id])),
+      ).rejects.toThrow('unavailable');
+      await runner.run((tx) =>
+        tx.mintMetadata.applyObservation({ ...observation, observedAt: 21 }),
+      );
+      expect(
+        await runner.run((tx) => tx.mintMetadata.findInactiveKeysets(mintUrl, 'sat', [keyset.id])),
+      ).toEqual([keyset.id]);
+      await runner.run((tx) =>
+        tx.mintMetadata.applyObservation({ ...observation, observedAt: 22, keysets: [keyset] }),
+      );
+      expect((await queries.getMetadata(mintUrl))?.keysets[0]?.active).toBe(true);
     });
 
     it('ignores observations older than the committed mint snapshot', async () => {

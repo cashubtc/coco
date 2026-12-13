@@ -1,6 +1,7 @@
 import { describe, expect, it, mock } from 'bun:test';
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
+import { RepositoryTransactionConflictError } from '../../repositories/RepositoryTransactionError.ts';
 import type { RepositoryTransactionScope } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -187,6 +188,48 @@ describe('MintService.refreshAndCommitIfStale', () => {
     expect((await repositories.keysetRepository.getKeysetById(mintUrl, keyset.id))?.active).toBe(
       false,
     );
+  });
+
+  it('retries the same forced observation and preserves a rejection received between attempts', async () => {
+    const { repositories, remote, events } = await environment();
+    const observedAt = Math.floor(Date.now() / 1000);
+    const mint = await repositories.mintRepository.getMintByUrl(mintUrl);
+    await repositories.mintRepository.updateMint({ ...mint, updatedAt: observedAt });
+    const first = Promise.withResolvers<void>();
+    const retry = Promise.withResolvers<void>();
+    let attempts = 0;
+    const controlled = overrideTransactions(repositories, async (work) => {
+      if (++attempts === 2) {
+        first.resolve();
+        await retry.promise;
+      }
+      return repositories.withTransaction(async (scope) => {
+        const result = await work(scope);
+        if (attempts === 1) throw new RepositoryTransactionConflictError('retry');
+        return result;
+      });
+    });
+    const service = createMintServiceForMetadata(controlled, remote, events);
+    const refreshed = mock(() => {});
+    events.on('mint:metadata-refreshed', refreshed);
+    remote.fetchMintMetadata.mockResolvedValue({
+      mintUrl,
+      mintInfo: testMintInfo,
+      keysets: [{ ...keyset, active: false }],
+      observedAt,
+    });
+    service.markMetadataStale(mintUrl);
+    const pending = service.refreshAndCommitIfStale(mintUrl);
+    await first.promise;
+    service.markMetadataStale(mintUrl);
+    retry.resolve();
+    expect((await pending).keysets[0]?.active).toBe(false);
+    expect(attempts).toBe(2);
+    expect(remote.fetchMintMetadata).toHaveBeenCalledTimes(1);
+    expect(refreshed).toHaveBeenCalledTimes(1);
+    await service.refreshAndCommitIfStale(mintUrl);
+    expect(remote.fetchMintMetadata).toHaveBeenCalledTimes(2);
+    expect(refreshed).toHaveBeenCalledTimes(2);
   });
 
   it('keeps stale invalidation tokens unique so an older forced refresh cannot clear a newer rejection', async () => {

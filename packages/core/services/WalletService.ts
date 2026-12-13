@@ -11,6 +11,7 @@ import {
 } from '@cashu/cashu-ts';
 import { createStrictWallet } from '../infra/StrictWallet.ts';
 import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
+import type { MintMetadata } from '../mints/MintMetadata.ts';
 import type { MintService } from './MintService';
 import type { Logger } from '../logging/Logger.ts';
 import type { SeedService } from './SeedService.ts';
@@ -28,6 +29,7 @@ export class WalletService {
   private walletCache: Map<string, CachedWallet> = new Map();
   private readonly CACHE_TTL = 5 * 60 * 1000;
   private cacheEpoch = 0;
+  private readonly committedEpochs = new WeakMap<MintMetadata, number>();
   private readonly mintService: MintService;
   private readonly seedService: SeedService;
   private inFlight: Map<string, Promise<Wallet>> = new Map();
@@ -52,7 +54,10 @@ export class WalletService {
     this.outputDataCreator = outputDataCreator;
     // Stay coherent with MintService whenever stored metadata commits or is marked stale,
     // before mint:metadata-refreshed / mint:updated listeners run.
-    this.mintService.onMetadataChanged?.((mintUrl) => this.clearCache(mintUrl));
+    this.mintService.onMetadataChanged?.((mintUrl, committed) => {
+      this.clearCache(mintUrl);
+      if (committed) this.committedEpochs.set(committed, this.cacheEpoch);
+    });
   }
 
   async getWallet(mintUrl: string, unit: string, defer?: DeferPublication): Promise<Wallet> {
@@ -85,7 +90,7 @@ export class WalletService {
     const promise = this.buildWallet(normalizedMintUrl, normalizedUnit, (publish) =>
       publications.push(publish),
     ).finally(() => {
-      this.inFlight.delete(cacheKey);
+      if (this.inFlight.get(cacheKey) === promise) this.inFlight.delete(cacheKey);
     });
     this.inFlight.set(cacheKey, promise);
     try {
@@ -196,9 +201,12 @@ export class WalletService {
   ): Promise<Wallet> {
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const normalizedUnit = normalizeUnit(unit);
-    const { mint, keysets } = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
-    // Capture after ensureUpdatedMint, which may have committed metadata and cleared the cache.
-    const epoch = this.cacheEpoch;
+    // An older read can finish after a refresh. Only the exact snapshot committed by this
+    // build may adopt the new cache epoch when that commit invalidates the previous wallet.
+    const startedAt = this.cacheEpoch;
+    const metadata = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
+    const epoch = this.committedEpochs.get(metadata) ?? startedAt;
+    const { mint, keysets } = metadata;
 
     const validKeysets = keysets.filter(
       (keyset) =>

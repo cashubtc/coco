@@ -1,22 +1,31 @@
 ---
-'@cashu/coco-core': patch
+'@cashu/coco-core': minor
+'@cashu/coco-adapter-tests': minor
+'@cashu/coco-sql-storage': minor
+'@cashu/coco-sqlite': minor
+'@cashu/coco-sqlite-bun': minor
+'@cashu/coco-expo-sqlite': minor
+'@cashu/coco-indexeddb': minor
 ---
 
-Handle mint keyset rotations cleanly without waiting for the 5-minute metadata cache TTL:
+Refresh mint metadata after a NUT-00 keyset rejection even within the five-minute cache
+lifetime. Cached wallets are invalidated before refresh listeners run. New outputs use only
+advertised active keysets. Historical keys remain available for Restore.
 
-- **Cache coherency and stale invalidation:** `WalletService` now stays synchronously coherent with
-  `MintService` whenever stored mint metadata commits or is invalidated, before `mint:updated`
-  listeners run. Any NUT-00 12000–12999 keyset rejection from a mint marks that mint's metadata
-  stale so the very next operation refreshes metadata immediately (even within the same second),
-  without running extra network requests or event listeners inside locked error paths.
-- **Prepared Send, Receive and Melt:** Initial execution checks saved output keysets before
-  marking an operation `executing`. When stored metadata marks an output keyset inactive,
-  `ops.{send,receive,melt}.execute()` rejects with `OutputKeysetInactiveError` while leaving the
-  operation `prepared` and cancellable. One-shot `send()` and `receive()` helpers cancel the
-  prepared operation automatically before rethrowing.
-- **Standalone Mint operations:** A pending standalone Mint whose output keyset is confirmed
-  inactive—or whose initial submission receives a definitive keyset rejection (NUT-00
-  12001–12003)—transitions to `failed`, releasing the quote so `prepare` or `claimMintQuote` can
-  claim it on an active keyset. Already-issued (`complete`) quotes remain recoverable via Restore,
-  previously allocated Output Counter positions stay consumed (ADR-0019), and ambiguous executing
-  operations retain their exact committed request.
+- A prepared Send, Receive or Melt with a confirmed retired output keyset rejects with
+  `OutputKeysetInactiveError` and remains cancellable. One-shot `wallet.receive()` cancels it.
+- A claimable standalone Mint can replace a failed plan after confirmed retirement or a
+  definitive initial 12001–12003 rejection. An ambiguous submission retains its exact request,
+  and allocated counters remain consumed. Completed BOLT11 quotes use Restore without another
+  issuance attempt. Funded Mint Swaps retain their pending destination on retirement.
+
+### Adapter migration
+
+`KeysetRepository.addKeyset` and `updateKeyset` must replace the optional `Keyset.unlisted` flag,
+including clearing it when absent. Both read methods must return it. An omitted active keyset
+is stored with `active: false` and `unlisted: true` so its absence cannot be mistaken for
+confirmed retirement. Verify this with `runKeysetRepositoryContract` in `@cashu/coco-adapter-tests`.
+
+SQL migration `047_keyset_unlisted` adds a column defaulting to zero for existing rows in
+sqlite3, sqlite-bun and expo-sqlite. IndexedDB stores the optional property without a version
+change. Existing records gain the flag on refresh if their active keyset is omitted.
