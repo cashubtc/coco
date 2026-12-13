@@ -253,7 +253,7 @@ export class ProofStateWatcherService {
         mintUrl,
         'proof_state',
         filters,
-        (payload, meta) =>
+        (payload) =>
           this.runIfActive(async () => {
             if (payload.state !== 'SPENT') return;
             const secret = secretByYHex.get(payload.Y);
@@ -266,9 +266,10 @@ export class ProofStateWatcherService {
               await this.sendOperationService.applyProofStateObservation(target.operationId, [
                 secret,
               ]);
-              if (this.running) await this.stopWatching(key);
+              if (this.running && this.targetsByProofKey.get(key) === target) {
+                await this.stopWatching(key);
+              }
             } catch (err) {
-              meta?.resetDeduplication?.();
               this.logger?.warn('Failed to apply Send proof observation', {
                 operationId: target.operationId,
                 mintUrl,
@@ -289,11 +290,14 @@ export class ProofStateWatcherService {
       // Install cleanup handles synchronously before yielding to stale-filter removal so
       // concurrent finalization/untrust calls during those awaits find and release them.
       const activeYs = new Set<string>();
+      const installedHandles = new Map<ProofKey, UnsubscribeHandler>();
       for (const target of active) {
         const key = toKey(mintUrl, target.secret);
         const y = yHexBySecret.get(target.secret)!;
         activeYs.add(y);
-        this.unsubscribeByKey.set(key, () => subscription.removeFilter(y));
+        const handle: UnsubscribeHandler = () => subscription.removeFilter(y);
+        installedHandles.set(key, handle);
+        this.unsubscribeByKey.set(key, handle);
       }
       for (const y of filters) {
         if (!activeYs.has(y)) await subscription.removeFilter(y);
@@ -301,7 +305,18 @@ export class ProofStateWatcherService {
       for (const target of active) {
         const key = toKey(mintUrl, target.secret);
         if (!this.running || this.targetsByProofKey.get(key) !== target) {
-          await this.stopWatching(key);
+          if (this.targetsByProofKey.get(key) === target) {
+            this.targetsByProofKey.delete(key);
+          }
+          const ownedHandle = installedHandles.get(key)!;
+          if (this.unsubscribeByKey.get(key) === ownedHandle) {
+            this.unsubscribeByKey.delete(key);
+          }
+          try {
+            await ownedHandle();
+          } catch (err) {
+            this.logger?.warn('Unsubscribe proof watcher failed', { key, err });
+          }
         }
       }
     } finally {

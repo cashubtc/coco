@@ -57,6 +57,10 @@ export class MintWsClient {
   ) {}
 
   connect(): void {
+    this.openConnection(true);
+  }
+
+  private openConnection(notifyOnFactoryError: boolean): void {
     if (this.closed || this.connection) return;
     try {
       const socket = this.wsFactory(buildWsUrl(this.mintUrl));
@@ -90,7 +94,9 @@ export class MintWsClient {
     } catch (err) {
       // Offline/factory failures must leave polling and future repair available.
       this.logger?.warn('Failed to create WS connection', { mintUrl: this.mintUrl, err });
-      this.callbacks.onCloseOrError();
+      if (notifyOnFactoryError) {
+        this.callbacks.onCloseOrError();
+      }
     }
   }
 
@@ -128,7 +134,8 @@ export class MintWsClient {
   repair(): void {
     if (this.closed) return;
     this.retireConnection();
-    this.connect();
+    // Proactive repair already configures fallback polling without clamping the armed deadline.
+    this.openConnection(false);
   }
 
   /** Close the current socket without permanently closing this client (for idle teardown). */

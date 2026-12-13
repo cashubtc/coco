@@ -61,19 +61,3 @@ export function normalizeMintQuoteNotification(
     amount: wire.amount == null ? null : Amount.from(wire.amount as AmountLike),
   };
 }
-
-/** A value snapshot independent of field order, wire representation and later callback mutations. */
-export function mintQuoteNotificationSignature(
-  quote: MintMethodQuoteSnapshot<DefaultSupportedMintQuoteMethod>,
-): string {
-  return JSON.stringify([
-    quote.request,
-    quote.unit,
-    quote.pubkey || null,
-    quote.expiry || null,
-    'amount' in quote ? quote.amount : null,
-    quote.amount_paid,
-    quote.amount_issued,
-    quote.updated_at,
-  ]);
-}

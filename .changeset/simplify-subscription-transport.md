@@ -10,7 +10,7 @@ Breaking / behavioral changes:
 - Change `SubscriptionManager` constructor to accept `{ mintAdapter, wsFactory?, mintQuotePolling?, logger?, options? }` instead of `(wsFactoryOrManager, mintAdapter, ...)`.
 - Add `SubscriptionManager.subscribeBatch()` for filter-level retirement (`removeFilter()`), replacing the watcher-only mutable-set side-channel and enabling `ProofStateWatcherService` to retire spent proofs from partial batches.
 - Normalize mint URLs consistently across all `SubscriptionManager` entry points (`subscribe`, `subscribeBatch`, `unsubscribe`, `closeMint`) and reject unsupported `SubscriptionKind` values with an error instead of emitting a synthetic JSON-RPC error frame.
-- Deduplicate melt quote and proof state observations uniformly per callback in both hybrid and polling-only modes, comparing normalized settlement fields (`payment_preimage`, `outpoint`, canonical `change` amounts) and expiry transitions so late settlement updates and expiry retirement are never suppressed.
+- Remove transport-level observation deduplication from `SubscriptionManager` so every valid WebSocket notification and poll snapshot is delivered to subscribers; `QuoteLifecycle` and the watchers own idempotency and change detection against persisted state.
 - Permanently close `SubscriptionManager` on `Manager.dispose()` so subsequent `subscribe()` / `subscribeBatch()` calls reject rather than reopening sockets or pollers.
 - Close idle per-mint transport channels (socket and poller) once the mint's last subscription unsubscribes and any in-flight poll completes.
 - Clamp armed slow-polling deadlines to `fastPollingIntervalMs` on live WebSocket close/error so fallback polling activates promptly.

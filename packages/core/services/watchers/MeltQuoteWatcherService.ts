@@ -1,9 +1,5 @@
 import type { EventBus, CoreEvents } from '@core/events';
-import type {
-  SubscriptionDeliveryMeta,
-  SubscriptionManager,
-  UnsubscribeHandler,
-} from '@core/infra/SubscriptionManager.ts';
+import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
 import type { SubscriptionKind } from '@core/infra/SubscriptionProtocol.ts';
 import {
   meltQuoteFromBolt11Response,
@@ -432,8 +428,8 @@ export class MeltQuoteWatcherService {
         record.mintUrl,
         policy.subscriptionKind,
         [record.quoteId],
-        async (payload, meta) => {
-          await this.own(this.handleSubscriptionPayload(record, payload, meta));
+        async (payload) => {
+          await this.own(this.handleSubscriptionPayload(record, payload));
         },
       );
       unsubscribe = subscription.unsubscribe;
@@ -471,7 +467,6 @@ export class MeltQuoteWatcherService {
   private async handleSubscriptionPayload(
     record: QuoteWatchRecord,
     payload: unknown,
-    meta?: SubscriptionDeliveryMeta,
   ): Promise<void> {
     const key = toKey(record.mintUrl, record.method, record.quoteId);
     if (!this.current(record)) return;
@@ -506,7 +501,6 @@ export class MeltQuoteWatcherService {
         }
       }
     } catch (err) {
-      meta?.resetDeduplication?.();
       this.logger?.error('Failed to persist melt quote update from remote update', {
         mintUrl: record.mintUrl,
         method: record.method,

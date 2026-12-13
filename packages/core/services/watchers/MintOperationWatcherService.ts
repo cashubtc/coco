@@ -483,7 +483,6 @@ export class MintOperationWatcherService {
         await this.stopWatching(toKey(record.mintUrl, record.method, record.quoteId));
       }
     } catch (error) {
-      meta?.resetDeduplication?.();
       this.logger?.error('Failed to persist mint quote update from remote update', {
         mintUrl: record.mintUrl,
         method: record.method,

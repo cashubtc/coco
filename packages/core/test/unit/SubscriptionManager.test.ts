@@ -239,11 +239,11 @@ describe('SubscriptionManager', () => {
     await unsubscribe();
   });
 
-  it('deduplicates melt and proof states in polling-only mode and delivers PAID melt change updates', async () => {
+  it('delivers melt polling updates including PAID change, fee_options, and DLEQ additions', async () => {
     let meltCalls = 0;
     const checkMeltQuote = mock(async () => {
       meltCalls++;
-      if (meltCalls <= 2) {
+      if (meltCalls === 1) {
         return { quote: 'melt-1', state: 'PAID', expiry: 100, payment_preimage: null };
       }
       return {
@@ -251,34 +251,75 @@ describe('SubscriptionManager', () => {
         state: 'PAID',
         expiry: 100,
         payment_preimage: 'preimage-1',
-        change: [{ id: 'k1', amount: 1, C_: '02'.padEnd(66, 'a') }],
+        change: [
+          {
+            id: 'k1',
+            amount: Amount.from(1),
+            C_: '02'.padEnd(66, 'a'),
+            ...(meltCalls >= 3 ? { dleq: { e: 'e1', s: 's1' } } : {}),
+          },
+        ],
+      };
+    });
+    let onchainCalls = 0;
+    const checkMeltQuoteOnchain = mock(async () => {
+      onchainCalls++;
+      return {
+        quote: 'oc-fee',
+        request: 'bc1qtest',
+        amount: Amount.from(100),
+        unit: 'sat',
+        expiry: Math.floor(Date.now() / 1000) + 3600,
+        state: 'UNPAID',
+        fee_options: [
+          {
+            fee_index: 0,
+            fee_reserve: Amount.from(onchainCalls === 1 ? 1 : 2),
+            estimated_blocks: 1,
+          },
+        ],
       };
     });
     const manager = track(
       new SubscriptionManager({
         mintAdapter: createMockMintAdapter({
           checkMeltQuote: checkMeltQuote as unknown as MintAdapter['checkMeltQuote'],
+          checkMeltQuoteOnchain:
+            checkMeltQuoteOnchain as unknown as MintAdapter['checkMeltQuoteOnchain'],
         }),
         options: { fastPollingIntervalMs: 5 },
         logger: new NullLogger(),
       }),
     );
 
-    const received: Array<{ state: string; change?: unknown }> = [];
-    const sub = await manager.subscribe<{ state: string; change?: unknown }>(
-      mintUrl,
-      'bolt11_melt_quote',
-      ['melt-1'],
-      (payload) => {
-        received.push(payload);
-      },
-    );
+    const received: Array<{
+      state: string;
+      change?: Array<{ dleq?: { e: string; s: string } }>;
+    }> = [];
+    const sub = await manager.subscribe<{
+      state: string;
+      change?: Array<{ dleq?: { e: string; s: string } }>;
+    }>(mintUrl, 'bolt11_melt_quote', ['melt-1'], (payload) => {
+      received.push(payload);
+    });
 
-    await waitFor(() => meltCalls >= 3 && received.length === 2);
-    expect(received).toHaveLength(2);
+    await waitFor(() => received.length >= 3);
     expect(received[0]!.change).toBeUndefined();
-    expect(Array.isArray(received[1]!.change)).toBe(true);
+    expect(received[1]!.change?.[0]?.dleq).toBeUndefined();
+    expect(received[2]!.change?.[0]?.dleq).toEqual({ e: 'e1', s: 's1' });
     await sub.unsubscribe();
+
+    const reserves: string[] = [];
+    const onchainSub = await manager.subscribe<{
+      fee_options: Array<{ fee_reserve: Amount }>;
+    }>(mintUrl, 'onchain_melt_quote', ['oc-fee'], (payload) => {
+      reserves.push(payload.fee_options[0]!.fee_reserve.toString());
+    });
+
+    await waitFor(() => reserves.includes('2'));
+    expect(reserves[0]).toBe('1');
+    expect(reserves).toContain('2');
+    await onchainSub.unsubscribe();
   });
 
   it('supports subscribeBatch filter retirement for proof states on polling and WS replay', async () => {
@@ -435,60 +476,10 @@ describe('SubscriptionManager', () => {
     await meltBatch.unsubscribe();
   });
 
-  it('retries polling observations after callback failure or explicit resetDeduplication', async () => {
-    let proofPolls = 0;
-    const checkProofStates = mock(async (_url: string, ys: string[]) => {
-      proofPolls++;
-      return ys.map((Y) => ({ Y, state: 'SPENT' }));
-    });
-    const manager = track(
-      new SubscriptionManager({
-        mintAdapter: createMockMintAdapter({
-          checkProofStates: checkProofStates as unknown as MintAdapter['checkProofStates'],
-        }),
-        options: { fastPollingIntervalMs: 5 },
-        logger: new NullLogger(),
-      }),
+  it('continues delivering polling observations after callback failures and to late joiners', async () => {
+    const checkProofStates = mock(async (_url: string, ys: string[]) =>
+      ys.map((Y) => ({ Y, state: 'SPENT' })),
     );
-
-    let resetAttempts = 0;
-    const resetSub = await manager.subscribe<{ Y: string; state: string }>(
-      mintUrl,
-      'proof_state',
-      ['y-reset'],
-      (_payload, meta) => {
-        resetAttempts++;
-        if (resetAttempts === 1) meta?.resetDeduplication?.();
-      },
-    );
-
-    await waitFor(() => resetAttempts >= 2 && proofPolls >= 3);
-    // Retried once after resetDeduplication(), then deduplicated once processing succeeded.
-    expect(resetAttempts).toBe(2);
-    await resetSub.unsubscribe();
-
-    let throwAttempts = 0;
-    const throwSub = await manager.subscribe<{ Y: string; state: string }>(
-      mintUrl,
-      'proof_state',
-      ['y-throw'],
-      async () => {
-        throwAttempts++;
-        if (throwAttempts === 1) throw new Error('transient repository error');
-      },
-    );
-
-    await waitFor(() => throwAttempts >= 2);
-    expect(throwAttempts).toBe(2);
-    await throwSub.unsubscribe();
-  });
-
-  it('tracks deduplication per callback so late joiners see SPENT and failures only retry the failing callback', async () => {
-    let polls = 0;
-    const checkProofStates = mock(async (_url: string, ys: string[]) => {
-      polls++;
-      return ys.map((Y) => ({ Y, state: 'SPENT' }));
-    });
     const manager = track(
       new SubscriptionManager({
         mintAdapter: createMockMintAdapter({
@@ -503,66 +494,54 @@ describe('SubscriptionManager', () => {
     const first = await manager.subscribe(mintUrl, 'proof_state', ['y1'], (p) => {
       firstReceived.push(p);
     });
-    await waitFor(() => firstReceived.length === 1);
+    await waitFor(() => firstReceived.length >= 1);
 
-    // Second subscriber joins the same shared subscription after SPENT was already delivered to first.
+    // Second subscriber joins the same shared subscription after SPENT was already observed,
+    // throws on its first delivery, and receives the next polling tick cleanly.
     let secondAttempts = 0;
-    const second = await manager.subscribe(mintUrl, 'proof_state', ['y1'], () => {
+    const second = await manager.subscribe(mintUrl, 'proof_state', ['y1'], async () => {
       secondAttempts++;
-      if (secondAttempts === 1) throw new Error('transient failure');
+      if (secondAttempts === 1) throw new Error('transient repository error');
     });
 
-    await waitFor(() => secondAttempts >= 2 && polls >= 4);
-    expect(secondAttempts).toBe(2);
-    // First subscriber already succeeded and must not receive duplicates when second joins or retries.
-    expect(firstReceived).toHaveLength(1);
+    await waitFor(() => secondAttempts >= 2);
+    expect(secondAttempts).toBeGreaterThanOrEqual(2);
+    expect(firstReceived.length).toBeGreaterThanOrEqual(2);
 
     await first.unsubscribe();
     await second.unsubscribe();
   });
 
-  it('normalizes melt change amounts (including 2^54 BigInt), tracks on-chain outpoint, and re-delivers across expiry', async () => {
+  it('delivers 2^54 BigInt WS melt frames, on-chain outpoint updates, and repeated ticks across expiry', async () => {
     const sockets: ControlledSocket[] = [];
     const bigAmount = 2n ** 54n;
-    const changeEntryHttp = { id: 'k1', amount: Amount.from(bigAmount), C_: '02'.padEnd(66, 'a') };
     const futureExpiry = Math.floor(Date.now() / 1000) + 3600;
-    let bolt11Polls = 0;
-    const checkMeltQuote = mock(async () => {
-      bolt11Polls++;
-      return {
-        quote: 'm1',
-        state: 'PAID',
-        expiry: futureExpiry,
-        payment_preimage: 'preimage-1',
-        change: [changeEntryHttp],
-      };
-    });
-    const checkMeltQuoteOnchain = mock(() => new Promise(() => {}));
     const manager = track(
       new SubscriptionManager({
-        mintAdapter: createMockMintAdapter({
-          checkMeltQuote: checkMeltQuote as unknown as MintAdapter['checkMeltQuote'],
-          checkMeltQuoteOnchain:
-            checkMeltQuoteOnchain as unknown as MintAdapter['checkMeltQuoteOnchain'],
-        }),
+        mintAdapter: createMockMintAdapter(),
         wsFactory: () => {
           const socket = new ControlledSocket();
           sockets.push(socket);
           return socket;
         },
-        options: { fastPollingIntervalMs: 5, slowPollingIntervalMs: 5 },
+        options: { fastPollingIntervalMs: 60_000, slowPollingIntervalMs: 60_000 },
         logger: new NullLogger(),
       }),
     );
 
-    const bolt11Events: unknown[] = [];
-    const bolt11Sub = await manager.subscribe(mintUrl, 'bolt11_melt_quote', ['m1'], (p) => {
-      bolt11Events.push(p);
-    });
+    const bolt11Events: Array<{ change?: Array<{ amount: unknown }> }> = [];
+    const bolt11Sub = await manager.subscribe<{ change?: Array<{ amount: unknown }> }>(
+      mintUrl,
+      'bolt11_melt_quote',
+      ['m1'],
+      (p) => {
+        bolt11Events.push(p);
+      },
+    );
     const socket = sockets[0]!;
     socket.emit('open');
 
-    // WS frame carries raw 2^54 bigint denomination; must not throw in JSON.stringify.
+    // WS frame carries raw 2^54 bigint denomination; must survive JSONInt parsing and delivery.
     socket.notify(bolt11Sub.subId, {
       quote: 'm1',
       state: 'PAID',
@@ -571,10 +550,7 @@ describe('SubscriptionManager', () => {
       change: [{ id: 'k1', amount: bigAmount, C_: '02'.padEnd(66, 'a') }],
     });
     expect(bolt11Events).toHaveLength(1);
-
-    // Subsequent HTTP poll returning identical change with cashu-ts Amount must deduplicate.
-    await waitFor(() => bolt11Polls >= 2);
-    expect(bolt11Events).toHaveLength(1);
+    expect(bolt11Events[0]!.change?.[0]?.amount).toBe(bigAmount);
 
     // On-chain melt quote delivers a later outpoint update even when state and expiry match.
     const onchainEvents: Array<{ outpoint?: string }> = [];
@@ -595,29 +571,71 @@ describe('SubscriptionManager', () => {
     });
     expect(onchainEvents.map((e) => e.outpoint)).toEqual([undefined, 'txid:0']);
 
-    // Unchanged UNPAID melt quote re-delivers once when the clock crosses expiry so watchers retire it.
-    let now = Date.now();
-    const shortExpiry = Math.floor(now / 1000) + 10;
-    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
-    try {
-      const unpaidEvents: unknown[] = [];
-      const unpaidSub = await manager.subscribe(mintUrl, 'bolt11_melt_quote', ['u1'], (p) => {
-        unpaidEvents.push(p);
-      });
-      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
-      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
-      expect(unpaidEvents).toHaveLength(1);
-      now = shortExpiry * 1000;
-      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
-      socket.notify(unpaidSub.subId, { quote: 'u1', state: 'UNPAID', expiry: shortExpiry });
-      expect(unpaidEvents).toHaveLength(2);
-      await unpaidSub.unsubscribe();
-    } finally {
-      dateSpy.mockRestore();
-    }
-
     await bolt11Sub.unsubscribe();
     await onchainSub.unsubscribe();
+  });
+
+  it('preserves the armed polling deadline when replacement WS factory throws during offline repair', async () => {
+    let now = 1000;
+    const timers = new Map<number, { callback: () => void; delay: number }>();
+    let nextTimer = 0;
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
+    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: () => void,
+      delay = 0,
+    ) => {
+      const id = ++nextTimer;
+      timers.set(id, { callback, delay });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation((id) => {
+      timers.delete(id as unknown as number);
+    });
+    try {
+      let finishPoll!: () => void;
+      const checkProofStates = mock(
+        () =>
+          new Promise<Array<{ Y: string; state: string }>>((resolve) => {
+            finishPoll = () => resolve([{ Y: 'y1', state: 'UNSPENT' }]);
+          }),
+      );
+      const sockets: ControlledSocket[] = [];
+      let failFactory = false;
+      const manager = track(
+        new SubscriptionManager({
+          mintAdapter: createMockMintAdapter({
+            checkProofStates: checkProofStates as unknown as MintAdapter['checkProofStates'],
+          }),
+          wsFactory: () => {
+            if (failFactory) throw new Error('offline');
+            const socket = new ControlledSocket();
+            sockets.push(socket);
+            return socket;
+          },
+          options: { fastPollingIntervalMs: 5000, slowPollingIntervalMs: 20000 },
+          logger: new NullLogger(),
+        }),
+      );
+
+      const sub = await manager.subscribe(mintUrl, 'proof_state', ['y1']);
+      sockets[0]!.emit('open'); // poller moves to 20s slow cadence
+      finishPoll();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect([...timers.values()].map((t) => t.delay)).toEqual([20000]);
+
+      // Advance 2s (18s left on armed deadline), then run offline repair whose WS factory throws.
+      now += 2000;
+      failFactory = true;
+      await manager.ensureSubscriptions();
+
+      // Deadline must remain 18s (not clamped down to the 5s fast interval).
+      expect([...timers.values()].map((t) => t.delay)).toEqual([18000]);
+      await sub.unsubscribe();
+    } finally {
+      dateSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
   });
 
   it('resets poller to fast interval when an idle socket disconnects during an in-flight poll', async () => {

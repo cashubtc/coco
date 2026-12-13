@@ -213,11 +213,11 @@ describe.each(['memory', 'sqlite'] as const)('mint quote notification delivery (
           updated_at: 101,
           state: 'UNPAID',
         });
-        expect(callbacks.map((p) => p.updated_at)).toEqual([100, 101]);
-        expect(callbacks[1]?.amount_paid).toBeInstanceOf(Amount);
-        expect(callbacks[1]?.amount_issued).toBeInstanceOf(Amount);
+        expect(callbacks.map((p) => p.updated_at)).toEqual([100, 100, 101]);
+        expect(callbacks[2]?.amount_paid).toBeInstanceOf(Amount);
+        expect(callbacks[2]?.amount_issued).toBeInstanceOf(Amount);
         expect(events.map((q) => q.remoteUpdatedAt)).toEqual([100]);
-        const latest = callbacks[1]!;
+        const latest = callbacks[2]!;
         if (latest.method === 'bolt11') {
           expect(latest).toMatchObject({ amount: Amount.from(10), state: 'PAID' });
         } else if (latest.method === 'bolt12') {
@@ -229,7 +229,7 @@ describe.each(['memory', 'sqlite'] as const)('mint quote notification delivery (
         socket.notify(subId, { ...paid, amount_issued: 11 });
         socket.notify(subId, { ...paid, amount_paid: 'invalid' });
         socket.notify(subId, { ...paid, method: 'unsupported' });
-        expect(callbacks).toHaveLength(2);
+        expect(callbacks).toHaveLength(3);
         socket.notify(subId, { ...paid, updated_at: 200, request: 'foreign-request' });
         socket.notify(subId, { ...paid, updated_at: 200, pubkey: 'different' });
         if (method !== 'onchain') socket.notify(subId, { ...paid, updated_at: 200, amount: 99 });
