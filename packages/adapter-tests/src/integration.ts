@@ -1,4 +1,11 @@
-import type { Manager, Logger, UnitAmountLike, MintQuote, CocoConfig } from '@cashu/coco-core';
+import type {
+  Manager,
+  Logger,
+  UnitAmountLike,
+  MintQuote,
+  CocoConfig,
+  CoreEvents,
+} from '@cashu/coco-core';
 import type { Plugin, PluginContext } from '@cashu/coco-core/plugin';
 import type { Repositories } from '@cashu/coco-core/adapter';
 import {
@@ -610,30 +617,28 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
 
       it('should emit mint:added event', async () => {
         const { repositories, dispose } = await createRepositories();
+        let session: Manager | undefined;
         try {
-          mgr = await initializeCoco({
+          session = await initializeCoco({
             repo: repositories,
             seedGetter,
             logger,
           });
 
-          const eventPromise = new Promise((resolve) => {
-            mgr!.once('mint:added', (payload) => {
-              expect(payload.mint.mintUrl).toBe(mintUrl);
-              expect(payload.keysets.length).toBeGreaterThan(0);
-              resolve(payload);
-            });
+          const additions: CoreEvents['mint:added'][] = [];
+          session.on('mint:added', (payload) => {
+            additions.push(payload);
           });
 
-          await mgr.mint.addMint(mintUrl, { trusted: true });
+          await session.mint.addMint(mintUrl, { trusted: true });
+          expect(additions).toHaveLength(1);
+          expect(additions[0]!.mint.mintUrl).toBe(mintUrl);
+          expect(additions[0]!.keysets.length).toBeGreaterThan(0);
 
-          await mintAmount(mgr!, mintUrl, 50, testUnit);
-          await eventPromise;
+          await mintAmount(session, mintUrl, 50, testUnit);
+          expect(additions).toHaveLength(1);
         } finally {
-          if (mgr) {
-            await mgr.dispose();
-            mgr = undefined;
-          }
+          await session?.dispose();
           await dispose();
         }
       });

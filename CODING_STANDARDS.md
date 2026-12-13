@@ -171,6 +171,12 @@ results. Define and document whether already-started processing is drained or al
 already-submitted remote requests may complete. Keep stopped runs from installing resources or
 continuing discovery after a restart.
 
+Invoke each snapshot of core event listeners synchronously in registration order. Never await
+listener promises. Keep required coordination in the owning workflow, and give each Background
+Watcher or Background Processor responsibility for the work it accepts and its shutdown. Await
+plugin lifecycle hooks and their cleanup functions. See
+[ADR-0022](packages/core/docs/adr/0022-do-not-await-public-event-listeners.md).
+
 The proof-state watcher is the one documented exception to draining started work on shutdown; see
 [ADR-0014](packages/core/docs/adr/0014-let-proof-watcher-shutdown-finish-started-work.md). It does
 not change other owners' documented drain guarantees. Apply the incremental legacy policy above when

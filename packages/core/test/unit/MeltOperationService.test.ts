@@ -9,6 +9,7 @@ import {
   type Proof,
 } from '@cashu/cashu-ts';
 import { beforeEach, describe, expect, it, mock } from 'bun:test';
+import { EventBus, type CoreEvents } from '../../events/index.ts';
 import { MeltHandlerProvider } from '../../infra/handlers/melt/MeltHandlerProvider.ts';
 import type { MeltMethodHandler } from '../../operations/melt/MeltMethodHandler.ts';
 import type {
@@ -78,10 +79,12 @@ describe('MeltOperationService coordinator', () => {
   let current: any;
   let handler: MeltMethodHandler<'bolt11'>;
   let dependencies: any;
+  let bus: EventBus<CoreEvents>;
   let performed: unknown[];
   let transitionInputs: any[];
 
   beforeEach(() => {
+    bus = new EventBus<CoreEvents>();
     current = prepared();
     performed = [];
     transitionInputs = [];
@@ -172,7 +175,7 @@ describe('MeltOperationService coordinator', () => {
       mintService: { refreshAndCommitIfStale: mock(async () => ({ keysets: [] })) },
       walletService: { getWalletWithActiveKeysetId: mock(async () => ({ wallet: {} })) },
       mintAdapter: {},
-      eventBus: { emit: mock(async () => undefined) },
+      eventBus: bus,
     };
   });
 
@@ -212,7 +215,7 @@ describe('MeltOperationService coordinator', () => {
   });
 
   it('does not replay a committed remote Melt when a post-commit listener fails', async () => {
-    dependencies.eventBus.emit = mock(async () => {
+    bus.on('melt-op:pending', async () => {
       throw new Error('listener failed');
     });
     const result = await new MeltOperationService(dependencies).execute('op-1');
@@ -222,20 +225,20 @@ describe('MeltOperationService coordinator', () => {
 
   it('releases pending proofs only after a fresh UNPAID observation', async () => {
     current = pending();
+    const stateChanged = mock(() => {});
+    const released = mock(() => {});
+    bus.on('proofs:state-changed', stateChanged);
+    bus.on('proofs:released', released);
     const decision = await new MeltOperationService(dependencies).checkPendingOperation('op-1');
     expect(decision).toBe('rollback');
     expect(dependencies.quoteLifecycle.refreshMeltQuoteById).toHaveBeenCalledTimes(1);
     expect(performed).toContain(releaseMeltAfterNonPayment);
-    expect(dependencies.eventBus.emit).toHaveBeenCalledWith(
-      'proofs:state-changed',
-      { mintUrl, secrets: [inputProof.secret], state: 'ready' },
-      { throwOnError: true },
-    );
-    expect(dependencies.eventBus.emit).toHaveBeenCalledWith(
-      'proofs:released',
-      { mintUrl, secrets: [inputProof.secret] },
-      { throwOnError: true },
-    );
+    expect(stateChanged).toHaveBeenCalledWith({
+      mintUrl,
+      secrets: [inputProof.secret],
+      state: 'ready',
+    });
+    expect(released).toHaveBeenCalledWith({ mintUrl, secrets: [inputProof.secret] });
   });
 
   it('finalizes a complete cached PAID settlement without another remote refresh', async () => {

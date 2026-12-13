@@ -60,7 +60,7 @@ import type { ApplyReceiveResult } from './ReceiveTransitionTypes.ts';
 const INITIAL_REJECTION_CODES = new Set([
   10001, 11005, 11007, 11008, 11009, 11010, 11014, 11015, 12001, 12002, 12003,
 ]);
-type Publications = Array<() => Promise<void>>;
+type Publications = Array<() => void>;
 
 export interface ReceiveOperationServiceDependencies {
   operations: ReceiveOperationQueries;
@@ -168,9 +168,9 @@ export class ReceiveOperationService {
       } finally {
         releaseMint();
       }
-      publications.push(() => this.emit('counter:updated', prepared.counter));
+      publications.push(() => this.deps.eventBus.emit('counter:updated', prepared.counter));
       publications.push(() =>
-        this.emit('receive-op:prepared', {
+        this.deps.eventBus.emit('receive-op:prepared', {
           mintUrl: prepared.operation.mintUrl,
           operationId: prepared.operation.id,
           operation: prepared.operation,
@@ -465,7 +465,7 @@ export class ReceiveOperationService {
       return await work(publications);
     } finally {
       release();
-      for (const publish of publications) await publish();
+      for (const publish of publications) publish();
     }
   }
 
@@ -479,18 +479,22 @@ export class ReceiveOperationService {
     }
     for (const [keysetId, proofs] of byKeyset)
       publications.push(() =>
-        this.emit('proofs:saved', { mintUrl: result.operation.mintUrl, keysetId, proofs }),
+        this.deps.eventBus.emit('proofs:saved', {
+          mintUrl: result.operation.mintUrl,
+          keysetId,
+          proofs,
+        }),
       );
     if (result.spentSecrets.length)
       publications.push(() =>
-        this.emit('proofs:state-changed', {
+        this.deps.eventBus.emit('proofs:state-changed', {
           mintUrl: result.operation.mintUrl,
           secrets: result.spentSecrets,
           state: 'spent',
         }),
       );
     publications.push(() =>
-      this.emit('receive-op:finalized', {
+      this.deps.eventBus.emit('receive-op:finalized', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
         operation: result.operation,
@@ -500,19 +504,11 @@ export class ReceiveOperationService {
 
   private publishRolledBack(publications: Publications, operation: RolledBackReceiveOperation) {
     publications.push(() =>
-      this.emit('receive-op:rolled-back', {
+      this.deps.eventBus.emit('receive-op:rolled-back', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation,
       }),
     );
-  }
-
-  private async emit<K extends keyof CoreEvents>(event: K, payload: CoreEvents[K]): Promise<void> {
-    try {
-      await this.deps.eventBus.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.deps.logger?.warn('Receive event listener failed after commit', { event, error });
-    }
   }
 }

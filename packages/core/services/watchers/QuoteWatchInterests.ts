@@ -69,6 +69,17 @@ export class QuoteWatchInterests {
     );
   }
 
+  /** Only a fresh declaration can authorize observation after trust revocation. */
+  clearRecovery(mintUrl: string): void {
+    const prefix = normalizeMintUrl(mintUrl) + '::';
+    for (const [key, owners] of this.byQuote) {
+      if (!key.startsWith(prefix)) continue;
+      for (const owner of owners.values()) {
+        if (owner.kind === 'mint-swap') this.remove(key, owner);
+      }
+    }
+  }
+
   clear(): void {
     this.byQuote.clear();
   }

@@ -300,6 +300,7 @@ export class Manager {
   private transactionRunner: CoreTransactionRunner;
   private readonly pluginHost: PluginHost;
   private subscriptionRepair?: Promise<void>;
+  private readonly mintRevocations = new Map<string, Set<Promise<void>>>();
   private readonly mintRequestProvider: MintRequestProvider;
   private readonly mintAdapter: MintAdapter;
   private disposed = false;
@@ -510,12 +511,6 @@ export class Manager {
     // Point ext to pluginHost's extensions storage
     this.ext = this.pluginHost.getExtensions() as PluginExtensions;
 
-    // Close subscriptions for untrusted mints
-    this.eventBus.on('mint:untrusted', ({ mintUrl }) => {
-      this.logger.info('Mint untrusted, closing subscriptions', { mintUrl });
-      this.subscriptions.closeMint(mintUrl);
-    });
-
     // Invalidate wallet cache when auth state changes so next getWallet() picks up the new authProvider
     const clearWalletCache = ({ mintUrl }: { mintUrl: string }) => {
       this.walletService.clearCache(mintUrl);
@@ -524,6 +519,53 @@ export class Manager {
     this.eventBus.on('auth-session:deleted', clearWalletCache);
   }
 
+  /** Retire all owners before awaiting any one acquisition or unsubscribe. */
+  private async handleMintUntrusted(mintUrl: string): Promise<void> {
+    this.subscriptions.closeMint(mintUrl);
+    this.mintOperationProcessor?.discardCollectedClaims(mintUrl);
+    // Each revocation invalidates the handles present at its commit. During overlapping cleanup
+    // only one watcher may have seen the old recovery record, so both commands join its rebuild.
+    const pending = this.mintRevocations.get(mintUrl) ?? new Set<Promise<void>>();
+    this.mintRevocations.set(mintUrl, pending);
+    const retirement = Promise.allSettled([
+      this.mintOperationWatcher?.handleMintUntrusted(mintUrl),
+      this.meltQuoteWatcher?.handleMintUntrusted(mintUrl),
+      this.proofStateWatcher?.stopWatchingMint(mintUrl),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          this.logger.error('Failed to retire watches for untrusted mint', {
+            mintUrl,
+            err: result.reason,
+          });
+        }
+      }
+    });
+    const refreshed = this.mintSwapOperationProcessor?.refreshRecoveryInterests(
+      mintUrl,
+      retirement,
+    );
+    const cleanup = Promise.all([retirement, refreshed]).then(async () => {
+      await Promise.all([
+        this.mintOperationWatcher?.waitForRecoverySetup(mintUrl),
+        this.meltQuoteWatcher?.waitForRecoverySetup(mintUrl),
+      ]);
+    });
+    pending.add(cleanup);
+    try {
+      await cleanup;
+    } finally {
+      pending.delete(cleanup);
+      if (!pending.size) this.mintRevocations.delete(mintUrl);
+    }
+    while (pending.size) await Promise.all(pending);
+  }
+
+  /**
+   * Subscribe in registration order. Coco reports failures and continues without waiting
+   * for listener promises. Track any work you need to await, including across disposal.
+   * @returns A function that unsubscribes from future emissions.
+   */
   on<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -531,6 +573,7 @@ export class Manager {
     return this.eventBus.on(event, handler);
   }
 
+  /** Like `on`, but delivers at most once, even across overlapping emissions. */
   once<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -553,7 +596,8 @@ export class Manager {
   /**
    * End this Session and release its resources. The proof watcher may finish already-started
    * processing afterward (ADR-0014); keep storage available for that work. Other owners retain
-   * their drain guarantees. This is not a barrier for every explicit operation.
+   * their drain guarantees. Disposal awaits plugin lifecycle cleanup. Explicit commands and
+   * public event listeners can still be running when it resolves.
    */
   async dispose(): Promise<void> {
     if (this.disposePromise) {
@@ -585,6 +629,7 @@ export class Manager {
     this.subscriptions.closeAll();
   }
 
+  /** Remove an `on` listener from future emissions using its original function. */
   off<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -731,10 +776,7 @@ export class Manager {
   private createEventBus(): EventBus<CoreEvents> {
     const eventLogger = this.getChildLogger('EventBus');
     return new EventBus<CoreEvents>({
-      onError: (args) => {
-        // Keep listener-failure diagnostics bounded.
-        eventLogger.error('Event handler failed', { event: args.event });
-      },
+      onError: ({ event }) => eventLogger.error('Event handler failed', { event }),
     });
   }
 
@@ -808,9 +850,7 @@ export class Manager {
   } {
     const mintLogger = this.getChildLogger('MintService');
     const walletLogger = this.getChildLogger('WalletService');
-    const walletRestoreLogger = this.getChildLogger('WalletRestoreService');
     const keyRingLogger = this.getChildLogger('KeyRingService');
-    const historyLogger = this.getChildLogger('HistoryService');
     const tokenLogger = this.getChildLogger('TokenService');
     const seedService = new SeedService(seedGetter);
     const transactionRunner = new RepositoryCoreTransactionRunner(
@@ -831,6 +871,7 @@ export class Manager {
       },
       mintLogger,
       this.eventBus,
+      (mintUrl) => this.handleMintUntrusted(mintUrl),
     );
     const keypairDerivation = new KeypairDerivation(() => seedService.getSeed());
     const p2pkSigner = new KeypairP2pkSigner(repositories.keyRingRepository);
@@ -905,7 +946,6 @@ export class Manager {
       receiveOperationService,
       transactionRunner,
       this.mintRequestProvider,
-      walletRestoreLogger,
       this.outputDataCreator,
       this.eventBus,
     );
@@ -1019,14 +1059,9 @@ export class Manager {
       destinationOperationLock,
       mintScopedLock,
       eventBus: this.eventBus,
-      logger: this.getChildLogger('MintSwapOperationService'),
     });
 
-    const historyService = new HistoryService(
-      repositories.historyRepository,
-      this.eventBus,
-      historyLogger,
-    );
+    const historyService = new HistoryService(repositories.historyRepository, this.eventBus);
 
     const legacyMintQuoteRepository = repositories.legacyMintQuoteRepository;
 

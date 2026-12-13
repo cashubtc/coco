@@ -16,7 +16,6 @@ import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransact
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import type { MintRequestProvider } from '../../infra/MintRequestProvider';
-import type { Logger } from '../../logging/Logger';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
 describe('WalletRestoreService', () => {
@@ -39,7 +38,6 @@ describe('WalletRestoreService', () => {
   let receive: Pick<ReceiveOperationService, 'init' | 'prepare' | 'execute' | 'getOperation'>;
   let transactionRunner: RepositoryCoreTransactionRunner;
   let requestProvider: MintRequestProvider;
-  let logger: Logger;
   let service: WalletRestoreService;
 
   const makeProof = (amount: number, secret: string): Proof =>
@@ -65,14 +63,6 @@ describe('WalletRestoreService', () => {
     };
     transactionRunner = new RepositoryCoreTransactionRunner(new MemoryRepositories());
 
-    // Mock Logger
-    logger = {
-      debug: mock(() => {}),
-      info: mock(() => {}),
-      warn: mock(() => {}),
-      error: mock(() => {}),
-    } as Logger;
-
     // Mock MintRequestProvider
     requestProvider = {
       getRequestFn: mock(() => undefined),
@@ -84,7 +74,7 @@ describe('WalletRestoreService', () => {
     // The stubbed load stores no mint info; Sweep reads the mint's array limit from it.
     (Wallet.prototype as any).getMintInfo = () => ({ maxArrayLength: 500 });
 
-    service = new WalletRestoreService(receive, transactionRunner, requestProvider, logger);
+    service = new WalletRestoreService(receive, transactionRunner, requestProvider);
   });
 
   describe('sweepKeyset', () => {
@@ -145,13 +135,7 @@ describe('WalletRestoreService', () => {
           lastCounterWithSignature: restored.lastCounterWithSignature,
         };
       });
-      service = new WalletRestoreService(
-        receive,
-        transactionRunner,
-        requestProvider,
-        logger,
-        creator,
-      );
+      service = new WalletRestoreService(receive, transactionRunner, requestProvider, creator);
       const originalCreateDeterministicData = OutputData.createDeterministicData;
       OutputData.createDeterministicData = () => {
         throw new Error('built-in deterministic creation must not be used');
@@ -466,19 +450,20 @@ describe('WalletRestoreService', () => {
     it('commits the proof at counter zero and publishes only committed changes', async () => {
       const repositories = new MemoryRepositories();
       await repositories.init();
-      const bus = new EventBus<CoreEvents>({ throwOnError: true });
-      const saved = mock(async () => {
-        expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(
-          1,
+      const bus = new EventBus<CoreEvents>();
+      const counters: Array<Promise<number | undefined>> = [];
+      bus.on('proofs:saved', () => {
+        counters.push(
+          repositories.counterRepository
+            .getCounter(mintUrl, keysetId)
+            .then((value) => value?.counter),
         );
         throw new Error('listener failed');
       });
-      bus.on('proofs:saved', saved);
       const restored = new WalletRestoreService(
         receive,
         new RepositoryCoreTransactionRunner(repositories),
         requestProvider,
-        logger,
         undefined,
         bus,
       );
@@ -496,7 +481,7 @@ describe('WalletRestoreService', () => {
       expect(proof?.state).toBe('pending');
       expect(proof?.unit).toBe('usd');
       await restored.restoreKeyset(mintUrl, wallet, keysetId, 'USD');
-      expect(saved).toHaveBeenCalledTimes(1);
+      expect(await Promise.all(counters)).toEqual([1]);
     });
 
     it.each(['UNSPENT', 'SPENT'] as const)(
@@ -504,20 +489,18 @@ describe('WalletRestoreService', () => {
       async (observation) => {
         const repositories = new MemoryRepositories();
         await repositories.init();
-        const bus = new EventBus<CoreEvents>({ throwOnError: true });
+        const bus = new EventBus<CoreEvents>();
         const state = observation === 'UNSPENT' ? 'ready' : 'spent';
-        const changed = mock(async (event: CoreEvents['proofs:state-changed']) => {
-          expect(event).toEqual({ mintUrl, secrets: ['pending'], state });
-          expect(
-            (await repositories.proofRepository.getProofBySecret(mintUrl, 'pending'))?.state,
-          ).toBe(state);
+        const changes: CoreEvents['proofs:state-changed'][] = [];
+        const observed = Promise.withResolvers<unknown>();
+        bus.on('proofs:state-changed', (event) => {
+          changes.push(event);
+          observed.resolve(repositories.proofRepository.getProofBySecret(mintUrl, 'pending'));
         });
-        bus.on('proofs:state-changed', changed);
         const restored = new WalletRestoreService(
           receive,
           new RepositoryCoreTransactionRunner(repositories),
           requestProvider,
-          logger,
           undefined,
           bus,
         );
@@ -532,11 +515,12 @@ describe('WalletRestoreService', () => {
         } as unknown as Wallet;
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
         expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
-        expect(changed).not.toHaveBeenCalled();
+        expect(changes).toHaveLength(0);
         remoteState = observation;
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
-        expect(changed).toHaveBeenCalledTimes(1);
+        expect(changes).toEqual([{ mintUrl, secrets: ['pending'], state }]);
+        expect(await observed.promise).toMatchObject({ state });
         expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(
           observation === 'UNSPENT' ? 1 : 0,
         );

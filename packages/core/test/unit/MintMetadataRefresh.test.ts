@@ -91,18 +91,15 @@ describe('MintService.refreshAndCommitIfStale', () => {
     const { repositories, events, remote, withTransaction, service, isTransactionOpen } =
       await environment();
     const published: string[] = [];
-    events.on('mint:metadata-refreshed', async () => {
-      expect(isTransactionOpen()).toBe(false);
-      expect((await repositories.mintRepository.getMintByUrl(mintUrl)).mintInfo.name).toBe(
-        'Refreshed',
-      );
-      published.push('refreshed');
+    const stored = Promise.withResolvers<CoreEvents['mint:updated']['mint']>();
+    const updated: CoreEvents['mint:updated'][] = [];
+    events.on('mint:metadata-refreshed', () => {
+      published.push(isTransactionOpen() ? 'uncommitted' : 'refreshed');
+      stored.resolve(repositories.mintRepository.getMintByUrl(mintUrl));
     });
-    events.on('mint:updated', async (metadata) => {
-      expect(isTransactionOpen()).toBe(false);
-      expect(metadata.keysets[0]?.active).toBe(false);
-      expect(metadata.mint.trusted).toBe(true);
-      published.push('updated');
+    events.on('mint:updated', (metadata) => {
+      published.push(isTransactionOpen() ? 'uncommitted' : 'updated');
+      updated.push(metadata);
     });
     const result = await service.refreshAndCommitIfStale(`${mintUrl}/`);
     expect(result.mint.mintInfo.name).toBe('Refreshed');
@@ -111,6 +108,9 @@ describe('MintService.refreshAndCommitIfStale', () => {
     ]);
     expect(withTransaction).toHaveBeenCalledTimes(1);
     expect(published).toEqual(['refreshed', 'updated']);
+    expect((await stored.promise).mintInfo.name).toBe('Refreshed');
+    expect(updated[0]!.keysets[0]?.active).toBe(false);
+    expect(updated[0]!.mint.trusted).toBe(true);
     await service.ensureUpdatedMint(mintUrl);
     expect(withTransaction).toHaveBeenCalledTimes(1);
   });

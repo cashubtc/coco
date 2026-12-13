@@ -27,6 +27,17 @@ export type { UnsubscribeHandler };
 
 export type SubscriptionCallback<TPayload = unknown> = (payload: TPayload) => void | Promise<void>;
 
+// The watcher may share a wire subscription with ordinary callbacks. Only it can tell
+// whether a previous SPENT was committed, so leave coalescing to that callback.
+const proofObservers = new WeakSet<SubscriptionCallback<never>>();
+
+export function includeRepeatedSpent<T>(
+  callback: SubscriptionCallback<T>,
+): SubscriptionCallback<T> {
+  proofObservers.add(callback);
+  return callback;
+}
+
 type PayloadForKind<K extends SubscriptionKind> =
   K extends `${infer M extends DefaultSupportedMintQuoteMethod}_mint_quote`
     ? MintMethodQuoteSnapshot<M>
@@ -242,6 +253,7 @@ export class SubscriptionManager {
   ): void {
     const method = mintQuoteMethodForKind(active.kind);
     let deliveredPayload = payload;
+    let repeatedSpent = false;
     if (method) {
       // The envelope was parsed for routing. Read raw mint amounts from the original text
       // before JS number rounding, or use the exact object already obtained by polling.
@@ -271,8 +283,10 @@ export class SubscriptionManager {
           const key = observation.Y ?? observation.quote ?? '';
           const expiry = typeof observation.expiry === 'number' ? observation.expiry || null : null;
           const signature = JSON.stringify([observation.state, expiry]);
-          if (active.lastSignatures.get(key) === signature) return;
-          active.lastSignatures.set(key, signature);
+          if (active.lastSignatures.get(key) === signature) {
+            if (active.kind !== 'proof_state' || observation.state !== 'SPENT') return;
+            repeatedSpent = true;
+          } else active.lastSignatures.set(key, signature);
         }
       }
       if (active.kind.endsWith('_melt_quote') && evt.normalizedPayload !== undefined) {
@@ -281,6 +295,7 @@ export class SubscriptionManager {
     }
 
     for (const cb of active.callbacks) {
+      if (repeatedSpent && !proofObservers.has(cb)) continue;
       try {
         Promise.resolve(cb(deliveredPayload)).catch((err) =>
           this.logger?.error('Subscription callback error', { mintUrl, subId, err }),

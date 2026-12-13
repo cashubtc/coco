@@ -16,12 +16,6 @@ interface OperationQuoteInterest {
   quoteId: string;
 }
 
-interface OperationCheckContext {
-  mintUrl: string;
-  method: MeltMethod;
-  quoteId: string;
-}
-
 interface OperationInterestRegistrar {
   registerOperationInterest(interest: MeltQuoteOperationInterest): void;
   removeOperationInterest(operationId: string): Promise<void>;
@@ -85,10 +79,6 @@ class MeltSettlementInterestRegistry {
     return true;
   }
 
-  has(operationId: string): boolean {
-    return this.quoteKeyByOperationId.has(operationId);
-  }
-
   get(operationId: string): OperationQuoteInterest | undefined {
     return this.operationById.get(operationId);
   }
@@ -119,12 +109,10 @@ export class MeltSettlementProcessor {
   private offMintSwapUpdated?: () => void;
   private readonly interests = new MeltSettlementInterestRegistry();
   private readonly inFlightOperationIds = new Set<string>();
-  private readonly followUpCheckByOperationId = new Map<string, OperationCheckContext>();
-  private readonly scheduledInitialCheckOperationIds = new Set<string>();
+  private readonly followUpChecks = new Set<string>();
   private readonly inFlightChecks = new Set<Promise<void>>();
   /** Interests whose last check was skipped because an active Mint Swap coordinates them. */
   private readonly awaitingParentStopIds = new Set<string>();
-  private readonly initialCheckTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
     meltOperations: MeltOperationService,
@@ -152,31 +140,17 @@ export class MeltSettlementProcessor {
     this.running = true;
     this.logger?.info('MeltSettlementProcessor started');
 
-    this.offPending = this.bus.on('melt-op:pending', async ({ operation }) => {
+    this.offPending = this.bus.on('melt-op:pending', ({ operation }) => {
       if (isPendingMeltOperation(operation)) {
         this.registerOperationInterest(operation);
       }
     });
 
-    this.offQuoteUpdated = this.bus.on(
-      'melt-quote:updated',
-      async ({ mintUrl, method, quoteId, quote }) => {
-        const operationIds = this.interests.getOperationIds(mintUrl, method, quoteId);
-        if (operationIds.length === 0) {
-          return;
-        }
-
-        await Promise.all(
-          operationIds.map((operationId) =>
-            this.checkInterestedOperation(operationId, {
-              mintUrl: quote.mintUrl,
-              method: quote.method,
-              quoteId: quote.quoteId,
-            }),
-          ),
-        );
-      },
-    );
+    this.offQuoteUpdated = this.bus.on('melt-quote:updated', ({ mintUrl, method, quoteId }) => {
+      for (const operationId of this.interests.getOperationIds(mintUrl, method, quoteId)) {
+        this.checkInterestedOperation(operationId);
+      }
+    });
 
     this.offFinalized = this.bus.on('melt-op:finalized', async ({ operationId }) => {
       await this.removeOperationInterest(operationId);
@@ -187,8 +161,11 @@ export class MeltSettlementProcessor {
     });
 
     // A stopped parent emits no child or quote event, so recheck the children it was coordinating.
-    this.offMintSwapUpdated = this.bus.on('mint-swap:updated', async ({ state }) => {
-      if (isMintSwapQuiescentState(state)) await this.recheckAwaitingParentStop();
+    this.offMintSwapUpdated = this.bus.on('mint-swap:updated', ({ state }) => {
+      if (!isMintSwapQuiescentState(state)) return;
+      for (const operationId of this.awaitingParentStopIds) {
+        this.checkInterestedOperation(operationId);
+      }
     });
 
     if (this.options.initializeExistingPendingOperationsOnStart) {
@@ -223,8 +200,6 @@ export class MeltSettlementProcessor {
     this.offRolledBack = undefined;
     this.offMintSwapUpdated = undefined;
 
-    for (const timer of this.initialCheckTimers) clearTimeout(timer);
-    this.initialCheckTimers.clear();
     while (this.inFlightChecks.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightChecks));
     }
@@ -232,8 +207,7 @@ export class MeltSettlementProcessor {
     const operationIds = this.interests.getAllOperationIds();
     await Promise.all(operationIds.map((operationId) => this.removeOperationInterest(operationId)));
     this.inFlightOperationIds.clear();
-    this.followUpCheckByOperationId.clear();
-    this.scheduledInitialCheckOperationIds.clear();
+    this.followUpChecks.clear();
     this.awaitingParentStopIds.clear();
     this.logger?.info('MeltSettlementProcessor stopped');
   }
@@ -272,9 +246,6 @@ export class MeltSettlementProcessor {
       quoteId: operation.quoteId,
     };
     const added = this.interests.add(operationInterest);
-    if (!added && !this.interestRegistrar) {
-      return;
-    }
 
     if (added) {
       this.logger?.debug('Registered melt settlement interest', {
@@ -289,11 +260,7 @@ export class MeltSettlementProcessor {
     // cached-evidence progression does not wait for trust checks or subscription acquisition.
     this.registerOperationWatchInterest(operationInterest);
 
-    this.scheduleInitialOperationCheck(operation.id, {
-      mintUrl,
-      method: operation.method,
-      quoteId: operation.quoteId,
-    });
+    this.checkInterestedOperation(operation.id);
   }
 
   private async removeOperationInterest(operationId: string): Promise<void> {
@@ -302,24 +269,13 @@ export class MeltSettlementProcessor {
       return;
     }
 
-    this.followUpCheckByOperationId.delete(operationId);
-    this.scheduledInitialCheckOperationIds.delete(operationId);
+    this.followUpChecks.delete(operationId);
     this.awaitingParentStopIds.delete(operationId);
     this.logger?.debug('Removed melt settlement interest', { operationId });
 
     if (this.interestRegistrar) {
       await this.removeOperationWatchInterest(this.interestRegistrar, operationId);
     }
-  }
-
-  private async recheckAwaitingParentStop(): Promise<void> {
-    const checks: Promise<void>[] = [];
-    for (const operationId of Array.from(this.awaitingParentStopIds)) {
-      const interest = this.interests.get(operationId);
-      if (!this.running || !interest) continue;
-      checks.push(this.checkInterestedOperation(operationId, interest));
-    }
-    await Promise.all(checks);
   }
 
   private registerOperationWatchInterest(operation: OperationQuoteInterest): void {
@@ -341,26 +297,6 @@ export class MeltSettlementProcessor {
     }
   }
 
-  private scheduleInitialOperationCheck(operationId: string, context: OperationCheckContext): void {
-    if (this.scheduledInitialCheckOperationIds.has(operationId)) {
-      return;
-    }
-
-    this.scheduledInitialCheckOperationIds.add(operationId);
-    const timer = setTimeout(() => {
-      this.initialCheckTimers.delete(timer);
-      this.scheduledInitialCheckOperationIds.delete(operationId);
-
-      if (!this.running || !this.interests.has(operationId)) {
-        return;
-      }
-
-      // Pending events are emitted before MeltOperationService releases its per-operation lock.
-      void this.checkInterestedOperation(operationId, context);
-    }, 0);
-    this.initialCheckTimers.add(timer);
-  }
-
   private async removeOperationWatchInterest(
     registrar: OperationInterestRegistrar,
     operationId: string,
@@ -375,49 +311,25 @@ export class MeltSettlementProcessor {
     }
   }
 
-  private checkInterestedOperation(
-    operationId: string,
-    quote: { mintUrl: string; method: MeltMethod; quoteId: string },
-  ): Promise<void> {
-    if (!this.running) return Promise.resolve();
-    const context = {
-      mintUrl: normalizeMintUrl(quote.mintUrl),
-      method: quote.method,
-      quoteId: quote.quoteId,
-    };
-
+  // The publisher may hold the operation lock. Only stop() waits for admitted checks.
+  private checkInterestedOperation(operationId: string): void {
+    if (!this.running || !this.interests.get(operationId)) return;
     if (this.inFlightOperationIds.has(operationId)) {
-      this.followUpCheckByOperationId.set(operationId, context);
-      this.logger?.debug('Melt settlement check already in flight', {
-        operationId,
-        mintUrl: context.mintUrl,
-        method: context.method,
-        quoteId: context.quoteId,
-      });
-      return Promise.resolve();
+      this.followUpChecks.add(operationId);
+      return;
     }
 
-    const check = this.runOperationCheckLoop(operationId, context);
-
+    const check = this.runOperationCheckLoop(operationId);
     this.inFlightChecks.add(check);
-    check.finally(() => {
-      this.inFlightChecks.delete(check);
-    });
-    return check;
+    void check.finally(() => this.inFlightChecks.delete(check));
   }
 
-  private async runOperationCheckLoop(
-    operationId: string,
-    initialContext: OperationCheckContext,
-  ): Promise<void> {
+  private async runOperationCheckLoop(operationId: string): Promise<void> {
     this.inFlightOperationIds.add(operationId);
-    let nextContext: OperationCheckContext | undefined = initialContext;
-
     try {
-      while (nextContext && this.running) {
-        const context = nextContext;
-        nextContext = undefined;
-
+      do {
+        const interest = this.interests.get(operationId);
+        if (!interest) return;
         try {
           // Mark before reading the parent so a parent stop committed during the read rechecks it.
           this.awaitingParentStopIds.add(operationId);
@@ -428,22 +340,15 @@ export class MeltSettlementProcessor {
         } catch (err) {
           this.logger?.warn('Failed to settle pending melt operation', {
             operationId,
-            mintUrl: context.mintUrl,
-            method: context.method,
-            quoteId: context.quoteId,
+            mintUrl: interest.mintUrl,
+            method: interest.method,
+            quoteId: interest.quoteId,
             err,
           });
         }
-
-        const followUpContext = this.followUpCheckByOperationId.get(operationId);
-        if (followUpContext) {
-          this.followUpCheckByOperationId.delete(operationId);
-          nextContext = followUpContext;
-        }
-      }
+      } while (this.followUpChecks.delete(operationId));
     } finally {
       this.inFlightOperationIds.delete(operationId);
-      this.followUpCheckByOperationId.delete(operationId);
     }
   }
 }

@@ -24,6 +24,7 @@ import type { MintSwapOperation } from '../../operations/mintSwap/MintSwapOperat
 import type { MintSwapOperationService } from '../../operations/mintSwap/MintSwapOperationService.ts';
 import type { WalletService } from '../../services/WalletService.ts';
 import type { Logger } from '../../logging/Logger.ts';
+import { ControlledSocket } from '../fixtures/ControlledSocket.ts';
 import { deferred, mintSwapRuntimeConfig } from '../fixtures/MintSwapRuntime.ts';
 import {
   mintSwapFixture,
@@ -167,19 +168,20 @@ describe('Mint Swap real runtime boundaries', () => {
         return outputProofs(child.outputData);
       },
     );
-    spyOn(Manager.prototype as unknown as Runtime, 'createSubscriptionManager').mockImplementation(
-      function (this: Runtime) {
-        return new SubscriptionManager(
-          new PollingTransport(
-            this.mintAdapter,
-            { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
-            undefined,
-            this.quoteLifecycle,
-          ),
+    const pollingOnly = spyOn(
+      Manager.prototype as unknown as Runtime,
+      'createSubscriptionManager',
+    ).mockImplementation(function (this: Runtime) {
+      return new SubscriptionManager(
+        new PollingTransport(
           this.mintAdapter,
-        );
-      },
-    );
+          { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
+          undefined,
+          this.quoteLifecycle,
+        ),
+        this.mintAdapter,
+      );
+    });
     if (!initialize) {
       sourceState = 'PAID';
       destinationState = 'PAID';
@@ -228,6 +230,7 @@ describe('Mint Swap real runtime boundaries', () => {
     managers.push(manager);
     return {
       manager,
+      restoreTransport: () => pollingOnly.mockRestore(),
       runtime: manager as unknown as Runtime,
       repo,
       fixture,
@@ -440,6 +443,30 @@ describe('Mint Swap real runtime boundaries', () => {
       databases.push(database);
       return new SqlStorageRepositories({ database: new SqliteDb({ database }) });
     }
+
+    it('waits for the same late recovery subscription across overlapping revocations', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mint-swap-untrust-'));
+      directories.push(directory);
+      const { manager, destinationMintUrl, sockets } = await startSwapWithSockets(
+        openStore(join(directory, 'wallet.sqlite')),
+      );
+      const { entered, release } = holdSubscriptionHandle(manager);
+      const completed: string[] = [];
+      const revoke = (id: string) =>
+        manager.mint.untrustMint(destinationMintUrl).then(() => completed.push(id));
+      const first = revoke('first');
+      const second = revoke('second');
+      try {
+        await within(entered.promise);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(completed).toEqual([]);
+      } finally {
+        release.resolve();
+        await within(Promise.all([first, second]));
+        await manager.dispose();
+      }
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    });
 
     /** Persist one parent state, then scan it from a new Session over the reopened database. */
     async function restartAndScan(
@@ -690,8 +717,7 @@ describe('Mint Swap real runtime boundaries', () => {
     setSourceState('PENDING');
     await manager.ops.mintSwap.execute('swap');
     expect((await manager.ops.melt.get('source-child'))?.state).toBe('pending');
-    // The pending child's initial check runs on a timer; let it skip so it cannot settle the child
-    // after the parent stops.
+    // Let the pending child's initial check skip while the parent is still active.
     await within(skips(1));
     setSourceState('PAID');
     // PAID is observed while the parent is active, so the processor leaves the child alone.
@@ -898,16 +924,59 @@ describe('Mint Swap real runtime boundaries', () => {
     });
   }
 
-  it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
-    const env = await setup();
-    let { manager, runtime } = env;
+  function holdSubscriptionHandle(manager: Manager) {
+    // A socket cannot hold local acquisition open. Gate only the return of its real handle.
+    const entered = deferred();
+    const release = deferred();
+    const subscribe = manager.subscriptions.subscribe.bind(manager.subscriptions);
+    spyOn(manager.subscriptions, 'subscribe').mockImplementation(async (...args) => {
+      const handle = await subscribe(...args);
+      entered.resolve();
+      await release.promise;
+      return handle;
+    });
+    return { entered, release };
+  }
+
+  async function startSwapWithSockets(
+    store?: Repositories,
+    initial: 'prepared' | 'source_pending' = 'source_pending',
+  ) {
+    const env = await setup({ repo: store });
+
     const { repo, fixture } = env;
-    env.setSourceState('PENDING');
-    await manager.ops.mintSwap.execute('swap');
-    await runtime.mintSwapOperationService.reconcileInBackground('swap');
-    const before = await manager.ops.mintSwap.get('swap');
-    await manager.dispose();
-    manager = await initializeCoco({
+    if (initial === 'source_pending') {
+      env.setSourceState('PENDING');
+      await env.manager.ops.mintSwap.execute('swap');
+      await env.manager.ops.mintSwap.refresh('swap');
+    } else {
+      env.setSourceState('UNPAID');
+      env.setDestinationState('UNPAID');
+    }
+    const before = await env.manager.ops.mintSwap.get('swap');
+    expect(before?.state).toBe(initial);
+    await env.manager.dispose();
+    env.restoreTransport();
+    const { sourceMintUrl, destinationMintUrl } = fixture.parent;
+    const sockets = new Map<string, ControlledSocket[]>();
+    const notifications: { mintUrl: string; connections: number }[] = [];
+    const manager = await initializeCoco({
+      webSocketFactory: (url) => {
+        const mintUrl = 'https://' + new URL(url).host;
+        const socket = new ControlledSocket();
+        sockets.set(mintUrl, [...(sockets.get(mintUrl) ?? []), socket]);
+        return socket;
+      },
+      plugins: [
+        {
+          name: 'observe-revocation',
+          onInit: (ctx) =>
+            ctx.on('mint:untrusted', ({ mintUrl }) => {
+              // A plugin registered before the watchers already sees local recovery setup.
+              notifications.push({ mintUrl, connections: sockets.get(mintUrl)?.length ?? 0 });
+            }),
+        },
+      ],
       repo,
       seedGetter: async () => new Uint8Array(64).fill(2),
       ...mintSwapRuntimeConfig,
@@ -922,30 +991,172 @@ describe('Mint Swap real runtime boundaries', () => {
       },
     });
     managers.push(manager);
-    runtime = manager as unknown as Runtime;
     expect(await manager.ops.mintSwap.get('swap')).toEqual(before);
-    await manager.mint.untrustMint(fixture.parent.sourceMintUrl);
-    await manager.mint.untrustMint(fixture.parent.destinationMintUrl);
-    const subscriptions = manager.subscriptions as unknown as {
-      subscriptions: Map<string, { mintUrl: string; filters: string[] }>;
-    };
-    const active = [...subscriptions.subscriptions.values()];
-    expect(
-      active.some(
-        (sub) =>
-          sub.mintUrl === fixture.parent.sourceMintUrl && sub.filters.includes('source-quote'),
-      ),
-    ).toBe(true);
-    expect(
-      active.some(
-        (sub) =>
-          sub.mintUrl === fixture.parent.destinationMintUrl &&
-          sub.filters.includes('destination-quote'),
-      ),
-    ).toBe(true);
-    const observed = await runtime.quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-      { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'destination-quote' },
-      { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'unrelated' },
+    return { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl };
+  }
+
+  it.each(['memory', 'sqlite'] as const)(
+    'restores both newly authorized quotes between parent scans (%s)',
+    async (backend) => {
+      const database = backend === 'sqlite' ? new Database(':memory:') : undefined;
+      const store =
+        database && new SqlStorageRepositories({ database: new SqliteDb({ database }) });
+      const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
+        await startSwapWithSockets(store, 'prepared');
+      try {
+        env.setSourceState('PENDING');
+        await manager.ops.mintSwap.execute('swap');
+        const pending = await manager.ops.mintSwap.refresh('swap');
+        expect(pending.state).toBe('source_pending');
+        env.sourceCheck.mockClear();
+        env.destinationCheck.mockClear();
+        for (const [mint, kind, quote] of [
+          [destinationMintUrl, 'bolt11_mint_quote', 'destination-quote'],
+          [sourceMintUrl, 'bolt11_melt_quote', 'source-quote'],
+        ] as const) {
+          const original = sockets.get(mint)![0]!;
+          await manager.mint.untrustMint(mint);
+          expect(original.closed).toBe(true);
+          expect(sockets.get(mint)).toHaveLength(2);
+          const replacement = sockets.get(mint)![1]!;
+          replacement.emit('open');
+          expect(replacement.requests.map((request) => request.params)).toEqual([
+            expect.objectContaining({ kind, filters: [quote] }),
+          ]);
+        }
+        expect(await manager.ops.mintSwap.get('swap')).toEqual(pending);
+        expect(env.melt).toHaveBeenCalledTimes(1);
+        expect(env.issuance).not.toHaveBeenCalled();
+        // Hybrid transport makes one initial poll for each replacement.
+        expect(env.sourceCheck.mock.calls.map(([, quote]) => quote)).toEqual(['source-quote']);
+        expect(env.destinationCheck.mock.calls.map(([, , quote]) => quote)).toEqual([
+          'destination-quote',
+        ]);
+      } finally {
+        await manager.dispose();
+        database?.close();
+      }
+    },
+  );
+
+  async function stopPendingSwap(manager: Manager, repo: Repositories, destinationMintUrl: string) {
+    const destination = await manager.quotes.mint.get({
+      mintUrl: destinationMintUrl,
+      quoteId: 'destination-quote',
+    });
+    if (destination?.method !== 'bolt11') throw new Error('Missing destination quote');
+    // Contradictory accounting stops the parent without completing either quote.
+    await repo.mintQuoteRepository.upsertMintQuote({ ...destination, amount: Amount.from(9) });
+    expect((await manager.ops.mintSwap.refresh('swap')).state).toBe('needs_attention');
+  }
+
+  it('does not reinstall a stopped parent after an overlapping revocation retires a late handle', async () => {
+    const { env, manager, destinationMintUrl, sockets } = await startSwapWithSockets();
+    const { entered, release } = holdSubscriptionHandle(manager);
+    const first = manager.mint.untrustMint(destinationMintUrl);
+    try {
+      await within(entered.promise);
+      const second = manager.mint.untrustMint(destinationMintUrl);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sockets.get(destinationMintUrl)![1]!.closed).toBe(true);
+      await stopPendingSwap(manager, env.repo, destinationMintUrl);
+      release.resolve();
+      await within(Promise.all([first, second]));
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it('withdraws recovery when the parent stops between scans', async () => {
+    const { env, manager, sockets, sourceMintUrl, destinationMintUrl } =
+      await startSwapWithSockets();
+    await stopPendingSwap(manager, env.repo, destinationMintUrl);
+    for (const mint of [sourceMintUrl, destinationMintUrl]) {
+      await manager.mint.untrustMint(mint);
+      expect(sockets.get(mint)).toHaveLength(1);
+      expect(sockets.get(mint)![0]!.closed).toBe(true);
+    }
+    expect(env.melt).toHaveBeenCalledTimes(1);
+    expect(env.issuance).not.toHaveBeenCalled();
+  });
+
+  it('publishes revocation before a later trust decision while local setup is delayed', async () => {
+    const { manager, destinationMintUrl } = await startSwapWithSockets();
+    const events: string[] = [];
+    const { entered, release } = holdSubscriptionHandle(manager);
+    const listener = deferred();
+    manager.once('mint:untrusted', async () => {
+      events.push('untrusted');
+      await listener.promise;
+    });
+    manager.once('mint:trusted', () => {
+      events.push('trusted');
+    });
+    const revoke = manager.mint.untrustMint(destinationMintUrl);
+    try {
+      await within(entered.promise);
+      const trust = manager.mint.trustMint(destinationMintUrl + '/');
+      // Let the later command run while the replacement's real handle is held.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      await within(Promise.all([revoke, trust]));
+      expect(events).toEqual(['untrusted', 'trusted']);
+      expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(true);
+    } finally {
+      release.resolve();
+      listener.resolve();
+    }
+  });
+
+  it('rebuilds exact parent observations after Manager closes an untrusted mint', async () => {
+    const { env, manager, sockets, notifications, sourceMintUrl, destinationMintUrl } =
+      await startSwapWithSockets();
+    env.setDestinationState('UNPAID');
+    await manager.quotes.mint.import({
+      mintUrl: destinationMintUrl,
+      method: 'bolt11',
+      quote: env.destinationResponse('unrelated'),
+    });
+    const [source] = sockets.get(sourceMintUrl)!;
+    const [destination] = sockets.get(destinationMintUrl)!;
+    await manager.mint.untrustMint(sourceMintUrl);
+    expect(source!.closed).toBe(true);
+    expect(destination!.closed).toBe(false);
+    expect(sockets.get(sourceMintUrl)).toHaveLength(2);
+    const sourceRecovery = sockets.get(sourceMintUrl)![1]!;
+    // No socket opens or acknowledges anything until after the command returns.
+    sourceRecovery.emit('open');
+    expect(sourceRecovery.requests.map((r) => r.params)).toEqual([
+      expect.objectContaining({ kind: 'bolt11_melt_quote', filters: ['source-quote'] }),
+    ]);
+    await manager.mint.untrustMint(destinationMintUrl);
+    expect(destination!.closed).toBe(true);
+    expect(sourceRecovery.closed).toBe(false);
+    expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    const destinationRecovery = sockets.get(destinationMintUrl)![1]!;
+    destinationRecovery.emit('open');
+    expect(destinationRecovery.requests.map((r) => r.params)).toEqual([
+      expect.objectContaining({ kind: 'bolt11_mint_quote', filters: ['destination-quote'] }),
+    ]);
+    expect(notifications).toEqual([
+      { mintUrl: sourceMintUrl, connections: 2 },
+      { mintUrl: destinationMintUrl, connections: 2 },
+    ]);
+    expect(await manager.mint.isTrustedMint(sourceMintUrl)).toBe(false);
+    expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(false);
+    await expect(
+      manager.quotes.mint.import({
+        mintUrl: destinationMintUrl,
+        method: 'bolt11',
+        quote: env.destinationResponse('unrelated'),
+      }),
+    ).rejects.toThrow('not trusted');
+    env.setDestinationState('PAID');
+    const { quoteLifecycle } = manager as unknown as Runtime;
+    const observed = await quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+      { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
+      { mintUrl: destinationMintUrl, quoteId: 'unrelated' },
     ]);
     expect(
       observed.outcomes.find((value) => value.identity.quoteId === 'destination-quote')?.status,
@@ -953,13 +1164,11 @@ describe('Mint Swap real runtime boundaries', () => {
     expect(observed.outcomes.find((value) => value.identity.quoteId === 'unrelated')?.status).toBe(
       'failed',
     );
-    expect(
-      (await repo.mintRepository.getMintByUrl(fixture.parent.destinationMintUrl))?.trusted,
-    ).toBe(false);
+    expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(false);
     await manager.dispose();
     await expect(
-      runtime.quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-        { mintUrl: fixture.parent.destinationMintUrl, quoteId: 'destination-quote' },
+      quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+        { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
       ]),
     ).rejects.toThrow('not trusted');
   });
@@ -1026,21 +1235,13 @@ describe('Mint Swap real runtime boundaries', () => {
         }));
         spyOn(Date, 'now').mockReturnValue(1_000_000);
       }
-      let called = false;
-      const unblock = deferred();
-      const off = manager.on(event, async () => {
-        if (called) return;
-        called = true;
-        await Promise.race([manager.ops.mintSwap.refresh('swap'), unblock.promise]);
+      const refreshed = deferred<MintSwapOperation>();
+      manager.once(event, async () => {
+        refreshed.resolve(manager.ops.mintSwap.refresh('swap'));
+        await refreshed.promise;
       });
-      try {
-        await within(manager.ops.mintSwap.execute('swap'));
-        expect((await within(manager.ops.mintSwap.refresh('swap'))).state).toBe('completed');
-        expect(called).toBe(true);
-      } finally {
-        off();
-        unblock.resolve();
-      }
+      await within(manager.ops.mintSwap.execute('swap'));
+      expect((await within(refreshed.promise)).state).toBe('completed');
     });
   }
 
@@ -1064,23 +1265,24 @@ describe('Mint Swap real runtime boundaries', () => {
       state: 'UNPAID',
     }));
     const events: string[] = [];
-    const unblock = deferred();
-    const off = (['mint-quote:updated', 'melt-quote:updated'] as const).map((event) =>
-      manager.on(event, async () => {
+    const refreshes: Promise<MintSwapOperation>[] = [];
+    for (const event of ['mint-quote:updated', 'melt-quote:updated'] as const) {
+      manager.once(event, async () => {
         events.push(event);
-        await Promise.race([manager.ops.mintSwap.refresh('created-swap'), unblock.promise]);
-      }),
-    );
-    try {
-      expect(
-        (await within(manager.ops.mintSwap.prepare({ ...fixture.parent, id: 'created-swap' })))
-          .state,
-      ).toBe('prepared');
-      expect(events).toEqual(['mint-quote:updated', 'melt-quote:updated']);
-    } finally {
-      off.forEach((unsubscribe) => unsubscribe());
-      unblock.resolve();
+        const refresh = manager.ops.mintSwap.refresh('created-swap');
+        refreshes.push(refresh);
+        await refresh;
+      });
     }
+    const prepared = await within(
+      manager.ops.mintSwap.prepare({ ...fixture.parent, id: 'created-swap' }),
+    );
+    expect(prepared.state).toBe('prepared');
+    expect(events).toEqual(['mint-quote:updated', 'melt-quote:updated']);
+    expect((await within(Promise.all(refreshes))).map((op) => op.state)).toEqual([
+      'prepared',
+      'prepared',
+    ]);
   });
 
   it('settles a shared wallet build before publishing its metadata events', async () => {
@@ -1092,19 +1294,15 @@ describe('Mint Swap real runtime boundaries', () => {
       keysets: await repo.keysetRepository.getKeysetsByMintUrl(mintUrl),
       observedAt: 10_000,
     }));
-    let called = false;
-    const unblock = deferred();
-    const off = manager.on('mint:metadata-refreshed', async ({ mintUrl }) => {
-      called = true;
-      await Promise.race([runtime.walletService.getWallet(mintUrl, 'sat'), unblock.promise]);
+    const nested = deferred<Wallet>();
+    manager.once('mint:metadata-refreshed', async ({ mintUrl }) => {
+      nested.resolve(runtime.walletService.getWallet(mintUrl, 'sat'));
+      await nested.promise;
     });
-    try {
-      await within(runtime.walletService.getWallet(fixture.parent.destinationMintUrl, 'sat'));
-      expect(called).toBe(true);
-    } finally {
-      off();
-      unblock.resolve();
-    }
+    const wallet = await within(
+      runtime.walletService.getWallet(fixture.parent.destinationMintUrl, 'sat'),
+    );
+    expect(await within(nested.promise)).toBe(wallet);
   });
 
   it('does not log listener errors or quote/proof event payloads', async () => {
@@ -1157,22 +1355,14 @@ describe('Mint Swap real runtime boundaries', () => {
         return env.sourceResponse();
       },
     );
-    let called = false;
-    const unblock = deferred();
-    const off = manager.on('melt-quote:updated', async () => {
-      if (called) return;
-      called = true;
-      await Promise.race([manager.ops.mintSwap.refresh('swap'), unblock.promise]);
+    const refreshed = deferred<MintSwapOperation>();
+    manager.once('melt-quote:updated', async () => {
+      refreshed.resolve(manager.ops.mintSwap.refresh('swap'));
+      await refreshed.promise;
     });
-    try {
-      await within(manager.ops.mintSwap.execute('swap'));
-      expect((await within(manager.ops.mintSwap.refresh('swap'))).state).toBe('completed');
-      expect(called).toBe(true);
-      expect(payment).toHaveBeenCalledTimes(1);
-    } finally {
-      off();
-      unblock.resolve();
-    }
+    await within(manager.ops.mintSwap.execute('swap'));
+    expect((await within(refreshed.promise)).state).toBe('completed');
+    expect(payment).toHaveBeenCalledTimes(1);
   });
 
   for (const leg of ['source', 'destination'] as const) {

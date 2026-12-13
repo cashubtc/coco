@@ -5,14 +5,12 @@ import type { SweepKeysetResult, SweepKeysetSummary } from '../models/Sweep.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import type { EventBus, CoreEvents } from '../events/index.ts';
 import { applyRestoreResult } from '../operations/restore/RestoreTransitions.ts';
-import type { Logger } from '../logging/Logger.ts';
 import type { MintRequestProvider } from '../infra/MintRequestProvider.ts';
 import { DEFAULT_UNIT, normalizeUnit } from '../amounts.ts';
 
 export class WalletRestoreService {
   private readonly transactionRunner: CoreTransactionRunner;
   private readonly requestProvider: MintRequestProvider;
-  private readonly logger?: Logger;
   private readonly outputDataCreator?: OutputDataCreator;
 
   // Restore scan defaults. The batch size is capped at the mint's advertised array limit.
@@ -28,13 +26,11 @@ export class WalletRestoreService {
     >,
     transactionRunner: CoreTransactionRunner,
     requestProvider: MintRequestProvider,
-    logger?: Logger,
     outputDataCreator?: OutputDataCreator,
     private readonly eventBus?: EventBus<CoreEvents>,
   ) {
     this.transactionRunner = transactionRunner;
     this.requestProvider = requestProvider;
-    this.logger = logger;
     this.outputDataCreator = outputDataCreator;
   }
 
@@ -183,15 +179,15 @@ export class WalletRestoreService {
         nextCounter,
       }),
     );
-    if (result.counter) await this.publishCommittedEvent('counter:updated', result.counter);
+    if (result.counter) this.eventBus?.emit('counter:updated', result.counter);
     if (result.inserted.length)
-      await this.publishCommittedEvent('proofs:saved', {
+      this.eventBus?.emit('proofs:saved', {
         mintUrl,
         keysetId,
         proofs: result.inserted,
       });
     for (const proof of result.updated)
-      await this.publishCommittedEvent('proofs:state-changed', {
+      this.eventBus?.emit('proofs:state-changed', {
         mintUrl,
         secrets: [proof.secret],
         state: proof.state,
@@ -243,16 +239,5 @@ export class WalletRestoreService {
       counter += starts.length * batchSize;
     }
     return { proofs, lastCounterWithSignature };
-  }
-
-  private async publishCommittedEvent<E extends keyof CoreEvents>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.eventBus?.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.logger?.warn('Restore committed but event delivery failed', { event, error });
-    }
   }
 }
