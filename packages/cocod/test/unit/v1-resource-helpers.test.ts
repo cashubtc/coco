@@ -70,10 +70,15 @@ describe('shared resource availability', () => {
     });
     for (const [status, httpStatus, code, retryable] of cases) {
       const runtime = unavailableRuntime(status);
-      const bound = route.bind({ runtime });
+      const bound = route.bind({ runtime, eventKeepAliveIntervalMs: 5_000 });
       expect(bound.assertAvailable).toBeDefined();
       for (const check of [
-        () => bound.handler(null, { request: new Request('http://localhost/v1/test'), params: {} }),
+        () =>
+          bound.handler(null, {
+            request: new Request('http://localhost/v1/test'),
+            params: {},
+            reauthorize: async () => true,
+          }),
         () => bound.assertAvailable!(),
       ]) {
         let failure: unknown;

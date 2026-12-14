@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { openStream } from '../helpers/resource-events.js';
 import { PaymentRequest } from '@cashu/cashu-ts';
 import { Amount } from '@cashu/coco-core';
 
@@ -186,6 +187,7 @@ describe.skipIf(!mintUrl)('v1 funded transfers with real Mint, core and SQLite',
       const sender = await startWalletHarness({ mintUrl });
       const receiver = await startWalletHarness({ mintUrl });
       await fund(sender);
+      const stream = await openStream(sender);
       const amount = forceSwap ? 16 : 64;
       const prepared = await prepare(sender, { amount: String(amount), unit, forceSwap });
       expect(prepared).toMatchObject({
@@ -195,6 +197,24 @@ describe.skipIf(!mintUrl)('v1 funded transfers with real Mint, core and SQLite',
         fee: String(forceSwap ? fee : 0),
       });
       const token = await execute(sender, prepared);
+      // Inspect the actual frames before any client parsing could strip fields.
+      let pending = false;
+      let balance = false;
+      while (!pending || !balance) {
+        const frame = await stream.frame();
+        if (frame === null) throw new Error('Stream closed before Send notifications');
+        if (!frame.startsWith('data: ')) continue;
+        expect(frame).not.toContain(token);
+        const event = JSON.parse(frame.slice(6));
+        assertSafe(event);
+        if (event.type === 'balance.updated') balance = true;
+        if (
+          event.type === 'history.updated' &&
+          event.data.operationId === prepared.id &&
+          event.data.state === 'pending'
+        )
+          pending = true;
+      }
       await receive(receiver, token, amount - fee);
       const refreshed = await document<SendOperationDocument>(
         await sender.call('POST', `/v1/operations/send/${prepared.id}/refresh`),
