@@ -173,7 +173,9 @@ describe('MeltOperationService coordinator', () => {
         recordMeltQuoteObservation: mock(async (value: any) => value),
       },
       mintService: { refreshAndCommitIfStale: mock(async () => ({ keysets: [] })) },
-      walletService: { getWalletWithActiveKeysetId: mock(async () => ({ wallet: {} })) },
+      walletService: {
+        getWallet: mock(async () => ({})),
+      },
       mintAdapter: {},
       eventBus: bus,
     };
@@ -365,8 +367,8 @@ describe('MeltOperationService coordinator', () => {
       async (_mintUrl: string, secrets: string[]) =>
         secrets.includes(inputProof.secret) ? [inputProof] : [],
     );
-    dependencies.walletService.getWalletWithActiveKeysetId = mock(async () => ({
-      wallet: { checkProofsStates: mock(async () => [{ state: 'UNSPENT' }]) },
+    dependencies.walletService.getWallet = mock(async () => ({
+      checkProofsStates: mock(async () => [{ state: 'UNSPENT' }]),
     }));
 
     await expect(
@@ -384,8 +386,8 @@ describe('MeltOperationService coordinator', () => {
       async (_mintUrl: string, secrets: string[]) =>
         secrets.includes(inputProof.secret) ? [inputProof] : [],
     );
-    dependencies.walletService.getWalletWithActiveKeysetId = mock(async () => ({
-      wallet: { checkProofsStates: mock(async () => [{ state: 'UNSPENT' }]) },
+    dependencies.walletService.getWallet = mock(async () => ({
+      checkProofsStates: mock(async () => [{ state: 'UNSPENT' }]),
     }));
 
     await new MeltOperationService(dependencies).recoverExecutingOperation(current);
@@ -401,11 +403,9 @@ describe('MeltOperationService coordinator', () => {
       async (_mintUrl: string, secrets: string[]) =>
         secrets.includes(inputProof.secret) ? [inputProof] : [],
     );
-    dependencies.walletService.getWalletWithActiveKeysetId = mock(async () => ({
-      wallet: {
-        mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
-        checkProofsStates: mock(async () => [{ state: 'SPENT' }]),
-      },
+    dependencies.walletService.getWallet = mock(async () => ({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
+      checkProofsStates: mock(async () => [{ state: 'SPENT' }]),
     }));
 
     await expect(
@@ -422,11 +422,9 @@ describe('MeltOperationService coordinator', () => {
     dependencies.quoteLifecycle.refreshMeltQuoteById = mock(async () => quote('UNPAID'));
     dependencies.proofQueries.getProofsBySecrets = mock(async () => []);
     const checkProofsStates = mock(async () => []);
-    dependencies.walletService.getWalletWithActiveKeysetId = mock(async () => ({
-      wallet: {
-        mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
-        checkProofsStates,
-      },
+    dependencies.walletService.getWallet = mock(async () => ({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
+      checkProofsStates,
     }));
 
     await expect(
@@ -492,7 +490,7 @@ describe('MeltOperationService coordinator', () => {
           : proofs.map(() => ({ state: 'UNSPENT' })),
       ),
     };
-    dependencies.walletService.getWalletWithActiveKeysetId = mock(async () => ({ wallet }));
+    dependencies.walletService.getWallet = mock(async () => wallet);
 
     await new MeltOperationService(dependencies).recoverExecutingOperation(current);
 

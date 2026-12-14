@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { initializeCoco, type Manager } from '../../Manager.ts';
 import { ControlledSocket } from '../fixtures/ControlledSocket.ts';
+import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { createBatchMintHarness } from '../fixtures/BatchMintHarness.ts';
 
@@ -78,10 +79,7 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     restore();
   });
 
-  async function start(
-    mode: 'hybrid' | 'polling' = 'hybrid',
-    mintWatcherRepo?: MemoryRepositories,
-  ) {
+  async function start(mode: 'hybrid' | 'polling' = 'hybrid', mintWatcherRepo?: Repositories) {
     const ws = globalThis.WebSocket;
     if (mode === 'polling') globalThis.WebSocket = undefined as unknown as typeof WebSocket;
     try {

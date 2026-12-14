@@ -202,7 +202,7 @@ describe('Mint Swap Manager runtime', () => {
       automatic: false,
       prepare: true,
     });
-    fixture.setDestinationState('ISSUED');
+    fixture.setDestinationState('PAID');
     const entered = deferred();
     const release = deferred();
     const issue = fixture.dependencies.mintHandlerProvider.get('bolt11').execute;
@@ -219,9 +219,10 @@ describe('Mint Swap Manager runtime', () => {
       MintSwapChildOperationError,
     );
     release.resolve();
-    const parent = await execution;
-    expect(parent.state).toBe('completed');
+    expect((await execution).state).toBe('destination_pending');
     expect((await manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+    fixture.setDestinationState('ISSUED');
+    expect((await manager.ops.mintSwap.refresh('swap')).state).toBe('completed');
     expect(issuance).toHaveBeenCalledTimes(1);
   });
 

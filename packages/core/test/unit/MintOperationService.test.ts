@@ -386,17 +386,18 @@ describe('MintOperationService', () => {
     } as unknown as MintService;
 
     walletService = {
-      getWalletWithActiveKeysetId: mock(async (_mintUrl: string, unit: string) => ({
-        wallet: {
-          createMintQuote: mock(async (_method: string, payload: { amount: bigint }) => ({
-            quote: quoteId,
-            request: 'lnbc1test',
-            amount: Amount.from(payload.amount),
-            unit,
-            expiry: Math.floor(Date.now() / 1000) + 3600,
-            state: 'UNPAID',
-          })),
-        },
+      getWalletWithActiveKeysetId: async (url: string, unit: string) => ({
+        wallet: await walletService.getWallet(url, unit),
+      }),
+      getWallet: mock(async (_mintUrl: string, unit: string) => ({
+        createMintQuote: mock(async (_method: string, payload: { amount: bigint }) => ({
+          quote: quoteId,
+          request: 'lnbc1test',
+          amount: Amount.from(payload.amount),
+          unit,
+          expiry: Math.floor(Date.now() / 1000) + 3600,
+          state: 'UNPAID',
+        })),
       })),
     } as unknown as WalletService;
 
@@ -2590,12 +2591,12 @@ describe('MintOperationService', () => {
     const pendingOp = makePendingOp('pending-2');
     await operationRepo.create(pendingOp);
     (handler.execute as Mock<any>).mockResolvedValueOnce({ status: 'ALREADY_ISSUED' });
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValueOnce({
-      wallet: { mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) } },
+    (walletService.getWallet as Mock<any>).mockResolvedValueOnce({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
     });
     // The execution wallet is opened first, then restore opens its own remote context.
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValueOnce({
-      wallet: { mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) } },
+    (walletService.getWallet as Mock<any>).mockResolvedValueOnce({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
     });
     await expect(service.execute(pendingOp.id)).rejects.toThrow('allocated outputs');
     expect((await operationRepo.getById(pendingOp.id))?.state).toBe('executing');
@@ -2634,16 +2635,16 @@ describe('MintOperationService', () => {
 
   it('observes pending operations without resolving a wallet instance', async () => {
     const pendingOp = makePendingOp('pending-without-wallet-instance');
-    const getWalletWithActiveKeysetId = mock(async () => {
+    const getWallet = mock(async () => {
       throw new Error('Wallet instance is unavailable');
     });
-    walletService.getWalletWithActiveKeysetId = getWalletWithActiveKeysetId;
+    walletService.getWallet = getWallet;
     await operationRepo.create(pendingOp);
 
     const result = await service.observePendingOperation(pendingOp.id);
 
     expect(result.category).toBe('waiting');
-    expect(getWalletWithActiveKeysetId).not.toHaveBeenCalled();
+    expect(getWallet).not.toHaveBeenCalled();
   });
 
   it('checkPendingOperation leaves unpaid operations pending', async () => {
@@ -2681,11 +2682,8 @@ describe('MintOperationService', () => {
         pubkey: '',
       }),
     );
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValue({
-      wallet: {
-        mintProofs: mock(async () => outputProofs(pendingOp)),
-      } as unknown as Wallet,
-      keysetId,
+    (walletService.getWallet as Mock<any>).mockResolvedValue({
+      mintProofs: mock(async () => outputProofs(pendingOp)),
     });
     const failed = mock(() => {});
     eventBus.on('mint-op:failed', failed);
@@ -2722,6 +2720,7 @@ describe('MintOperationService', () => {
       }),
     });
 
+    await proofRepo.saveProofs(mintUrl, [toCoreProof('out-1', pendingOp.id)]);
     const result = await service.checkPendingOperation(pendingOp.id);
     const stored = await operationRepo.getById(pendingOp.id);
 
@@ -2811,6 +2810,8 @@ describe('MintOperationService', () => {
     expect(storedOperation?.state).toBe('failed');
     expect(storedOperation?.terminalFailure?.code).toBe('invalid_quote');
     expect(storedQuote?.request).toBe('lnbc1test');
+    expect(await service.claimMintQuote(mintUrl, 'bolt11', quoteId)).toEqual([]);
+    expect(handler.execute).not.toHaveBeenCalled();
   });
 
   it('classifies pending work from the resolved quote after ignoring invalid accounting', async () => {

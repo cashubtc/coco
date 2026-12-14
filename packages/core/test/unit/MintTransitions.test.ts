@@ -434,4 +434,78 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       'executing',
     );
   });
+
+  describe('retired output keysets', () => {
+    const replacementId = testMintKeysetId('sat', { input_fee_ppk: 100 });
+    const setActive = (id: string, active: boolean, feePpk = 0) =>
+      repositories.keysetRepository.addKeyset({
+        mintUrl,
+        id,
+        unit: 'sat',
+        keypairs: testMintKeypairs,
+        active,
+        feePpk,
+      });
+
+    it.each([...methods])(
+      'fails a claimable pending %s Mint on an inactive keyset and allows preparing a fresh operation',
+      async (method) => {
+        const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-1', method)));
+        await setActive(keysetId, false);
+        await setActive(replacementId, true, 100);
+
+        const result = await runner.run((tx) =>
+          tx.perform(beginMintExecution, { operationId: 'mint-1', now: 2000 }),
+        );
+
+        expect(result.changed).toBe(true);
+        expect(result.operation.state).toBe('failed');
+        if (result.operation.state !== 'failed') throw new Error('Expected failed');
+        expect(result.operation.terminalFailure?.code).toBe('output_keyset_inactive');
+        expect(result.operation.outputData).toEqual(prepared.operation.outputData);
+        expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(
+          1,
+        );
+
+        const fresh = await runner.run((tx) =>
+          tx.perform(prepareMint, {
+            ...input('mint-2', method),
+            activeKeys: { id: replacementId, unit: 'sat', keys: testMintKeypairs },
+            now: 3000,
+          }),
+        );
+        expect(fresh.changed).toBe(true);
+        expect(fresh.operation.state).toBe('pending');
+        expect(fresh.operation.outputData.keep[0]?.blindedMessage.id).toBe(replacementId);
+      },
+    );
+
+    it('advances a pending Mint whose quote is already complete to restore-only executing with outputs intact', async () => {
+      const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-complete')));
+      await repositories.mintQuoteRepository.upsertMintQuote(
+        mintQuoteFromBolt11Fixture(mintUrl, {
+          quote: 'bolt11',
+          request: 'lnbc1test',
+          amount: Amount.from(8),
+          unit: 'sat',
+          state: 'ISSUED',
+          amount_paid: Amount.from(8),
+          amount_issued: Amount.from(8),
+          expiry: 9999999999,
+        }),
+      );
+      await setActive(keysetId, false);
+
+      const result = await runner.run((tx) =>
+        tx.perform(beginMintExecution, { operationId: 'mint-complete', now: 2000 }),
+      );
+
+      expect(result.changed).toBe(true);
+      expect(result.restoreOnly).toBe(true);
+      expect(result.operation.state).toBe('executing');
+      expect(result.operation.state === 'executing' && result.operation.outputData).toEqual(
+        prepared.operation.outputData,
+      );
+    });
+  });
 });

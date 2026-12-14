@@ -77,7 +77,7 @@ export interface MeltOperationServiceDependencies {
   loadSeed: () => Promise<Uint8Array>;
   quoteLifecycle: MeltQuoteLifecycle;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   mintAdapter: MintAdapter;
   eventBus: EventBus<CoreEvents>;
   logger?: Logger;
@@ -251,6 +251,7 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
+      await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
       const authorizationNow = Date.now();
       const authorization = await this.runChecked(
         operationId,
@@ -269,11 +270,11 @@ export class MeltOperationService {
       let meltInputs = authorization.inputProofs;
       try {
         const handler = this.dependencies.handlerProvider.get(executing.method);
-        const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-          executing.mintUrl,
-          executing.unit,
-        );
         if (executing.needsSwap) {
+          const wallet = await this.dependencies.walletService.getWallet(
+            executing.mintUrl,
+            executing.unit,
+          );
           const swapped = await handler.swap({
             operation: executing as any,
             wallet,
@@ -751,7 +752,7 @@ export class MeltOperationService {
       operation.mintUrl,
       operation.inputProofSecrets,
     );
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
     );
