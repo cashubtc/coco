@@ -360,7 +360,8 @@ const ops: OpsApi = { send, receive, mint, melt, mintSwap };
 Use `manager.ops` directly when working with a Coco Session.
 
 - `send`: `prepare`, `execute`, `get`, `listPrepared`, `listInFlight`,
-  `refresh`, `cancel`, `reclaim`, plus `recovery` and `diagnostics`
+  `refresh`, `cancel`, `reclaim`, plus `recovery` and `diagnostics`. Use `refresh(id)`
+  to recover one interrupted execution or reclaim, or to check a pending token.
 - `receive`: `prepare`, `execute`, `get`, `listPrepared`, `listInFlight`,
   `refresh`, `cancel`, plus `recovery` and `diagnostics`
 - `mint`: `prepare`, `execute`, `get`, `listByQuote`,
@@ -368,11 +369,12 @@ Use `manager.ops` directly when working with a Coco Session.
   `recovery` and `diagnostics`. Built-in methods: `bolt11`, `onchain`,
   `bolt12`.
 - `mint.batch`: `execute({ mintUrl, method, members })`, `get`, `listByQuote`,
-  `listInFlight`, plus `recovery`. A Batch Mint Operation claims two or more
+  `listInFlight`, `refresh`, plus `recovery`. A Batch Mint Operation claims two or more
   quotes from one trusted mint, method and unit in one atomic NUT-29 request,
   with no fallback to standalone mint operations. Admission failures reject
   before anything is persisted; an ambiguous outcome returns the batch still
-  `executing` for `recovery.run()`. Each member keeps its own `type: 'mint'`
+  `executing`. Use `refresh(id)` for one batch or `recovery.run()` for all executing
+  batches. Each member keeps its own `type: 'mint'`
   history entry (`batchMintOperationId` set to the batch ID), and batches publish
   `batch-mint-op:executing | finalized | failed` instead of `mint-op:*` events.
   Automatic claiming uses Batch Mint Operations too unless

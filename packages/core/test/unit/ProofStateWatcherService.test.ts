@@ -229,6 +229,26 @@ describe('Proof watcher with real Send coordination', () => {
     expect(h.subscribe).not.toHaveBeenCalled();
   });
 
+  it('completes a tokenless P2PK Send during discovery without a recovery sweep', async () => {
+    const h = await setup(true);
+    const inputs = await h.seed('legacy', ['input'], 'spent');
+    const output = { ...inputs[0]!, secret: 'output', createdByOperationId: 'legacy' };
+    await h.repositories.proofRepository.saveProofs(mintUrl, [output]);
+    await h.repositories.sendOperationRepository.update({
+      ...pendingSend('legacy', inputs, [output]),
+      method: 'p2pk',
+      methodData: { pubkey: 'pubkey' },
+      revision: 0,
+      token: undefined,
+    });
+
+    await h.watcher.start();
+    await h.finalized.promise;
+    expect((await h.service.getOperation('legacy'))?.state).toBe('finalized');
+    expect(h.remote.open).not.toHaveBeenCalled();
+    expect(h.subscribe).not.toHaveBeenCalled();
+  });
+
   it('discovers pending subscriptions and locally completed Sends without polling', async () => {
     const h = await setup(true);
     await h.seed('completed-locally', ['spent'], 'spent');
