@@ -51,7 +51,7 @@ import {
   prepareMelt,
   releaseMeltAfterNonPayment,
 } from './MeltTransitions.ts';
-import { assertSubmittableOutputKeysets, createKeyChain } from '../../proofs/KeysetSelection.ts';
+import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 type MeltOperationQueries = Pick<
@@ -77,7 +77,7 @@ export interface MeltOperationServiceDependencies {
   loadSeed: () => Promise<Uint8Array>;
   quoteLifecycle: MeltQuoteLifecycle;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId' | 'getWallet'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   mintAdapter: MintAdapter;
   eventBus: EventBus<CoreEvents>;
   logger?: Logger;
@@ -251,16 +251,7 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current?.state ?? 'not found'}'`,
         );
       }
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
-      assertSubmittableOutputKeysets(
-        'melt',
-        operationId,
-        current.mintUrl,
-        metadata.keysets,
-        current.unit,
-        current.changeOutputData,
-        current.swapOutputData,
-      );
+      await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
       const authorizationNow = Date.now();
       const authorization = await this.runChecked(
         operationId,
@@ -279,11 +270,11 @@ export class MeltOperationService {
       let meltInputs = authorization.inputProofs;
       try {
         const handler = this.dependencies.handlerProvider.get(executing.method);
-        const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-          executing.mintUrl,
-          executing.unit,
-        );
         if (executing.needsSwap) {
+          const wallet = await this.dependencies.walletService.getWallet(
+            executing.mintUrl,
+            executing.unit,
+          );
           const swapped = await handler.swap({
             operation: executing as any,
             wallet,

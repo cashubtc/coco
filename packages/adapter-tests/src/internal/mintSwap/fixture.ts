@@ -315,19 +315,11 @@ export async function mintSwapFixture(
       },
     }),
     walletService: {
-      getWallet: async (...args) =>
-        (await dependencies.walletService.getWalletWithActiveKeysetId(...args)).wallet,
-      getWalletWithActiveKeysetId: async () => {
+      getWallet: async () => {
         assertRemote();
         return {
-          wallet: {
-            checkProofsStates: async (proofs: Proof[]) => proofs.map(() => ({ state: 'UNSPENT' })),
-          } as unknown as Wallet,
-          keysetId: keys.id,
-          keyset: { ...keys, active: true, input_fee_ppk: 0 },
-          keys,
-          unit: 'sat',
-        };
+          checkProofsStates: async (proofs: Proof[]) => proofs.map(() => ({ state: 'UNSPENT' })),
+        } as unknown as Wallet;
       },
     },
     mintAdapter: {} as MintAdapter,

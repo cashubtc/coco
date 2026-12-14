@@ -1,7 +1,7 @@
 import type { Logger } from '../logging/Logger.ts';
 import type { MintOperationError } from '../models/Error.ts';
 import { normalizeMintUrl } from '../utils.ts';
-import { isKeysetRejection } from './StrictWallet.ts';
+import { isKeysetRejection } from './KeysetErrors.ts';
 import { RequestRateLimiter, type MintRequestBody } from './RequestRateLimiter.ts';
 
 /**

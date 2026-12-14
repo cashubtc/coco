@@ -16,8 +16,8 @@ export interface ScopedMintMetadata {
     options?: { force?: boolean; trustNewMint?: boolean },
   ): Promise<MintMetadataApplyResult>;
   /**
-   * Return only confirmed retirements. Missing or omitted keys block authorization without
-   * terminating the saved plan, since absence is not evidence of retirement.
+   * Return inactive keysets, including those omitted by the mint. Missing or unverifiable
+   * stored keys block authorization without permitting a replacement.
    */
   findInactiveKeysets(
     mintUrl: string,
@@ -115,10 +115,14 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
         },
       };
     }
-    const advertised = new Set(observation.keysets.map(({ id }) => id));
+    // Omission retires a keyset but retains its keys for Restore. A failed verification
+    // leaves the last verified entry unchanged, including its activity status.
+    const advertised = new Set(
+      observation.advertisedKeysetIds ?? observation.keysets.map(({ id }) => id),
+    );
     for (const stored of await this.keysets.getKeysetsByMintUrl(observation.mintUrl)) {
       if (stored.active && !isBlsKeyset(stored.id) && !advertised.has(stored.id)) {
-        await this.keysets.updateKeyset({ ...stored, active: false, unlisted: true });
+        await this.keysets.updateKeyset({ ...stored, active: false });
       }
     }
     for (const keyset of observation.keysets) {

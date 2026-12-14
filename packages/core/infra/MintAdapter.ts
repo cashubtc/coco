@@ -129,45 +129,45 @@ export class MintAdapter {
     const result = await this.fetchKeysets(mintUrl).catch((error: unknown) => {
       throw new MintFetchError(mintUrl, 'Failed to fetch keysets', error);
     });
+    const advertised = result.keysets.filter((keyset) => !isBlsKeyset(keyset.id));
+    const advertisedKeysetIds = advertised.map(({ id }) => id);
     const observed = await Promise.all(
-      result.keysets
-        .filter((keyset) => !isBlsKeyset(keyset.id))
-        .map(async (keyset) => {
-          const known = knownKeysets.find((candidate) => candidate.id === keyset.id);
-          // Stored keys are reused only while they still derive the advertised entry. A keyset
-          // recorded without keys fails this, and so does one whose advertised unit, fee or
-          // expiry changed, which an `01`-prefixed id commits to and so cannot change under it.
-          const keypairs =
-            known && CashuKeyset.verifyKeysetId({ ...keyset, keys: known.keypairs as Keys })
-              ? known.keypairs
-              : await this.fetchKeysForId(mintUrl, keyset).catch((error: unknown) => {
-                  // Refusing one keyset's keys must not cost the Wallet the keysets that did
-                  // verify, or one bad keyset makes every balance at this mint unreachable.
-                  if (error instanceof KeysetVerificationError) {
-                    this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
-                      mintUrl,
-                      keysetId: keyset.id,
-                      error,
-                    });
-                    return null;
-                  }
-                  if (error instanceof KeysetSyncError) throw error;
-                  throw new KeysetSyncError(mintUrl, keyset.id, undefined, error);
-                });
-          if (keypairs === null) return null;
-          return {
-            mintUrl,
-            id: keyset.id,
-            unit: keyset.unit,
-            active: keyset.active,
-            feePpk: keyset.input_fee_ppk || 0,
-            finalExpiry: keyset.final_expiry,
-            keypairs,
-          };
-        }),
+      advertised.map(async (keyset) => {
+        const known = knownKeysets.find((candidate) => candidate.id === keyset.id);
+        // Stored keys are reused only while they still derive the advertised entry. A keyset
+        // recorded without keys fails this, and so does one whose advertised unit, fee or
+        // expiry changed, which an `01`-prefixed id commits to and so cannot change under it.
+        const keypairs =
+          known && CashuKeyset.verifyKeysetId({ ...keyset, keys: known.keypairs as Keys })
+            ? known.keypairs
+            : await this.fetchKeysForId(mintUrl, keyset).catch((error: unknown) => {
+                // Refusing one keyset's keys must not cost the Wallet the keysets that did
+                // verify, or one bad keyset makes every balance at this mint unreachable.
+                if (error instanceof KeysetVerificationError) {
+                  this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
+                    mintUrl,
+                    keysetId: keyset.id,
+                    error,
+                  });
+                  return null;
+                }
+                if (error instanceof KeysetSyncError) throw error;
+                throw new KeysetSyncError(mintUrl, keyset.id, undefined, error);
+              });
+        if (keypairs === null) return null;
+        return {
+          mintUrl,
+          id: keyset.id,
+          unit: keyset.unit,
+          active: keyset.active,
+          feePpk: keyset.input_fee_ppk || 0,
+          finalExpiry: keyset.final_expiry,
+          keypairs,
+        };
+      }),
     );
     const keysets = observed.filter((keyset) => keyset !== null);
-    return { mintUrl, mintInfo, keysets, observedAt };
+    return { mintUrl, mintInfo, advertisedKeysetIds, keysets, observedAt };
   }
 
   private getCashuMint(mintUrl: string): Mint {

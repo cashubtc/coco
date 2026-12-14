@@ -16,8 +16,10 @@ export function getOutputKeysetIds(
   return [...ids];
 }
 
-/** Return confirmed retirements. Missing, omitted or incompatible keys cannot authorize
- * new outputs, but are not evidence that a saved plan can be replaced. */
+/**
+ * A verified keyset can be retired explicitly or by omission. Validate the entire plan
+ * before returning any retirements so incompatible keys never permit replacement.
+ */
 export function checkOutputKeysets(
   mintUrl: string,
   keysets: readonly Keyset[],
@@ -25,31 +27,26 @@ export function checkOutputKeysets(
   keysetIds: readonly string[],
 ): string[] {
   if (keysetIds.length === 0) return [];
+  const keyChain = createKeyChain(mintUrl, normalizeKeysetUnit(unit), keysets);
   const inactive: string[] = [];
   for (const id of keysetIds) {
-    const keyset = keysets.find((entry) => entry.id === id);
-    if (!keyset || keyset.unlisted)
-      throw new ProofValidationError(`Output keyset ${id} is unavailable`);
-    if (!keyset.active) inactive.push(id);
-  }
-  if (inactive.length) return inactive;
-  const keyChain = createKeyChain(mintUrl, normalizeKeysetUnit(unit), keysets);
-  for (const id of keysetIds) {
+    // getKeyset(id) alone also finds keysets belonging to other units.
+    if (!keyChain.isUnitKeyset(id))
+      throw new ProofValidationError(`Output keyset ${id} is unavailable for unit ${unit}`);
     const keyset = keyChain.getKeyset(id);
-    if (!keyset.hasHexId || !keyset.isActive) {
-      throw new ProofValidationError(`Keyset ${id} cannot issue new outputs`);
-    }
+    if (!keyset.hasHexId || !keyset.hasKeys)
+      throw new ProofValidationError(`Output keyset ${id} has no verified signing keys`);
+    if (!keyset.isActive) inactive.push(id);
   }
-  return [];
+  return inactive;
 }
 
 /**
- * Validate a prepared Send, Receive or Melt's saved output keysets before authorization.
- * Confirmed-inactive keysets raise `OutputKeysetInactiveError`; missing or incompatible keysets
- * raise `ProofValidationError`.
+ * Check the snapshot used to open a Send or Receive remote before authorization.
+ * The transition repeats the check against committed metadata.
  */
 export function assertSubmittableOutputKeysets(
-  operationType: 'send' | 'receive' | 'melt',
+  operationType: 'send' | 'receive',
   operationId: string,
   mintUrl: string,
   keysets: readonly Keyset[],

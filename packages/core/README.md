@@ -431,17 +431,19 @@ acknowledgement. Recovery leaves the mint untrusted.
 
 A keyset rejection (NUT-00 codes 12000–12999) invalidates the mint's cached Wallet Instance.
 The next metadata check refreshes the mint even within the usual five-minute cache lifetime.
-Coco plans new outputs only on advertised active keysets. If the mint omits a keyset, Coco
-retains its keys for Restore and blocks new submissions using it. Omission alone does not
-establish retirement or allow replacement of a saved plan.
+Coco plans new outputs using verified active keysets for the requested unit. If the mint omits
+a known keyset from `/v1/keysets`, Coco marks it inactive (`active: false`) and retains its keys
+for Restore. If an advertised keyset fails verification, Coco keeps its last verified metadata
+unchanged. Missing, invalid or wrong-unit keys block submission without authorizing replacement.
 
-When the mint explicitly retires an output keyset, a prepared Send, Receive or Melt rejects
-with `OutputKeysetInactiveError` and stays cancellable. The one-shot `wallet.receive()` helper
-cancels the prepared Receive automatically. A standalone Mint with a claimable quote fails
-on confirmed retirement or an initial 12001–12003 rejection. A replacement can then use fresh
-outputs. Allocated counters remain consumed. An ambiguous submission keeps its exact request,
-and a completed BOLT11 quote uses Restore without another issuance request. A funded Mint Swap
-keeps its pending destination and original outputs if their keyset retires.
+A prepared Send, Receive or Melt that needs an inactive output keyset rejects with
+`OutputKeysetInactiveError` and stays cancellable. The one-shot `wallet.receive()` helper cancels
+the prepared Receive automatically. A standalone Mint with a claimable quote can be replaced
+after its never-submitted plan fails on an inactive keyset or its first submission receives a
+definitive 12001–12003 rejection. Allocated counters remain consumed. An ambiguous submission
+keeps its exact request, and a completed BOLT11 quote uses Restore without another issuance
+request. A funded Mint Swap keeps its pending destination and original outputs if their keyset
+retires.
 
 ### WalletApi
 

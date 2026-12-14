@@ -73,7 +73,7 @@ export interface KeysetRepository {
    * stored for this id are kept and incoming keys only backfill a keyset recorded without them.
    * Atomically rejects a write that would replace stored keys with different ones, including
    * concurrent root writes. Inside a transaction, uses the supplied scope. Other metadata,
-   * including `finalExpiry` and `unlisted`, is replaced by the incoming value.
+   * including `finalExpiry`, is replaced by the incoming value.
    */
   addKeyset(keyset: Omit<Keyset, 'updatedAt'>): Promise<void>;
   deleteKeyset(mintUrl: string, keysetId: string): Promise<void>;

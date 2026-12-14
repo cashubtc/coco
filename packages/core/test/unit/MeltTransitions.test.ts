@@ -485,14 +485,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
       } satisfies Pick<MintService, 'isTrustedMint' | 'refreshAndCommitIfStale'>;
       const walletService = {
         getWallet: async () => ({}) as Wallet,
-        getWalletWithActiveKeysetId: async () => ({
-          wallet: {} as Wallet,
-          keysetId,
-          keyset: { id: keysetId, unit: 'sat', active: true, input_fee_ppk: 0 },
-          keys: { id: keysetId, unit: 'sat', keys: testMintKeypairs },
-          unit: 'sat',
-        }),
-      } satisfies Pick<WalletService, 'getWalletWithActiveKeysetId' | 'getWallet'>;
+      } satisfies Pick<WalletService, 'getWallet'>;
       const response = {
         quote: quoteId,
         request,
@@ -1276,19 +1269,6 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
       },
       walletService: {
         getWallet: async () => ({}) as Wallet,
-        getWalletWithActiveKeysetId: async () => ({
-          wallet: {} as any,
-          keysetId: activeKeys.id,
-          keyset: {
-            id: activeKeys.id,
-            unit: 'sat',
-            active: true,
-            input_fee_ppk: 0,
-            keys: activeKeys.keys,
-          },
-          keys: activeKeys,
-          unit: 'sat',
-        }),
       },
       mintAdapter: {} as any,
       eventBus: bus,

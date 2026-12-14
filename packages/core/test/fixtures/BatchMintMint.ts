@@ -116,6 +116,8 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** Direct, exact-input BOLT11 settlement for a stored test quote. */
+  meltResponse?: { quote: string; request: string; amount: number; expiry: number };
   /** Rejections for the next restore requests, in order. */
   readonly restoreRejections: MintRejection[] = [];
   /** Rejections for the next proof-state check requests, in order. */
@@ -255,6 +257,9 @@ export class FakeBatchMint {
         ...(body.pubkey ? { pubkey: body.pubkey } : {}),
       });
       return json(this.quoteResponse(created.quote));
+    }
+    if (path === '/v1/melt/bolt11' && this.meltResponse && this.meltResponse.quote === body.quote) {
+      return json({ ...this.meltResponse, unit: 'sat', state: 'PAID', fee_reserve: 0, change: [] });
     }
     if (path === '/v1/swap') {
       const rejection = this.swapRejections.shift();

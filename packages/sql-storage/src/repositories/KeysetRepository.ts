@@ -20,12 +20,11 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
       unit: string | null;
       keypairs: string;
       active: number;
-      unlisted: number;
       feePpk: number;
       finalExpiry: number | null;
       updatedAt: number;
     }>(
-      'SELECT mintUrl, id, unit, keypairs, active, unlisted, feePpk, finalExpiry, updatedAt FROM coco_cashu_keysets WHERE mintUrl = ?',
+      'SELECT mintUrl, id, unit, keypairs, active, feePpk, finalExpiry, updatedAt FROM coco_cashu_keysets WHERE mintUrl = ?',
       [mintUrl],
     );
     return rows.map(
@@ -36,7 +35,6 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
           unit: r.unit ?? '',
           keypairs: JSON.parse(r.keypairs),
           active: !!r.active,
-          ...(r.unlisted ? { unlisted: true as const } : {}),
           feePpk: r.feePpk,
           finalExpiry: r.finalExpiry ?? undefined,
           updatedAt: r.updatedAt,
@@ -51,12 +49,11 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
       unit: string | null;
       keypairs: string;
       active: number;
-      unlisted: number;
       feePpk: number;
       finalExpiry: number | null;
       updatedAt: number;
     }>(
-      'SELECT mintUrl, id, unit, keypairs, active, unlisted, feePpk, finalExpiry, updatedAt FROM coco_cashu_keysets WHERE mintUrl = ? AND id = ? LIMIT 1',
+      'SELECT mintUrl, id, unit, keypairs, active, feePpk, finalExpiry, updatedAt FROM coco_cashu_keysets WHERE mintUrl = ? AND id = ? LIMIT 1',
       [mintUrl, id],
     );
     if (!row) return null;
@@ -66,7 +63,6 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
       unit: row.unit ?? '',
       keypairs: JSON.parse(row.keypairs),
       active: !!row.active,
-      ...(row.unlisted ? { unlisted: true as const } : {}),
       feePpk: row.feePpk,
       finalExpiry: row.finalExpiry ?? undefined,
       updatedAt: row.updatedAt,
@@ -95,13 +91,12 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
         ),
       );
       const result = await this.db.run(
-        `INSERT INTO coco_cashu_keysets (mintUrl, id, unit, keypairs, active, unlisted, feePpk, finalExpiry, updatedAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO coco_cashu_keysets (mintUrl, id, unit, keypairs, active, feePpk, finalExpiry, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(mintUrl, id) DO UPDATE SET
            unit=excluded.unit,
            keypairs=excluded.keypairs,
            active=excluded.active,
-           unlisted=excluded.unlisted,
            feePpk=excluded.feePpk,
            finalExpiry=excluded.finalExpiry,
            updatedAt=excluded.updatedAt
@@ -112,7 +107,6 @@ export class ScopedSqliteKeysetRepository implements KeysetRepository {
           keyset.unit,
           keypairs,
           keyset.active ? 1 : 0,
-          keyset.unlisted ? 1 : 0,
           keyset.feePpk,
           keyset.finalExpiry ?? null,
           now,

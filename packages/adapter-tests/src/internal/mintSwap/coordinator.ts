@@ -1147,10 +1147,10 @@ export function runMintSwapCoordinatorContract(
       expect((await fixture.service().execute('swap')).state).toBe('source_pending');
       expect(fixture.requests).toEqual(['swap']);
       let complete = false;
-      const getWallet = fixture.dependencies.walletService.getWalletWithActiveKeysetId;
-      fixture.dependencies.walletService.getWalletWithActiveKeysetId = async (...args) => {
-        const original = await getWallet(...args);
-        const wallet = {
+      const getWallet = fixture.dependencies.walletService.getWallet;
+      fixture.dependencies.walletService.getWallet = async (...args) => {
+        await getWallet(...args);
+        return {
           checkProofsStates: async (proofs: Array<{ secret: string }>) =>
             proofs.map((proof) => ({
               state: proof.secret === 'generated-original' ? 'SPENT' : 'UNSPENT',
@@ -1180,7 +1180,6 @@ export function runMintSwapCoordinatorContract(
             },
           },
         } as unknown as Wallet;
-        return { ...original, wallet };
       };
       fixture.setSourceState('UNPAID');
       await fixture.repositories.mintRepository.setMintTrusted(sourceUrl, false);
@@ -1527,49 +1526,46 @@ export function runMintSwapCoordinatorContract(
             state: remoteState,
           });
         }) as MintAdapter['checkMintQuote'];
-        const getWallet = dependencies.walletService.getWalletWithActiveKeysetId;
-        dependencies.walletService.getWalletWithActiveKeysetId = async (...args) => {
-          const original = await getWallet(...args);
+        const getWallet = dependencies.walletService.getWallet;
+        dependencies.walletService.getWallet = async (...args) => {
+          await getWallet(...args);
           return {
-            ...original,
-            wallet: {
-              mintProofs: async (
-                ...[method, amount, quote, signingOptions, outputData]: Parameters<
-                  Wallet['mintProofs']
-                >
-              ) => {
-                expect(method).toBe('bolt11');
-                const quoteId = quote.quote;
+            mintProofs: async (
+              ...[method, amount, quote, signingOptions, outputData]: Parameters<
+                Wallet['mintProofs']
+              >
+            ) => {
+              expect(method).toBe('bolt11');
+              const quoteId = quote.quote;
+              expect(fixture.transactionActive).toBe(false);
+              expect(Amount.from(amount).equals(destination.amount)).toBe(true);
+              expect(quoteId).toBe(destination.quoteId);
+              expect(signingOptions).toEqual({
+                privkey: '01'.repeat(32),
+                keysetId: destinationKeys.id,
+              });
+              expect(outputData).toEqual({ type: 'custom', data: outputs });
+              remoteState = 'ISSUED';
+              fixture.requests.push('mint');
+              if (interrupted === 'after a lost issuance response')
+                throw new Error('Lost issuance response');
+              return issuedProofs;
+            },
+            mint: {
+              restore: async ({ outputs: requested }: { outputs: typeof blindedMessages }) => {
                 expect(fixture.transactionActive).toBe(false);
-                expect(Amount.from(amount).equals(destination.amount)).toBe(true);
-                expect(quoteId).toBe(destination.quoteId);
-                expect(signingOptions).toEqual({
-                  privkey: '01'.repeat(32),
-                  keysetId: destinationKeys.id,
-                });
-                expect(outputData).toEqual({ type: 'custom', data: outputs });
-                remoteState = 'ISSUED';
-                fixture.requests.push('mint');
-                if (interrupted === 'after a lost issuance response')
-                  throw new Error('Lost issuance response');
-                return issuedProofs;
+                expect(requested).toEqual(blindedMessages);
+                expect(remoteState).toBe('ISSUED');
+                fixture.requests.push('restore-mint');
+                return { outputs: blindedMessages, signatures };
               },
-              mint: {
-                restore: async ({ outputs: requested }: { outputs: typeof blindedMessages }) => {
-                  expect(fixture.transactionActive).toBe(false);
-                  expect(requested).toEqual(blindedMessages);
-                  expect(remoteState).toBe('ISSUED');
-                  fixture.requests.push('restore-mint');
-                  return { outputs: blindedMessages, signatures };
-                },
-              },
-              checkProofsStates: async (proofs: Proof[]) => {
-                expect(fixture.transactionActive).toBe(false);
-                expect(proofs).toEqual(issuedProofs);
-                return proofs.map(() => ({ state: 'UNSPENT' }));
-              },
-            } as unknown as Wallet,
-          };
+            },
+            checkProofsStates: async (proofs: Proof[]) => {
+              expect(fixture.transactionActive).toBe(false);
+              expect(proofs).toEqual(issuedProofs);
+              return proofs.map(() => ({ state: 'UNSPENT' }));
+            },
+          } as unknown as Wallet;
         };
         const lifecycle = new QuoteLifecycle({
           ...dependencies,

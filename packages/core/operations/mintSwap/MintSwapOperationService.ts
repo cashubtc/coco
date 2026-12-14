@@ -81,7 +81,7 @@ export interface MintSwapOperationServiceDependencies {
   destinationQueries: Pick<MintOperationRepository, 'getById'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId' | 'getWallet'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   keyRingService: Pick<KeyRingService, 'allocateAndCommitMintQuoteKeyPair'>;
   quoteLifecycle: Pick<
     QuoteLifecycle,
@@ -433,7 +433,7 @@ export class MintSwapOperationService {
     };
     let inputs: Proof[] = inputProofs;
     if (source.needsSwap) {
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         source.mintUrl,
         source.unit,
         this.deferPublication(parent.id),

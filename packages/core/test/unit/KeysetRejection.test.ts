@@ -6,7 +6,11 @@ import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Amount, createNewMintKeys } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
-import { MintOperationError, OutputKeysetInactiveError } from '../../models/Error.ts';
+import {
+  MintOperationError,
+  OutputKeysetInactiveError,
+  ProofValidationError,
+} from '../../models/Error.ts';
 import type { MintOperation } from '../../operations/mint/MintOperation.ts';
 import { beginMeltExecution } from '../../operations/melt/MeltTransitions.ts';
 import { beginReceiveExecution } from '../../operations/receive/ReceiveTransitions.ts';
@@ -94,12 +98,12 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     });
     expect((await h.coco.ops.mint.execute(operation.id)).state).toBe('finalized');
   };
-  const storeMeltQuote = (h: BatchMintHarness, feeReserve = 0, quoteId = 'melt') =>
+  const storeMeltQuote = (h: BatchMintHarness, feeReserve = 0, quoteId = 'melt', amount = 3) =>
     h.repo.meltQuoteRepository.upsertMeltQuote(
       meltQuoteFromBolt11Response(mintUrl, {
         quote: quoteId,
         request: invoice,
-        amount: Amount.from(3),
+        amount: Amount.from(amount),
         fee_reserve: Amount.from(feeReserve),
         unit: 'sat',
         expiry: 9_999_999_999,
@@ -301,6 +305,55 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     expect(await h2.coco.ops.melt.get(meltOp.id)).toEqual(saved);
     await h2.coco.ops.melt.cancel(meltOp.id);
     expect(await readyAmounts(h2)).toEqual([8]);
+  });
+
+  it('settles an exact-input Melt without an active keyset when there is no pre-swap or change', async () => {
+    const h = await setup();
+    await fund(h, 'exact', 16);
+    await storeMeltQuote(h, 0, 'melt', 16);
+    const prepared = await h.coco.ops.melt.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
+    });
+    expect(prepared.needsSwap).toBe(false);
+    expect(prepared.changeOutputData.keep).toEqual([]);
+    h.mint.meltResponse = { quote: 'melt', request: invoice, amount: 16, expiry: 9_999_999_999 };
+    h.mint.keysets.find(({ unit }) => unit === 'sat')!.active = false;
+    setSystemTime(new Date(Date.now() + 6 * 60_000));
+    const start = h.mint.requests.length;
+
+    expect((await h.coco.ops.melt.execute(prepared.id)).state).toBe('finalized');
+    expect(paths(h, start)).toEqual([...metadataRefresh, '/v1/melt/bolt11']);
+    expect(h.mint.requests.at(-1)?.body).toMatchObject({ quote: 'melt', outputs: [] });
+    expect(await readyAmounts(h)).toEqual([]);
+  });
+
+  it('refuses prepared Send, Receive and Melt outputs omitted by the mint', async () => {
+    const { sender, receiver, token } = await sendToken();
+    await fund(sender, 'send', 8);
+    await fund(sender, 'melt', 8);
+    const send = await sender.coco.ops.send.prepare({ mintUrl, amount: 3 });
+    const receive = await receiver.coco.ops.receive.prepare({ token });
+    await storeMeltQuote(sender);
+    const melt = await sender.coco.ops.melt.prepare({
+      quote: { mintUrl, method: 'bolt11', quoteId: 'melt' },
+    });
+    const id = sender.mint.keysetId();
+    sender.mint.keysets.splice(
+      sender.mint.keysets.findIndex((k) => k.keys.keysetId === id),
+      1,
+    );
+    setSystemTime(new Date(Date.now() + 6 * 60_000));
+    const start = sender.mint.requests.length;
+    for (const [type, ops, prepared] of [
+      ['send', sender.coco.ops.send, send],
+      ['receive', receiver.coco.ops.receive, receive],
+      ['melt', sender.coco.ops.melt, melt],
+    ] as const) {
+      const error = await ops.execute(prepared.id).catch((caught: unknown) => caught);
+      expectInactiveError(error, type, prepared.id, id);
+      expect((await ops.get(prepared.id))?.state).toBe('prepared');
+    }
+    expect(paths(sender, start)).toEqual([...metadataRefresh, ...metadataRefresh]);
   });
 
   it('keeps WalletService coherent when MintService learns a new keyset before BatchMint or Melt', async () => {
@@ -569,7 +622,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     'within TTL',
     'last active keyset',
     'interrupted Restore',
-    'unlisted keyset',
+    'omitted keyset',
   ] as const)('restores a complete Mint without issuance (%s)', async (mode) => {
     const h = await setup();
     await h.quote({ quote: 'q-complete-retired', method: 'bolt11', amount: 8, amountPaid: 8 });
@@ -590,7 +643,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
 
     if (mode === 'known retirement') rotateKeyset(h);
     if (mode === 'within TTL') h.mint.rotateSatKeyset();
-    if (mode === 'unlisted keyset') {
+    if (mode === 'omitted keyset') {
       h.mint.keysets.splice(
         h.mint.keysets.findIndex((k) => k.keys.keysetId === originalKeyset),
         1,
@@ -696,7 +749,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
       expect(op.outputData?.send[0]?.blindedMessage.id).toBe(h.mint.keysetId());
   });
 
-  it('excludes an omitted keyset from replacement after 12001 without failing other saved plans', async () => {
+  it('replaces a never-submitted paid Mint when a refresh after 12001 omits its keyset', async () => {
     const h = await setup();
     const prepare = async (quoteId: string) =>
       h.coco.ops.mint.prepare({ quote: { mintUrl, method: 'bolt11', quoteId }, amount: 8 });
@@ -716,10 +769,99 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     expect(next.outputData.keep[0]?.blindedMessage.id).toBe(h.mint.keysetId());
     expect((await h.coco.ops.mint.execute(next.id)).state).toBe('finalized');
     const start = h.mint.requests.length;
-    await expect(h.coco.ops.mint.execute(other.id)).rejects.toThrow('unavailable');
-    expect((await h.coco.ops.mint.get(other.id))?.state).toBe('pending');
+    expect(await h.coco.ops.mint.execute(other.id)).toMatchObject({
+      state: 'failed',
+      terminalFailure: { code: 'output_keyset_inactive', retryable: true },
+    });
     expect(paths(h, start)).not.toContain('/v1/mint/bolt11');
+    const replacement = await prepare('other');
+    expect(replacement.id).not.toBe(other.id);
+    expect(replacement.outputData.keep[0]?.blindedMessage.id).toBe(h.mint.keysetId());
+    expect((await h.coco.ops.mint.execute(replacement.id)).state).toBe('finalized');
   });
+
+  for (const active of [true, false]) {
+    it(`rejects a sat Mint when its legacy output keyset is re-advertised as usd (active: ${active})`, async () => {
+      const mint = new FakeBatchMint();
+      const sat = mint.keysets.find(({ unit }) => unit === 'sat')!;
+      sat.keys = createNewMintKeys(10, new Uint8Array(32).fill(7), { versionByte: 0 });
+      mint.install();
+      installed.push(mint);
+      const h = await setup({ mint });
+      await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
+      const operation = await h.coco.ops.mint.prepare({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+        amount: 8,
+      });
+      sat.unit = 'usd';
+      sat.active = active;
+      setSystemTime(new Date(Date.now() + 6 * 60_000));
+      const start = mint.requests.length;
+      await expect(h.coco.ops.mint.execute(operation.id)).rejects.toBeInstanceOf(
+        ProofValidationError,
+      );
+      expect(await h.repo.keysetRepository.getKeysetById(mintUrl, sat.keys.keysetId)).toMatchObject(
+        { unit: 'usd', active },
+      );
+      expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('pending');
+      expect(paths(h, start)).toEqual(metadataRefresh);
+    });
+
+    it(`rejects unverified stored output keys before classifying retirement (active: ${active})`, async () => {
+      const h = await setup();
+      await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
+      const operation = await h.coco.ops.mint.prepare({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+        amount: 8,
+      });
+      const id = h.mint.keysetId();
+      const keys = h.repo.keysetRepository;
+      const stored = await keys.getKeysetById(mintUrl, id);
+      await keys.deleteKeyset(mintUrl, id);
+      await keys.addKeyset({ ...stored!, active, keypairs: { '1': stored!.keypairs['2']! } });
+      const start = h.mint.requests.length;
+      await expect(h.coco.ops.mint.execute(operation.id)).rejects.toBeInstanceOf(
+        ProofValidationError,
+      );
+      expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('pending');
+      expect(paths(h, start)).toEqual([]);
+    });
+  }
+
+  it.each(['stored', 'missing'] as const)(
+    'does not retire an advertised keyset with contradictory fees (%s keys)',
+    async (status) => {
+      const h = await setup();
+      await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
+      const operation = await h.coco.ops.mint.prepare({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+        amount: 8,
+      });
+      const id = h.mint.keysetId();
+      const keys = h.repo.keysetRepository;
+      if (status === 'missing') await keys.deleteKeyset(mintUrl, id);
+      const before = await keys.getKeysetById(mintUrl, id);
+      h.mint.keysets.find(({ unit }) => unit === 'sat')!.feePpk = 100;
+      setSystemTime(new Date(Date.now() + 6 * 60_000));
+      const start = h.mint.requests.length;
+      await h.coco.mint.getMintInfo(mintUrl);
+      expect(paths(h, start)).toContain(`/v1/keys/${id}`);
+      expect(await keys.getKeysetById(mintUrl, id)).toEqual(before);
+      expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('pending');
+      if (status === 'stored') {
+        expect(await h.coco.ops.mint.execute(operation.id)).toMatchObject({
+          id: operation.id,
+          state: 'finalized',
+        });
+      } else {
+        await expect(h.coco.ops.mint.execute(operation.id)).rejects.toBeInstanceOf(
+          ProofValidationError,
+        );
+        expect((await h.coco.ops.mint.get(operation.id))?.state).toBe('pending');
+      }
+      expect(h.eventNames()).not.toContain('mint-op:failed');
+    },
+  );
 
   it('does not replace a Mint failed for non-retryable quote identity mismatch', async () => {
     const h = await setup();

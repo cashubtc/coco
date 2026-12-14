@@ -270,7 +270,13 @@ export class MintService {
       );
       if (force && this.staleGeneration.get(mintUrl) === staleToken)
         this.staleGeneration.delete(mintUrl);
-      if (result.applied) this.notifyMetadataChanged(mintUrl, result.metadata);
+      if (result.applied) {
+        // A rejection during the fetch invalidates even the Wallet Instance built from this commit.
+        this.notifyMetadataChanged(
+          mintUrl,
+          this.staleGeneration.has(mintUrl) ? undefined : result.metadata,
+        );
+      }
     } finally {
       release();
     }
