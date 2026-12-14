@@ -395,7 +395,9 @@ Send, `unsupportedSendMethod` identifies that method (for example, `p2pk`). Re-r
 Operation before choosing another command. Send and Receive transitions that detect a concurrent
 change under their operation lock still reject with `SendOperationConflictError` and
 `ReceiveOperationConflictError`. Preparing an on-chain Melt with a missing or unknown fee option
-rejects with `MeltQuoteValidationError`.
+rejects with `MeltQuoteValidationError`. Preparing a fixed Mint Quote that has already been
+issued or is held by a standalone or batch claim rejects with `MintQuoteClaimConflictError`.
+Read the Quote and its Operations to reconcile with automatic redemption.
 
 Mint and melt quote lookups use `QuoteIdentity`, the methodless object shape
 `{ mintUrl, quoteId }`:

@@ -61,6 +61,14 @@ export class MintQuoteValidationError extends Error {
   }
 }
 
+/** A fixed Mint Quote has already been issued or belongs to an existing claim. */
+export class MintQuoteClaimConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MintQuoteClaimConflictError';
+  }
+}
+
 /** Raised when a Melt Quote cannot back the requested Melt, such as an unknown fee option. */
 export class MeltQuoteValidationError extends Error {
   constructor(message: string) {

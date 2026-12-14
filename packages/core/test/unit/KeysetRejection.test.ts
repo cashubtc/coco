@@ -8,6 +8,7 @@ import { Amount, createNewMintKeys } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
 import {
   MintOperationError,
+  MintQuoteClaimConflictError,
   OutputKeysetInactiveError,
   ProofValidationError,
 } from '../../models/Error.ts';
@@ -874,7 +875,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
       code: 'invalid_quote',
       retryable: false,
     });
-    await expect(prepare()).rejects.toThrow('already tracked');
+    await expect(prepare()).rejects.toBeInstanceOf(MintQuoteClaimConflictError);
   });
 
   it('submits a pending Mint on its saved keyset while active even when another active keyset is preferred', async () => {

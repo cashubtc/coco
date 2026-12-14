@@ -13,3 +13,6 @@ Preparing a legacy Melt in `init` without a quote ID raises an error identifying
 
 Malformed encoded payment requests reject with `PaymentRequestError`, and a missing or unknown
 on-chain fee option rejects with `MeltQuoteValidationError`.
+
+Preparing a fixed Mint Quote that has been issued or is already held by a claim rejects with
+`MintQuoteClaimConflictError`. A mismatched fixed amount rejects with `MintQuoteValidationError`.

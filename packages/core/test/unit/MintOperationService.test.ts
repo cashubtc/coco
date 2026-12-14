@@ -55,7 +55,11 @@ import type { MintAdapter } from '../../infra/MintAdapter';
 import type { Logger } from '../../logging/Logger';
 import { serializeOutputData, deserializeOutputData } from '../../utils';
 import type { CoreProof } from '../../types';
-import { MintQuoteValidationError, QuoteIdentityConflictError } from '../../models/Error';
+import {
+  MintQuoteClaimConflictError,
+  MintQuoteValidationError,
+  QuoteIdentityConflictError,
+} from '../../models/Error';
 
 describe('MintOperationService', () => {
   const mintUrl = 'https://mint.test';
@@ -1456,7 +1460,7 @@ describe('MintOperationService', () => {
 
     await expect(
       service.prepare({ mintUrl, method: 'bolt11', quoteId: 'issued-quote' }, Amount.from(10)),
-    ).rejects.toThrow('quote is terminal');
+    ).rejects.toBeInstanceOf(MintQuoteClaimConflictError);
 
     await expect(operationRepo.getByMintUrl(mintUrl)).resolves.toHaveLength(0);
   });
