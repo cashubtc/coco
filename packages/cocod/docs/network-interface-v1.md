@@ -62,6 +62,9 @@ One cocod process owns exactly one state directory, listens on one TCP address, 
 one Wallet. Running multiple Wallets requires multiple cocod processes with distinct state
 directories and listener addresses.
 
+The process opens one Wallet database on first use and reuses it across Coco Sessions.
+This keeps storage available to proof checks that can finish after Session disposal.
+
 The TCP listener and health endpoint can be available while no Wallet or Coco Session exists.
 Wallet-dependent requests require a running Coco Session.
 
