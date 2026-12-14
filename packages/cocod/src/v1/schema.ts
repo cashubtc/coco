@@ -26,6 +26,8 @@ export const V1_ERROR_CODES = [
   'wallet_locked',
   'session_stopped',
   'invalid_operation_state',
+  'unsupported_behavior',
+  'payment_request_unpayable',
   'operation_conflict',
   'mint_quote_claim_conflict',
   'output_keyset_inactive',
