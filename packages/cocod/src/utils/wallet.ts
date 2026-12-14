@@ -5,12 +5,10 @@ import { mnemonicToSeedSync } from '@scure/bip39';
 import { NPCPlugin, type NPCAccountApi } from 'coco-cashu-plugin-npc';
 import { privateKeyFromSeedWords } from 'nostr-tools/nip06';
 import { finalizeEvent, type EventTemplate } from 'nostr-tools';
-import { decryptMnemonic } from './crypto.js';
-import { SALT_FILE, DB_FILE } from './config.js';
+import { DB_FILE, type WalletConfig } from './config.js';
 import { ensureSecretFile } from './files.js';
-import type { WalletConfig } from './config.js';
 
-export interface InitializedWallet {
+export interface RunningCocoSession {
   manager: Manager;
   mintUrl: string;
   npcAccount: NPCAccountApi;
@@ -28,30 +26,28 @@ export class CocoSessionStartupError extends Error {
   }
 }
 
-export async function initializeWallet(
-  config: WalletConfig,
-  passphrase?: string,
-  logger?: Logger,
-): Promise<InitializedWallet> {
-  let mnemonic: string;
-
-  if (config.encrypted) {
-    if (!passphrase) {
-      throw new Error('Passphrase required for encrypted wallet');
+/** Storage belongs to the runtime. Already-started proof checks can outlive a Session (ADR-0014). */
+export function createSessionInitializer(logger?: Logger) {
+  let repo: SqliteRepositories | undefined;
+  return async (config: WalletConfig): Promise<RunningCocoSession> => {
+    if (config.encrypted) throw new Error('Wallet Seed Access is locked');
+    if (!repo) {
+      await ensureSecretFile(DB_FILE);
+      repo = new SqliteRepositories({ database: new Database(DB_FILE) });
     }
-    const salt = await Bun.file(SALT_FILE).text();
-    mnemonic = await decryptMnemonic(config.mnemonic, passphrase, salt);
-  } else {
-    mnemonic = config.mnemonic;
-  }
+    return initializeWallet(config, repo, logger);
+  };
+}
 
-  const seed = mnemonicToSeedSync(mnemonic);
-
-  await ensureSecretFile(DB_FILE);
-  const repo = new SqliteRepositories({ database: new Database(DB_FILE) });
+async function initializeWallet(
+  config: WalletConfig,
+  repo: SqliteRepositories,
+  logger?: Logger,
+): Promise<RunningCocoSession> {
+  const seed = mnemonicToSeedSync(config.mnemonic);
   const walletLogger = logger?.child?.({ component: 'coco' }) ?? logger;
   const cocoLogger = walletLogger ?? new ConsoleLogger('Coco', { level: 'info' });
-  const sk = privateKeyFromSeedWords(mnemonic);
+  const sk = privateKeyFromSeedWords(config.mnemonic);
   const signer = async (t: EventTemplate) => finalizeEvent(t, sk);
   const npcPlugin = new NPCPlugin({
     // npub.cash is a marketing redirect that does not speak the sync protocol
@@ -62,7 +58,6 @@ export async function initializeWallet(
     repo,
     seedGetter: async () => seed,
     logger: cocoLogger,
-    // @ts-expect-error Remove when the migrated NPubCash release is pinned before merge (#680).
     plugins: [npcPlugin],
   });
   try {

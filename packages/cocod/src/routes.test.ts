@@ -24,7 +24,8 @@ function fakeRuntime(
 ): CocodRuntime {
   return {
     getStatus: () => status,
-    getRunningSession: () => session,
+    runWithSession: (action: Parameters<CocodRuntime['runWithSession']>[0]) =>
+      session ? action(session, new AbortController().signal) : null,
     ...overrides,
   } as unknown as CocodRuntime;
 }

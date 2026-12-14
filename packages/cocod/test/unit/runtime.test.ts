@@ -259,6 +259,56 @@ describe('CocodRuntime', () => {
     expect(runtime.getStatus().cocoSession.state).toBe('stopped');
   });
 
+  test('stop closes admission and drains concurrent Wallet actions even if one rejects', async () => {
+    const paths = await createPaths();
+    await Bun.write(paths.configFile, JSON.stringify(walletConfig()));
+    const session = fakeSession();
+    const runtime = await CocodRuntime.load({ ...paths, initializeSession: async () => session });
+    await runtime.startSession().completion;
+    const hold = deferred<void>();
+    const stream = runtime.runWithSession((_session, signal) => signal);
+    const work = runtime.runWithSession(async () => hold.promise);
+    const rejected = runtime.runWithSession(() => {
+      throw new Error('command failed');
+    });
+
+    const stop = runtime.stopSession();
+    expect(runtime.runWithSession(() => 'late')).toBeNull();
+    expect(() => runtime.startSession()).toThrow('Coco Session is stopping');
+    await expect(rejected).rejects.toThrow('command failed');
+    expect((await stream)?.aborted).toBe(true);
+    expect(runtime.getStatus().cocoSession.state).toBe('stopping');
+    expect(session.manager.dispose).not.toHaveBeenCalled();
+
+    hold.resolve();
+    await Promise.all([stop, work]);
+    expect(session.manager.dispose).toHaveBeenCalledTimes(1);
+    expect(runtime.getStatus().cocoSession.state).toBe('stopped');
+  });
+
+  test('a timed-out drain stays quarantined and process disposal joins it', async () => {
+    const paths = await createPaths();
+    await Bun.write(paths.configFile, JSON.stringify(walletConfig()));
+    const session = fakeSession();
+    const runtime = await CocodRuntime.load({
+      ...paths,
+      stopTimeoutMs: 5,
+      initializeSession: async () => session,
+    });
+    await runtime.startSession().completion;
+    const hold = deferred<void>();
+    const work = runtime.runWithSession(() => hold.promise);
+    await expect(runtime.stopSession()).rejects.toMatchObject({ code: 'session_restart_required' });
+    const dispose = runtime.dispose();
+    expect(session.manager.dispose).not.toHaveBeenCalled();
+    expect(runtime.runWithSession(() => 'late')).toBeNull();
+    hold.resolve();
+    await Promise.all([work, dispose]);
+    expect(session.manager.dispose).toHaveBeenCalledTimes(1);
+    expect(runtime.getStatus().cocoSession.state).toBe('failed');
+    expect(() => runtime.startSession()).toThrow('Cocod process restart required');
+  });
+
   test('quarantines a Session when stop cleanup exceeds its deadline', async () => {
     const paths = await createPaths();
     await Bun.write(paths.configFile, JSON.stringify(walletConfig()));

@@ -1,12 +1,6 @@
 import { generateMnemonic, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
-import {
-  CocoInitializationError,
-  normalizeMintUrl,
-  type Logger,
-  type Manager,
-} from '@cashu/coco-core';
-import type { NPCAccountApi } from 'coco-cashu-plugin-npc';
+import { CocoInitializationError, normalizeMintUrl, type Logger } from '@cashu/coco-core';
 
 import {
   CONFIG_FILE,
@@ -17,12 +11,14 @@ import {
 import { decryptMnemonic, encryptMnemonic } from './utils/crypto.js';
 import {
   CocoSessionStartupError,
-  initializeWallet as initializeCocoSession,
+  createSessionInitializer,
+  type RunningCocoSession,
 } from './utils/wallet.js';
 import { ensurePrivateStateDirectory, ensureSecretFile, writeSecretFile } from './utils/files.js';
 import { CocodRuntimeError, type CocodRuntimeErrorCode } from './runtime-error.js';
 
 export { CocodRuntimeError } from './runtime-error.js';
+export type { RunningCocoSession } from './utils/wallet.js';
 
 export type CocoSessionState = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed';
 
@@ -44,12 +40,6 @@ export interface CocodStatus {
       occurredAt: string;
     } | null;
   };
-}
-
-export interface RunningCocoSession {
-  manager: Manager;
-  mintUrl: string;
-  npcAccount: NPCAccountApi;
 }
 
 export interface InitializeWalletInput {
@@ -80,11 +70,7 @@ interface CocodRuntimeOptions {
   saltFile?: string;
   stopTimeoutMs?: number;
   logger?: Logger;
-  initializeSession?: (
-    config: WalletConfig,
-    passphrase: string | undefined,
-    logger: Logger | undefined,
-  ) => Promise<RunningCocoSession>;
+  initializeSession?: (config: WalletConfig) => Promise<RunningCocoSession>;
 }
 
 /**
@@ -106,13 +92,15 @@ export class CocodRuntime {
   private initializeInProgress = false;
   private startTransition: SessionStartTransition | null = null;
   private stopPromise: Promise<void> | null = null;
-  private stopDeadlineExceeded = false;
+  private timedOutCleanup?: Promise<void>;
+  private readonly sessionWork = new Set<Promise<unknown>>();
+  private sessionEnd = new AbortController();
 
   private constructor(options: CocodRuntimeOptions = {}) {
     this.configFile = options.configFile ?? CONFIG_FILE;
     this.saltFile = options.saltFile ?? SALT_FILE;
     this.logger = options.logger;
-    this.initializeSession = options.initializeSession ?? initializeCocoSession;
+    this.initializeSession = options.initializeSession ?? createSessionInitializer(this.logger);
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
     if (!Number.isFinite(this.stopTimeoutMs) || this.stopTimeoutMs <= 0) {
       throw new Error('stopTimeoutMs must be a positive finite number');
@@ -161,6 +149,25 @@ export class CocodRuntime {
 
   getRunningSession(): RunningCocoSession | null {
     return this.sessionState === 'running' ? this.session : null;
+  }
+
+  /**
+   * Admit a Wallet action only while running. Track the work, including failed requests,
+   * until the handler settles. Streams use the signal to close after returning their response.
+   */
+  runWithSession<T>(
+    action: (session: RunningCocoSession, stopping: AbortSignal) => T | Promise<T>,
+  ): Promise<T> | null {
+    const session = this.getRunningSession();
+    if (!session) return null;
+
+    // Register before invoking user code, even when it synchronously requests a stop.
+    const { signal } = this.sessionEnd;
+    const task = Promise.resolve()
+      .then(() => action(session, signal))
+      .finally(() => this.sessionWork.delete(task));
+    this.sessionWork.add(task);
+    return task;
   }
 
   /**
@@ -287,10 +294,11 @@ export class CocodRuntime {
       completion: Promise.resolve(),
     };
     transition.completion = preparedConfig
-      .then((sessionConfig) => this.initializeSession(sessionConfig, undefined, this.logger))
+      .then((sessionConfig) => this.initializeSession(sessionConfig))
       .then((session) => {
         this.session = session;
-        if (!this.stopPromise && !this.stopDeadlineExceeded && this.sessionState !== 'failed') {
+        if (!this.stopPromise && !this.timedOutCleanup && this.sessionState !== 'failed') {
+          this.sessionEnd = new AbortController();
           this.sessionState = 'running';
           this.startedAt = new Date().toISOString();
           this.lastFailure = null;
@@ -301,12 +309,12 @@ export class CocodRuntime {
         const unlockFailed =
           error instanceof CocodRuntimeError && error.code === 'wallet_unlock_failed';
         this.session = null;
-        this.sessionState = cleanupUnconfirmed || this.stopDeadlineExceeded ? 'failed' : 'stopped';
+        this.sessionState = cleanupUnconfirmed || this.timedOutCleanup ? 'failed' : 'stopped';
         if (config.encrypted) {
           this.seedAccessAvailable = false;
         }
         this.startedAt = null;
-        if (!unlockFailed && !this.stopDeadlineExceeded) {
+        if (!unlockFailed && !this.timedOutCleanup) {
           this.lastFailure = {
             code: 'session_start_failed',
             message: 'Coco Session failed to start',
@@ -334,18 +342,18 @@ export class CocodRuntime {
       throw new CocodRuntimeError('session_restart_required', 'Cocod process restart required');
     }
 
-    if (this.startTransition) {
-      this.sessionState = 'stopping';
-    }
-    this.stopDeadlineExceeded = false;
+    this.sessionState = 'stopping';
     const stop = this.enforceStopDeadline(this.stopAfterPendingStart()).finally(() => {
       this.stopPromise = null;
     });
     this.stopPromise = stop;
+    this.sessionEnd.abort();
     return stop;
   }
 
   async dispose(): Promise<void> {
+    // A deadline quarantines the Session. Process shutdown must join the original drain.
+    if (this.timedOutCleanup) return this.timedOutCleanup;
     if (this.sessionState === 'failed') {
       if (this.session) {
         await this.session.manager.dispose();
@@ -393,7 +401,7 @@ export class CocodRuntime {
   private async acquireSeedAccess(config: WalletConfig, passphrase: string): Promise<WalletConfig> {
     const mnemonic = await this.decryptWalletMnemonic(config, passphrase);
 
-    if (this.stopDeadlineExceeded || this.sessionState === 'failed') {
+    if (this.timedOutCleanup || this.sessionState === 'failed') {
       throw new CocodRuntimeError('session_restart_required', 'Cocod process restart required');
     }
 
@@ -432,20 +440,18 @@ export class CocodRuntime {
     }
 
     if (!this.session) {
-      if (!this.stopDeadlineExceeded) {
+      if (!this.timedOutCleanup) {
         this.sessionState = 'stopped';
         this.startedAt = null;
       }
       return;
     }
 
-    if (!this.stopDeadlineExceeded) {
-      this.sessionState = 'stopping';
-    }
     try {
+      await Promise.allSettled(this.sessionWork);
       await this.session.manager.dispose();
       this.session = null;
-      if (!this.stopDeadlineExceeded) {
+      if (!this.timedOutCleanup) {
         this.sessionState = 'stopped';
         this.seedAccessAvailable = this.walletConfig?.encrypted === false;
         this.startedAt = null;
@@ -465,13 +471,13 @@ export class CocodRuntime {
   /**
    * Quarantines the runtime when cleanup misses its deadline. The raced cleanup promise is not
    * cancelled and may settle later, so every late start/stop continuation checks
-   * `stopDeadlineExceeded` before publishing state or reacquiring Seed Access.
+   * `timedOutCleanup` before publishing state or reacquiring Seed Access.
    */
   private async enforceStopDeadline(completion: Promise<void>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        this.stopDeadlineExceeded = true;
+        this.timedOutCleanup = completion;
         this.sessionState = 'failed';
         this.seedAccessAvailable = this.walletConfig?.encrypted === false;
         this.startedAt = null;
