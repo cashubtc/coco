@@ -19,30 +19,52 @@ Use the implicit `http://127.0.0.1:62626` endpoint for local auto-start. The glo
 - `session start` - Start the Coco Session
   - `--passphrase <str>` supply the passphrase for protected Wallet Seed Access
 - `session stop` - Stop the Coco Session without stopping the Cocod Process
-- `balance` - Get wallet balances
-- `history` - List history entries
+- `balance` - Print spendable, reserved, and total balances by Mint and unit as JSON
+- `history` - Print history entries as JSON
   - `--offset <number>` default `0`
   - `--limit <number>` default `20`, max `100`
-  - `--watch` stream real-time updates after initial fetch
+  - `--watch` print each new or changed history entry as one JSON line, reconnecting after a
+    disconnect, until a non-retryable failure such as a stopped Coco Session. The watch suppresses
+    unchanged entries for 256 recent IDs. Older entries may print again.
 
 ### Receive
 
-- `receive cashu <token>` - Receive a Cashu token
-- `receive bolt11 <amount>` - Create a Lightning invoice
+- `receive cashu <token>` - Receive a Cashu token; report the net amount and any redemption fee
+- `receive bolt11 <amount>` - Create a Lightning invoice; Coco redeems it once paid
   - `--mint-url <url>` override default mint for this request
 
 ### Send
 
 - `send cashu <amount>` - Create a Cashu token to send
   - `--mint-url <url>` override default mint
-- `send bolt11 <invoice>` - Pay a Lightning invoice
+- `send bolt11 <invoice>` - Pay a Lightning invoice and report whether it settled
   - `--mint-url <url>` override default mint
 
 ### Mints
 
-- `mints add <url>` - Add mint URL
-- `mints list` - List configured mints
-- `mints info <url>` - Fetch mint metadata
+- `mints add <url>` - Register and trust a Mint
+- `mints list` - List trusted Mints
+- `mints info <url>` - Print Mint information as JSON
+
+### Operations
+
+- `operations prepared <melt|send|receive> [--offset N] [--limit N]` lists prepared Operations
+  newest first. The default page has 20 entries and the maximum is 100.
+- `operations show <mint|melt|send|receive> <id>` prints the safe Operation document.
+- `operations cancel <melt|send|receive> <id>` cancels a prepared Operation and releases its
+  reservations.
+- `operations result <send|melt> <id>` requires `wallet:admin`. It prints the stored token or
+  available payment receipt as JSON. Treat the output as private. Anyone with a bearer token
+  can redeem it.
+
+If preparation loses its response, check the prepared list before trying again. Match the Mint,
+unit, amount and creation time before deciding whether to cancel. Execution is never retried
+automatically. If execution loses its response, the CLI reads the Operation and reports the ID
+even if that read fails. Inspect it with `operations show`. For a pending Send, retrieve the
+existing token with `operations result send <id>`. Repeating the Send can spend more funds.
+
+`receive bolt11` prepares a pending Mint Operation. Coco can redeem the Quote automatically
+when paid.
 
 ### NPC
 
@@ -57,7 +79,10 @@ Use the implicit `http://127.0.0.1:62626` endpoint for local auto-start. The glo
 
 Both `creqA` and `creqB` encodings are accepted. NUT-10 spending conditions are enforced
 by Coco: P2PK-locked requests are paid with locked outputs; unsupported or malformed
-conditions return a 400 before any proofs move.
+conditions are rejected before any proofs move. `x-cashu handle` pays in-band requests only, from
+the configured Mint when it can pay and otherwise from the first payable Mint.
+The command uses the request's amount and unit; amountless requests can be inspected but require
+an explicit amount through the v1 Send API to pay.
 
 ### Daemon control
 
@@ -133,7 +158,7 @@ and refetch after invalidations; there are no event IDs or replay.
 Five-second keep-alives recheck the original Client Credential and `wallet:read`. The stream closes
 on failed authorization, session end/replacement, client disconnect, or application queue overflow
 (256 chunks). Reconnect and refetch after disconnects. See [event semantics](network-interface-v1.md#events)
-for payloads and cleanup behavior. Legacy `/events` and the current CLI remain unchanged.
+for payloads and cleanup behavior. The CLI uses `/v1/events` for history watching.
 
 ### Send, Receive, and outgoing Payment Requests
 
