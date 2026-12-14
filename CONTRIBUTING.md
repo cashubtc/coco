@@ -87,6 +87,9 @@ Run what your change can affect and leave the rest to CI, which selects workflow
 | `packages/cocod`                            | `bun run --filter='cocod' test`       |
 | Docs only                                   | Nothing                               |
 
+For funded cocod workflows, also run `bun run test:integration cocod`. The runner starts a
+disposable Mint with simulated Lightning settlement.
+
 Custom-unit runs and the auth suite (`scripts/auth_mint/test-auth-integration.sh`) run separately.
 
 The runner builds test dependencies and starts each mint on a free port. Run one suite invocation

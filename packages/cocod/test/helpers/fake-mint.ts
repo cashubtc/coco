@@ -13,7 +13,6 @@ export function startFakeMint(): FakeMint {
   const keys = { id: keyset.keysetId, unit: 'sat', keys: serializeMintKeys(keyset.pubKeys) };
   const quotes = new Map<string, Record<string, unknown>>();
   const requests: string[] = [];
-  let nextQuote = 1;
 
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -46,7 +45,8 @@ export function startFakeMint(): FakeMint {
       if (request.method === 'POST' && pathname === '/v1/mint/quote/bolt11') {
         const body = (await request.json()) as { amount: number; unit: string };
         const quote = {
-          quote: `quote-${nextQuote++}`,
+          // A Mint-assigned ID may be identical to a collection filter.
+          quote: quotes.size === 0 ? 'pending' : `quote-${quotes.size + 1}`,
           request: `lnbc${body.amount}fake`,
           amount: body.amount,
           unit: body.unit,

@@ -1,0 +1,2 @@
+// The integration runner starts a disposable CDK Mint with simulated Lightning settlement.
+import './v1-quote-operations-mint.js';

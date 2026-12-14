@@ -190,8 +190,8 @@ run_mint_container() {
         MINT_CONFIG_FILES+=("$config_file")
 
         local price_host_args=()
-        if [[ "$custom_unit" == usd && ( "$package_name" == core || "$package_name" == core-b ) ]]; then
-            # Refuse CDK's price lookup locally so the fake wallet uses its built-in USD rate.
+        if [[ "$custom_unit" == usd ]]; then
+            # Use the fake wallet's built-in USD rate for every suite, including cocod and adapters.
             price_host_args+=(--add-host=mempool.space:127.0.0.1)
         fi
         docker run -d "${PLATFORM_FLAG[@]}" "${price_host_args[@]}" \
@@ -402,6 +402,9 @@ run_test() {
         local test_command=(bun run test --)
         if [ "$package_name" = "core" ]; then
             test_command=(bun test)
+        elif [ "$package_name" = "cocod" ]; then
+            # A normal daemon test run must never fund a Wallet from an ambient MINT_URL.
+            test_command=(env COCOD_TEST_MINT_URL="$mint_url" bun test)
         fi
 
         local bun_args=()

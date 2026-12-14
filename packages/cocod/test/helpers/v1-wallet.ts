@@ -1,4 +1,3 @@
-import { afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,9 +25,9 @@ export const UNREACHABLE_MINT = 'http://127.0.0.1:1';
 
 const cleanups: Array<() => Promise<void>> = [];
 
-afterEach(async () => {
+export async function cleanupWalletHarnesses() {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
+}
 
 export interface WalletHarness {
   manager: Manager;
@@ -175,4 +174,8 @@ export async function startWalletHarness(
       return adminCredential;
     },
   };
+}
+
+export async function errorOf(response: Response) {
+  return ((await response.json()) as { error: Record<string, unknown> }).error;
 }

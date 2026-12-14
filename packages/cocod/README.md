@@ -123,7 +123,7 @@ upgrading and delete the copy once you're settled.
 
 - CLI: `src/cli.ts`
 - Daemon: `src/daemon.ts`
-- Lifecycle HTTP interface: `src/v1`
+- Lifecycle and Quote-backed Operation HTTP interface: `src/v1`
 - Legacy command routes: `src/routes.ts`
 - Transport: authenticated HTTP over one TCP listener
 
@@ -182,6 +182,21 @@ bun run typecheck
 # Tests
 bun test
 ```
+
+By default Coco redeems paid Mint Quotes automatically. Explicit Mint preparation is optional,
+and a pending Mint Operation can finalize without a separate execute command.
+
+The ordinary suite uses file-backed SQLite and an in-process HTTP Mint for unpaid Quotes.
+Run the funded suite from the repository root with Docker available.
+
+```bash
+bun run test:integration cocod
+```
+
+The runner starts an isolated CDK Mint with simulated Lightning settlement. It exercises BOLT11
+issuance and Melt, on-chain results, automatic redemption and Session restart during a Melt.
+The CDK fakewallet returns an empty BOLT11 preimage, so that case returns
+`operation_result_not_available`. On-chain settlement supplies an outpoint.
 
 ## Docs
 
