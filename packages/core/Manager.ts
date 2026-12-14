@@ -167,7 +167,7 @@ export interface CocoConfig {
    * - Provide options to customize behavior
    */
   processors?: {
-    /** Automatic recovery of persisted swaps; enabled by default. Explicit commands remain available. */
+    /** Background progression is enabled by default. Startup repair also runs when disabled. */
     mintSwapOperationProcessor?: MintSwapOperationProcessorOptions & { disabled?: boolean };
     /** Mint operation processor (enabled by default) */
     mintOperationProcessor?: {
@@ -653,11 +653,12 @@ export class Manager {
     await this.mintOperationProcessor?.start();
     await this.meltSettlementProcessor?.start();
 
-    // Startup recovery is independent of watcher and ordinary processor selection.
+    // Startup recovery is independent of watcher and processor selection.
     await this.ops.send.recovery.run();
     await this.ops.melt.recovery.run();
     await this.recoverPendingPaymentRequestReceiveAttempts();
     await this.recoverPendingMintOperations();
+    await this.mintSwapOperationService.repairDue();
     await this.mintSwapOperationProcessor?.start();
   }
 

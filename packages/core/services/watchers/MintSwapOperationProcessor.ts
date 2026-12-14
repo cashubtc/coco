@@ -132,7 +132,7 @@ export class MintSwapOperationProcessor {
       );
     }
     this.sweepRequested = true;
-    await this.run(true);
+    await this.run();
   }
 
   stop(): Promise<void> {
@@ -177,9 +177,9 @@ export class MintSwapOperationProcessor {
     void cleanup.then(() => this.retiredInterests.delete(cleanup));
   }
 
-  private async run(startup = false): Promise<void> {
+  private async run(): Promise<void> {
     if (!this.running) return;
-    const work = this.scan(startup);
+    const work = this.scan();
     this.worker = work;
     try {
       await work;
@@ -315,7 +315,7 @@ export class MintSwapOperationProcessor {
     }
   }
 
-  private async scan(startup: boolean): Promise<void> {
+  private async scan(): Promise<void> {
     try {
       const now = Date.now();
       const full = this.sweepRequested || performance.now() - this.lastSweep >= this.sweepInterval;
@@ -354,7 +354,7 @@ export class MintSwapOperationProcessor {
       for (let index = 0; index < candidates.length; index++) {
         if (!this.running) return;
         try {
-          await this.service.reconcileInBackground(candidates[index]!.id, startup);
+          await this.service.reconcileInBackground(candidates[index]!.id);
         } catch {
           this.logger?.warn('Mint Swap background reconciliation failed');
         }
