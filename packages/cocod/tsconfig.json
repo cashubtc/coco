@@ -11,7 +11,7 @@
     // Bundler mode
     "moduleResolution": "bundler",
     // The pinned NPC commit ships TypeScript only. Drop this and the workspace core override
-    // when the first PluginContext-compatible build is published on npm.
+    // with the compatible npm build. Keep the trust patch until upstream respects Wallet trust.
     "paths": { "coco-cashu-plugin-npc": ["./node_modules/coco-cashu-plugin-npc/src/index.ts"] },
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,

@@ -25,3 +25,5 @@ export const openApiDocumentSchema = namedSchema(
     components: z.object({ schemas: z.record(z.string(), fields), securitySchemes: fields }),
   }),
 );
+
+export * from './resources/wallet-schemas.js';

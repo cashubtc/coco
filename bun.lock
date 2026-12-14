@@ -43,6 +43,9 @@
         "nostr-tools": "^2.22.1",
         "zod": "4.3.5",
       },
+      "devDependencies": {
+        "@cashu/cashu-ts": "5.0.0-rc.13",
+      },
       "peerDependencies": {
         "@cashu/coco-core": "workspace:*",
         "@cashu/coco-sqlite-bun": "workspace:*",
@@ -175,6 +178,9 @@
         "typescript": "^5",
       },
     },
+  },
+  "patchedDependencies": {
+    "coco-cashu-plugin-npc@github:Egge21M/coco-cashu-plugin-npc#19e66be": "patches/cocod-npc.patch",
   },
   "overrides": {
     "@cashu/coco-core": "workspace:*",
