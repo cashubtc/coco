@@ -1,25 +1,17 @@
+import { REPLAY_WINDOW_SECONDS } from './idempotency.js';
 import type { V1RouteMetadata } from './contract.js';
-import { emptyCommandRequestSchema } from './resource-schemas.js';
+import { emptyCommandRequestSchema, type openApiDocumentSchema } from './resource-schemas.js';
 import { noBodySchema, v1ErrorSchema } from './schema.js';
-import type { RuntimeSchema } from './schema-nodes.js';
+import type { RuntimeSchema, SchemaOutput } from './schema-nodes.js';
 
 /** OpenAPI 3.1 description of cocod's v1 interface, generated from the runtime route metadata. */
-export interface V1OpenApiDocument {
-  openapi: '3.1.0';
-  info: { title: string; version: string; 'x-interface-version': '1' };
-  paths: Record<string, Record<string, unknown>>;
-  components: {
-    schemas: Record<string, Readonly<Record<string, unknown>>>;
-    securitySchemes: Record<string, unknown>;
-  };
-}
+export type V1OpenApiDocument = SchemaOutput<typeof openApiDocumentSchema>;
 
 const IDEMPOTENCY_KEY_PARAMETER = {
   name: 'Idempotency-Key',
   in: 'header',
   required: false,
-  description:
-    'Replays the original result of a repeated identical request within this Cocod Process.',
+  description: `Identical requests join pending work and replay successful results for ${REPLAY_WINDOW_SECONDS} seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.`,
   schema: { type: 'string', pattern: '^[\\x21-\\x7e]{1,255}$' },
 };
 

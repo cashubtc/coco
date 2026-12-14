@@ -10,7 +10,7 @@ import {
 } from './contract.js';
 import { generateV1OpenApiDocument } from './openapi.js';
 import { openApiDocumentSchema } from './resource-schemas.js';
-import { defineResourceRoute, type ResourceRoute } from './resources/shared.js';
+import type { ResourceRoute } from './resources/shared.js';
 import {
   healthSchema,
   initializeWalletRequestSchema,
@@ -122,22 +122,20 @@ const STOP_PROCESS_ROUTE = {
   responseCacheControl: null,
 } as const satisfies V1RouteMetadata<ProcessShutdownRequest, ProcessShutdownResponseDocument>;
 
-const OPENAPI_ROUTE: ResourceRoute = defineResourceRoute({
+const OPENAPI_ROUTE = {
   method: 'GET',
   path: '/v1/openapi.json',
   capability: 'wallet:read',
   summary: 'OpenAPI description of this interface',
   requestSchema: noBodySchema,
   responseSchema: openApiDocumentSchema,
-  handler: (_input, _context, { daemonVersion }) =>
-    generateV1OpenApiDocument(createV1RouteMetadata(), daemonVersion) as unknown as Record<
-      string,
-      unknown
-    >,
-});
+  idempotencyKey: null,
+  successStatuses: [200],
+  responseCacheControl: null,
+} as const satisfies V1RouteMetadata;
 
-/** Routes bound to shared host dependencies, in documentation order. */
-const RESOURCE_ROUTES: readonly ResourceRoute[] = [OPENAPI_ROUTE];
+/** Only Wallet routes require a running Coco Session. */
+const RESOURCE_ROUTES: readonly ResourceRoute[] = [];
 
 /** Returns all v1 route metadata without constructing a runtime or executable handlers. */
 export function createV1RouteMetadata(): Array<V1RouteMetadata> {
@@ -149,6 +147,7 @@ export function createV1RouteMetadata(): Array<V1RouteMetadata> {
     START_SESSION_ROUTE,
     STOP_SESSION_ROUTE,
     STOP_PROCESS_ROUTE,
+    OPENAPI_ROUTE,
     ...RESOURCE_ROUTES.map((route) => route.metadata),
   ];
 }
@@ -160,16 +159,10 @@ export function createV1RouteDefinitions(
   processShutdown: Pick<ProcessShutdownCoordinator, 'request'>,
   logger?: AppLogger,
 ): Array<V1RouteDefinition> {
-  const resources = RESOURCE_ROUTES.map((route) =>
-    route.bind({
-      runtime,
-      daemonVersion,
-      logger,
-    }),
-  );
+  const resources = RESOURCE_ROUTES.map((route) => route.bind({ runtime, logger }));
   const health = defineV1Route({
     ...HEALTH_ROUTE,
-    handler: () => ({ status: 'ok', interfaceVersion: '1' }),
+    handler: () => ({ status: 'ok', interfaceVersion: '1' }) as const,
   });
   const status = defineV1Route({
     ...STATUS_ROUTE,
@@ -219,7 +212,7 @@ export function createV1RouteDefinitions(
     ...STOP_PROCESS_ROUTE,
     handler: () => {
       void processShutdown.request('http_stop');
-      return new V1HttpResponse({ status: 'stopping' }, 202);
+      return new V1HttpResponse({ status: 'stopping' } as const, 202);
     },
   });
   return [
@@ -230,6 +223,10 @@ export function createV1RouteDefinitions(
     startSession,
     stopSession,
     stopProcess,
+    defineV1Route({
+      ...OPENAPI_ROUTE,
+      handler: () => generateV1OpenApiDocument(createV1RouteMetadata(), daemonVersion),
+    }),
     ...resources,
   ];
 }

@@ -12,25 +12,23 @@ import {
   type V1RouteMetadata,
   type V1Runtime,
 } from '../contract.js';
-import { assertHttpMintUrl, type PageDocument } from '../resource-schemas.js';
+import { mintUrl, type PageDocument } from '../schema-nodes.js';
 
-/** Host dependencies bound to Wallet resource routes by the HTTP composition root. */
-export interface ResourceDependencies {
-  readonly runtime: V1Runtime;
-  readonly daemonVersion: string;
+/** Wallet handlers receive the admitted Session and cannot start another one. */
+interface ResourceDependencies {
   readonly logger?: AppLogger;
 }
 
 /** A route whose metadata is static and whose handler is bound to host dependencies later. */
 export interface ResourceRoute {
   readonly metadata: V1RouteMetadata;
-  bind(dependencies: ResourceDependencies): V1RouteDefinition;
+  bind(dependencies: ResourceDependencies & { runtime: V1Runtime }): V1RouteDefinition;
 }
 
 type ResourceHandler<TRequest, TResponse, P extends V1Parameters> = (
   input: TRequest,
   context: V1RequestContext<P>,
-  dependencies: ResourceDependencies,
+  dependencies: ResourceDependencies & { session: RunningCocoSession; stopping: AbortSignal },
 ) => ReturnType<V1RouteDefinition<TRequest, TResponse, P>['handler']>;
 
 /** Declares one Wallet resource route; the same declaration drives HTTP and OpenAPI. */
@@ -40,39 +38,28 @@ export function defineResourceRoute<
   P extends V1Parameters = Record<never, never>,
 >(
   route: V1RouteMetadata<TRequest, TResponse, P> & {
-    handler: ResourceHandler<TRequest, TResponse, P>;
+    handler: ResourceHandler<TRequest, NoInfer<TResponse>, P>;
   },
 ): ResourceRoute {
   const { handler, ...metadata } = route;
-  const unbound = defineV1Route<TRequest, TResponse, P>({
-    ...metadata,
-    handler: () => {
-      throw new Error(`${route.method} ${route.path} is not bound to host dependencies`);
-    },
-  });
-  const { handler: _unboundHandler, ...normalizedMetadata } = unbound;
   return {
-    metadata: normalizedMetadata,
-    bind: (dependencies) =>
+    metadata: { idempotencyKey: null, ...metadata },
+    bind: ({ runtime, ...dependencies }) =>
       defineV1Route<TRequest, TResponse, P>({
         ...metadata,
-        handler: (input, context) => handler(input, context, dependencies),
-        // Every idempotent resource command changes the Wallet, so a replay needs a running Session.
-        ...(metadata.idempotencyKey === 'optional'
-          ? { assertAvailable: () => void requireRunningSession(dependencies.runtime) }
-          : {}),
+        handler: (input, context) =>
+          runtime.runWithSession((session, stopping) =>
+            handler(input, context, { ...dependencies, session, stopping }),
+          ) ?? unavailableSession(runtime),
+        // Replays skip the handler and must independently check Session availability.
+        assertAvailable: () => {
+          if (!runtime.getRunningSession()) unavailableSession(runtime);
+        },
       }),
   };
 }
 
-/**
- * Returns the running Coco Session or the lifecycle error the network interface specifies for
- * Wallet-dependent requests in the current state.
- */
-export function requireRunningSession(runtime: V1Runtime): RunningCocoSession {
-  const session = runtime.getRunningSession();
-  if (session) return session;
-
+function unavailableSession(runtime: V1Runtime): never {
   const status = runtime.getStatus();
   if (!status.wallet) {
     throw new V1HttpError({
@@ -241,8 +228,7 @@ export function queryStrings(description: string): V1Parameter<string[]> {
 
 /** Normalizes an absolute HTTP(S) Mint URL that a request schema or parameter accepted. */
 export function normalizeRequestMintUrl(value: string): string {
-  assertHttpMintUrl(value, 'Mint URL');
-  return normalizeMintUrl(value);
+  return normalizeMintUrl(mintUrl.parse(value));
 }
 
 // ---------------------------------------------------------------------------

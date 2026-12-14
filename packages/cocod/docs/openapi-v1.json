@@ -54,7 +54,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Replays the original result of a repeated identical request within this Cocod Process.",
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
             "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
           }
         ],
@@ -136,7 +136,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Replays the original result of a repeated identical request within this Cocod Process.",
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
             "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
           }
         ],
@@ -178,7 +178,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Replays the original result of a repeated identical request within this Cocod Process.",
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
             "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
           }
         ],
@@ -220,7 +220,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Replays the original result of a repeated identical request within this Cocod Process.",
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
             "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
           }
         ],
@@ -277,15 +277,12 @@
     "schemas": {
       "Error": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["error"],
         "properties": {
           "error": {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["code", "message", "retryable"],
             "properties": {
               "code": {
+                "type": "string",
                 "enum": [
                   "unauthenticated",
                   "forbidden",
@@ -307,6 +304,8 @@
                   "session_stopped",
                   "invalid_operation_state",
                   "operation_conflict",
+                  "mint_quote_claim_conflict",
+                  "output_keyset_inactive",
                   "operation_in_progress",
                   "operation_coordinated",
                   "mint_unavailable",
@@ -317,363 +316,361 @@
               },
               "message": { "type": "string" },
               "retryable": { "type": "boolean" },
-              "details": {
-                "type": "object",
-                "additionalProperties": true,
-                "required": [],
-                "properties": {}
-              }
-            }
+              "details": { "type": "object", "properties": {}, "additionalProperties": {} }
+            },
+            "required": ["code", "message", "retryable"]
           }
-        }
+        },
+        "required": ["error"]
       },
       "Health": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["status", "interfaceVersion"],
-        "properties": { "status": { "const": "ok" }, "interfaceVersion": { "const": "1" } }
+        "properties": {
+          "status": { "type": "string", "const": "ok" },
+          "interfaceVersion": { "type": "string", "const": "1" }
+        },
+        "required": ["status", "interfaceVersion"]
       },
       "LifecycleStatus": {
-        "oneOf": [
+        "anyOf": [
           {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["daemon", "wallet", "seedAccess", "cocoSession"],
             "properties": {
               "daemon": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["version", "interfaceVersion"],
                 "properties": {
                   "version": { "type": "string" },
-                  "interfaceVersion": { "const": "1" }
-                }
+                  "interfaceVersion": { "type": "string", "const": "1" }
+                },
+                "required": ["version", "interfaceVersion"]
               },
               "wallet": { "type": "null" },
               "seedAccess": { "type": "null" },
               "cocoSession": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["state", "startedAt", "lastFailure"],
                 "properties": {
-                  "state": { "enum": ["stopped", "starting", "running", "stopping", "failed"] },
+                  "state": {
+                    "type": "string",
+                    "enum": ["stopped", "starting", "running", "stopping", "failed"]
+                  },
                   "startedAt": {
                     "anyOf": [
-                      { "type": "null" },
                       {
                         "type": "string",
-                        "format": "date-time",
-                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
-                      }
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                        "format": "date-time"
+                      },
+                      { "type": "null" }
                     ]
                   },
                   "lastFailure": {
                     "anyOf": [
-                      { "type": "null" },
                       {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["code", "message", "occurredAt"],
                         "properties": {
                           "code": { "type": "string" },
                           "message": { "type": "string" },
                           "occurredAt": {
                             "type": "string",
-                            "format": "date-time",
-                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                            "format": "date-time"
                           }
-                        }
-                      }
+                        },
+                        "required": ["code", "message", "occurredAt"]
+                      },
+                      { "type": "null" }
                     ]
                   }
-                }
+                },
+                "required": ["state", "startedAt", "lastFailure"]
               }
-            }
+            },
+            "required": ["daemon", "wallet", "seedAccess", "cocoSession"]
           },
           {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["daemon", "wallet", "seedAccess", "cocoSession"],
             "properties": {
               "daemon": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["version", "interfaceVersion"],
                 "properties": {
                   "version": { "type": "string" },
-                  "interfaceVersion": { "const": "1" }
-                }
+                  "interfaceVersion": { "type": "string", "const": "1" }
+                },
+                "required": ["version", "interfaceVersion"]
               },
               "wallet": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["configuredAt"],
                 "properties": {
                   "configuredAt": {
                     "type": "string",
-                    "format": "date-time",
-                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                    "format": "date-time"
                   }
-                }
+                },
+                "required": ["configuredAt"]
               },
               "seedAccess": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["state", "requiresPassphrase"],
                 "properties": {
-                  "state": { "enum": ["locked", "available"] },
+                  "state": { "type": "string", "enum": ["locked", "available"] },
                   "requiresPassphrase": { "type": "boolean" }
-                }
+                },
+                "required": ["state", "requiresPassphrase"]
               },
               "cocoSession": {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["state", "startedAt", "lastFailure"],
                 "properties": {
-                  "state": { "enum": ["stopped", "starting", "running", "stopping", "failed"] },
+                  "state": {
+                    "type": "string",
+                    "enum": ["stopped", "starting", "running", "stopping", "failed"]
+                  },
                   "startedAt": {
                     "anyOf": [
-                      { "type": "null" },
                       {
                         "type": "string",
-                        "format": "date-time",
-                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
-                      }
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                        "format": "date-time"
+                      },
+                      { "type": "null" }
                     ]
                   },
                   "lastFailure": {
                     "anyOf": [
-                      { "type": "null" },
                       {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["code", "message", "occurredAt"],
                         "properties": {
                           "code": { "type": "string" },
                           "message": { "type": "string" },
                           "occurredAt": {
                             "type": "string",
-                            "format": "date-time",
-                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                            "format": "date-time"
                           }
-                        }
-                      }
+                        },
+                        "required": ["code", "message", "occurredAt"]
+                      },
+                      { "type": "null" }
                     ]
                   }
-                }
+                },
+                "required": ["state", "startedAt", "lastFailure"]
               }
-            }
+            },
+            "required": ["daemon", "wallet", "seedAccess", "cocoSession"]
           }
         ]
       },
       "InitializeWalletRequest": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [],
-        "properties": { "passphrase": { "type": "string", "x-sensitive": true } }
+        "properties": { "passphrase": { "type": "string", "x-sensitive": true } },
+        "additionalProperties": false
       },
       "InitializeWalletResponse": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["generatedMnemonic", "status"],
         "properties": {
           "generatedMnemonic": { "type": "string", "x-sensitive": true },
           "status": {
-            "oneOf": [
+            "anyOf": [
               {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["daemon", "wallet", "seedAccess", "cocoSession"],
                 "properties": {
                   "daemon": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["version", "interfaceVersion"],
                     "properties": {
                       "version": { "type": "string" },
-                      "interfaceVersion": { "const": "1" }
-                    }
+                      "interfaceVersion": { "type": "string", "const": "1" }
+                    },
+                    "required": ["version", "interfaceVersion"]
                   },
                   "wallet": { "type": "null" },
                   "seedAccess": { "type": "null" },
                   "cocoSession": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["state", "startedAt", "lastFailure"],
                     "properties": {
-                      "state": { "enum": ["stopped", "starting", "running", "stopping", "failed"] },
+                      "state": {
+                        "type": "string",
+                        "enum": ["stopped", "starting", "running", "stopping", "failed"]
+                      },
                       "startedAt": {
                         "anyOf": [
-                          { "type": "null" },
                           {
                             "type": "string",
-                            "format": "date-time",
-                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
-                          }
+                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                            "format": "date-time"
+                          },
+                          { "type": "null" }
                         ]
                       },
                       "lastFailure": {
                         "anyOf": [
-                          { "type": "null" },
                           {
                             "type": "object",
-                            "additionalProperties": false,
-                            "required": ["code", "message", "occurredAt"],
                             "properties": {
                               "code": { "type": "string" },
                               "message": { "type": "string" },
                               "occurredAt": {
                                 "type": "string",
-                                "format": "date-time",
-                                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                                "format": "date-time"
                               }
-                            }
-                          }
+                            },
+                            "required": ["code", "message", "occurredAt"]
+                          },
+                          { "type": "null" }
                         ]
                       }
-                    }
+                    },
+                    "required": ["state", "startedAt", "lastFailure"]
                   }
-                }
+                },
+                "required": ["daemon", "wallet", "seedAccess", "cocoSession"]
               },
               {
                 "type": "object",
-                "additionalProperties": false,
-                "required": ["daemon", "wallet", "seedAccess", "cocoSession"],
                 "properties": {
                   "daemon": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["version", "interfaceVersion"],
                     "properties": {
                       "version": { "type": "string" },
-                      "interfaceVersion": { "const": "1" }
-                    }
+                      "interfaceVersion": { "type": "string", "const": "1" }
+                    },
+                    "required": ["version", "interfaceVersion"]
                   },
                   "wallet": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["configuredAt"],
                     "properties": {
                       "configuredAt": {
                         "type": "string",
-                        "format": "date-time",
-                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                        "format": "date-time"
                       }
-                    }
+                    },
+                    "required": ["configuredAt"]
                   },
                   "seedAccess": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["state", "requiresPassphrase"],
                     "properties": {
-                      "state": { "enum": ["locked", "available"] },
+                      "state": { "type": "string", "enum": ["locked", "available"] },
                       "requiresPassphrase": { "type": "boolean" }
-                    }
+                    },
+                    "required": ["state", "requiresPassphrase"]
                   },
                   "cocoSession": {
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["state", "startedAt", "lastFailure"],
                     "properties": {
-                      "state": { "enum": ["stopped", "starting", "running", "stopping", "failed"] },
+                      "state": {
+                        "type": "string",
+                        "enum": ["stopped", "starting", "running", "stopping", "failed"]
+                      },
                       "startedAt": {
                         "anyOf": [
-                          { "type": "null" },
                           {
                             "type": "string",
-                            "format": "date-time",
-                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
-                          }
+                            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                            "format": "date-time"
+                          },
+                          { "type": "null" }
                         ]
                       },
                       "lastFailure": {
                         "anyOf": [
-                          { "type": "null" },
                           {
                             "type": "object",
-                            "additionalProperties": false,
-                            "required": ["code", "message", "occurredAt"],
                             "properties": {
                               "code": { "type": "string" },
                               "message": { "type": "string" },
                               "occurredAt": {
                                 "type": "string",
-                                "format": "date-time",
-                                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                                "format": "date-time"
                               }
-                            }
-                          }
+                            },
+                            "required": ["code", "message", "occurredAt"]
+                          },
+                          { "type": "null" }
                         ]
                       }
-                    }
+                    },
+                    "required": ["state", "startedAt", "lastFailure"]
                   }
-                }
+                },
+                "required": ["daemon", "wallet", "seedAccess", "cocoSession"]
               }
             ]
           }
-        }
+        },
+        "required": ["generatedMnemonic", "status"]
       },
       "WalletRecoveryMaterialRequest": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [],
-        "properties": { "passphrase": { "type": "string", "x-sensitive": true } }
+        "properties": { "passphrase": { "type": "string", "x-sensitive": true } },
+        "additionalProperties": false
       },
       "WalletRecoveryMaterialResponse": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["mnemonic"],
-        "properties": { "mnemonic": { "type": "string", "x-sensitive": true } }
+        "properties": { "mnemonic": { "type": "string", "x-sensitive": true } },
+        "required": ["mnemonic"]
       },
       "StartSessionRequest": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [],
-        "properties": { "passphrase": { "type": "string", "x-sensitive": true } }
+        "properties": { "passphrase": { "type": "string", "x-sensitive": true } },
+        "additionalProperties": false
       },
-      "StopSessionRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [],
-        "properties": {}
-      },
+      "StopSessionRequest": { "type": "object", "properties": {}, "additionalProperties": false },
       "ProcessShutdownRequest": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [],
-        "properties": {}
+        "properties": {},
+        "additionalProperties": false
       },
       "ProcessShutdownResponse": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["status"],
-        "properties": { "status": { "const": "stopping" } }
+        "properties": { "status": { "type": "string", "const": "stopping" } },
+        "required": ["status"]
       },
       "OpenApiDocument": {
         "type": "object",
-        "additionalProperties": true,
-        "required": ["openapi", "info", "paths", "components"],
         "properties": {
-          "openapi": { "const": "3.1.0" },
+          "openapi": { "type": "string", "const": "3.1.0" },
           "info": {
             "type": "object",
-            "additionalProperties": true,
-            "required": [],
-            "properties": {}
+            "properties": {
+              "title": { "type": "string" },
+              "version": { "type": "string" },
+              "x-interface-version": { "type": "string", "const": "1" }
+            },
+            "required": ["title", "version", "x-interface-version"]
           },
           "paths": {
             "type": "object",
-            "additionalProperties": true,
-            "required": [],
-            "properties": {}
+            "propertyNames": { "type": "string" },
+            "additionalProperties": {
+              "type": "object",
+              "propertyNames": { "type": "string" },
+              "additionalProperties": {}
+            }
           },
           "components": {
             "type": "object",
-            "additionalProperties": true,
-            "required": [],
-            "properties": {}
+            "properties": {
+              "schemas": {
+                "type": "object",
+                "propertyNames": { "type": "string" },
+                "additionalProperties": {
+                  "type": "object",
+                  "propertyNames": { "type": "string" },
+                  "additionalProperties": {}
+                }
+              },
+              "securitySchemes": {
+                "type": "object",
+                "propertyNames": { "type": "string" },
+                "additionalProperties": {}
+              }
+            },
+            "required": ["schemas", "securitySchemes"]
           }
-        }
+        },
+        "required": ["openapi", "info", "paths", "components"]
       }
     },
     "securitySchemes": { "clientCredential": { "type": "http", "scheme": "bearer" } }

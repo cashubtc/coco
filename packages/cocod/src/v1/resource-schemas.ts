@@ -1,49 +1,27 @@
-import { literalNode, namedSchema, objectNode, unionNode } from './schema-nodes.js';
+import { z } from 'zod';
 
-// Family-specific documents belong beside their resource routes; this module owns only shared
-// primitives and can re-export those documents as resource families are introduced.
-
-/** A page of a collection selected with `offset` and `limit`. */
-export interface PageDocument<T> {
-  items: T[];
-  offset: number;
-  limit: number;
-}
+import { namedSchema, type SchemaOutput } from './schema-nodes.js';
 
 /** Commands without inputs accept no body or an empty JSON object. */
-export type EmptyCommandRequest = null | Record<string, never>;
-
-/** Rejects anything other than an absolute HTTP(S) URL without credentials. */
-export function assertHttpMintUrl(value: string, label: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error(`${label} must be an absolute URL`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${label} must use HTTP or HTTPS`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error(`${label} must not contain credentials`);
-  }
-}
-
-export const emptyCommandRequestSchema = namedSchema<EmptyCommandRequest>(
+export const emptyCommandRequestSchema = namedSchema(
   'EmptyCommandRequest',
-  unionNode([literalNode(null), objectNode({})], 'anyOf'),
+  z.strictObject({}).nullable(),
 );
+export type EmptyCommandRequest = SchemaOutput<typeof emptyCommandRequestSchema>;
 
-/** Shallow guard for the generated OpenAPI document served by cocod. */
-export const openApiDocumentSchema = namedSchema<Record<string, unknown>>(
+const fields = z.record(z.string(), z.unknown());
+
+/** Envelope for the generated OpenAPI document. Each route owns its inner schemas. */
+export const openApiDocumentSchema = namedSchema(
   'OpenApiDocument',
-  objectNode(
-    {
-      openapi: literalNode('3.1.0'),
-      info: objectNode({}, { additionalProperties: true }),
-      paths: objectNode({}, { additionalProperties: true }),
-      components: objectNode({}, { additionalProperties: true }),
-    },
-    { additionalProperties: true },
-  ),
+  z.object({
+    openapi: z.literal('3.1.0'),
+    info: z.object({
+      title: z.string(),
+      version: z.string(),
+      'x-interface-version': z.literal('1'),
+    }),
+    paths: z.record(z.string(), fields),
+    components: z.object({ schemas: z.record(z.string(), fields), securitySchemes: fields }),
+  }),
 );

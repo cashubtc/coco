@@ -16,7 +16,6 @@ import {
   pathIdentifier,
   queryMintUrl,
   queryMintUrls,
-  requireRunningSession,
 } from '../../src/v1/resources/shared.js';
 
 // Host lifecycle inputs form a state table; no Coco services are replaced here.
@@ -27,6 +26,7 @@ function unavailableRuntime(status: CocodStatus): V1Runtime {
   return {
     getStatus: () => status,
     getRunningSession: () => null,
+    runWithSession: () => null,
     initializeWallet: unexpected,
     getWalletRecoveryMaterial: unexpected,
     startSession: unexpected,
@@ -66,16 +66,16 @@ describe('shared resource availability', () => {
       requestSchema: noBodySchema,
       responseSchema: noBodySchema,
       idempotencyKey: 'optional',
-      handler: (_input, _context, { runtime }) => {
-        requireRunningSession(runtime);
-        return null;
-      },
+      handler: () => null,
     });
     for (const [status, httpStatus, code, retryable] of cases) {
       const runtime = unavailableRuntime(status);
-      const bound = route.bind({ runtime, daemonVersion: 'test' });
+      const bound = route.bind({ runtime });
       expect(bound.assertAvailable).toBeDefined();
-      for (const check of [() => requireRunningSession(runtime), () => bound.assertAvailable!()]) {
+      for (const check of [
+        () => bound.handler(null, { request: new Request('http://localhost/v1/test'), params: {} }),
+        () => bound.assertAvailable!(),
+      ]) {
         let failure: unknown;
         try {
           check();

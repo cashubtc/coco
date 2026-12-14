@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
 
 import { AdministrativeCredential, loadClientCredential } from '../../src/credentials.js';
 import {
@@ -17,7 +18,7 @@ import {
   queryBoolean,
   queryStrings,
 } from '../../src/v1/resources/shared.js';
-import { namedSchema, objectNode, stringNode } from '../../src/v1/schema-nodes.js';
+import { namedSchema } from '../../src/v1/schema-nodes.js';
 import { startTcpTestServer } from '../helpers/tcp.js';
 
 const directories: string[] = [];
@@ -30,10 +31,7 @@ afterEach(async () => {
 });
 
 // A transport-only fixture: no Wallet resource family is registered by these tests.
-const resultSchema = namedSchema<{ value: string }>(
-  'TestResult',
-  objectNode({ value: stringNode() }),
-);
+const resultSchema = namedSchema('TestResult', z.object({ value: z.string() }));
 const parameters = {
   id: pathIdentifier('Test identifier'),
   ...pageParameters,

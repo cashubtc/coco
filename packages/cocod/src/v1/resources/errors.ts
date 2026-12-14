@@ -4,12 +4,14 @@ import {
   MeltQuoteValidationError,
   MintFetchError,
   MintOperationError,
+  MintQuoteClaimConflictError,
   MintQuoteValidationError,
   MintSwapChildOperationError,
   NetworkError,
   OperationInProgressError,
   OperationNotFoundError,
   OperationStateError,
+  OutputKeysetInactiveError,
   PaymentRequestError,
   ProofValidationError,
   ReceiveOperationConflictError,
@@ -52,6 +54,25 @@ export function toV1Error(cause: unknown, context: CocoErrorContext): V1HttpErro
       cause,
     });
   }
+  if (cause instanceof MintQuoteClaimConflictError) {
+    return new V1HttpError({
+      status: 409,
+      code: 'mint_quote_claim_conflict',
+      message: 'The Mint Quote is already issued or held by a claim',
+      retryable: false,
+      cause,
+    });
+  }
+  if (cause instanceof OutputKeysetInactiveError) {
+    return new V1HttpError({
+      status: 409,
+      code: 'output_keyset_inactive',
+      message: 'The output keyset is inactive. Cancel and prepare a new Operation.',
+      retryable: false,
+      details: { operationType: cause.operationType, operationId: cause.operationId },
+      cause,
+    });
+  }
   if (cause instanceof OperationStateError) {
     return new V1HttpError({
       status: 409,
@@ -63,6 +84,9 @@ export function toV1Error(cause: unknown, context: CocoErrorContext): V1HttpErro
         operationId: cause.operationId,
         state: cause.state,
         expectedStates: [...cause.expectedStates],
+        ...(cause.unsupportedSendMethod !== undefined
+          ? { unsupportedSendMethod: cause.unsupportedSendMethod }
+          : {}),
         ...(cause.quoteState !== undefined ? { quoteState: cause.quoteState } : {}),
       },
       cause,

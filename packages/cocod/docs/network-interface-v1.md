@@ -530,13 +530,16 @@ every state.
 ## Concurrency and retries
 
 - Lifecycle mutation requests SHOULD include an `Idempotency-Key` header.
-- Repeating the same key and request returns the original result. Request identity includes the
-  method, concrete path, parsed parameters, and body. A resource availability check takes
-  precedence over replay; lifecycle commands retain their existing replay behavior.
-- Reusing a key with a different request returns `idempotency_key_conflict`.
-- Idempotency records live only for the lifetime of one Cocod Process. After a restart, clients
-  reconcile lifecycle state through `GET /v1/status`; cocod does not promise to replay the original
-  response for a pre-restart key.
+- Identical requests with the same key join pending work. Successful results can be replayed for
+  **300 seconds after completion** within the same Cocod Process. Replaying a result does not
+  extend the window. Failed commands are removed. A failure can still have a remote effect.
+- Identity includes the method, concrete path, parsed parameters and body. Reusing an active key
+  with a different request returns `409 idempotency_key_conflict`. Authorization and Wallet
+  availability are checked before replay.
+- The process holds up to 1,024 keys. When every slot is pending or within its replay window, new
+  keys receive `503 idempotency_capacity_exceeded` before execution. Existing keys still work.
+- After expiry or process restart a key is new. Reconcile through `GET /v1/status` and the
+  affected Wallet resources before deciding whether to submit another command.
 - Cocod serializes lifecycle transitions.
 - Concurrent callers observe the same transition; cocod MUST NOT construct two Coco Sessions.
 - Disconnecting the initiating client does not cancel an accepted transition.

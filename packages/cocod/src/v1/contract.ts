@@ -1,5 +1,6 @@
 import type { ClientCapability } from '../credentials.js';
 import type {
+  CocodRuntime,
   CocodStatus,
   InitializeWalletInput,
   InitializeWalletResult,
@@ -75,7 +76,7 @@ export interface V1RouteDefinition<
   TResponse = unknown,
   P extends V1Parameters = V1Parameters,
 > extends V1RouteMetadata<TRequest, TResponse, P> {
-  readonly handler: V1RouteHandler<TRequest, TResponse, P>;
+  readonly handler: V1RouteHandler<TRequest, NoInfer<TResponse>, P>;
   /**
    * Throws the lifecycle error that prevents this route from serving a request right now. The
    * runner calls it before an idempotent replay, which never reaches the handler's own check.
@@ -112,7 +113,7 @@ export class V1HttpResponse<T> {
 }
 
 /** Transport-independent host interface consumed by the v1 route handlers. */
-export interface V1Runtime {
+export interface V1Runtime extends Pick<CocodRuntime, 'runWithSession'> {
   getStatus(): CocodStatus;
   getRunningSession(): RunningCocoSession | null;
   initializeWallet(input: InitializeWalletInput): Promise<InitializeWalletResult>;

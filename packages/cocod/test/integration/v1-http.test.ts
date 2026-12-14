@@ -47,6 +47,7 @@ test('serves public health and authenticated structured status beside operationa
   const runtime: V1Runtime = {
     getStatus: () => runtimeStatus,
     getRunningSession: () => null,
+    runWithSession: () => null,
     initializeWallet: async (input) => {
       const requiresPassphrase = Boolean(input.passphrase);
       runtimeStatus = {

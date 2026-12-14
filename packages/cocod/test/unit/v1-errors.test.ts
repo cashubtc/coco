@@ -4,11 +4,13 @@ import {
   MeltQuoteValidationError,
   MintFetchError,
   MintOperationError,
+  MintQuoteClaimConflictError,
   MintSwapChildOperationError,
   NetworkError,
   OperationInProgressError,
   OperationNotFoundError,
   OperationStateError,
+  OutputKeysetInactiveError,
   PaymentRequestError,
   ProofValidationError,
   ReceiveOperationConflictError,
@@ -30,6 +32,24 @@ function mapped(cause: unknown, remoteEffect = false) {
 }
 
 describe('Coco error mapping', () => {
+  test('claims and retired output keysets produce distinct safe conflicts', () => {
+    expect(mapped(new MintQuoteClaimConflictError('private'))).toMatchObject({
+      status: 409,
+      code: 'mint_quote_claim_conflict',
+      retryable: false,
+    });
+    const error = mapped(
+      new OutputKeysetInactiveError('receive', 'op', 'https://mint.test', ['key']),
+    );
+    expect(error).toMatchObject({
+      status: 409,
+      code: 'output_keyset_inactive',
+      retryable: false,
+      details: { operationType: 'receive', operationId: 'op' },
+    });
+    expect(JSON.stringify(error)).not.toContain('mint.test');
+  });
+
   test('maps typed lifecycle errors with their identities and states', () => {
     expect(mapped(new OperationNotFoundError('melt', 'op-1'))).toMatchObject({
       status: 404,

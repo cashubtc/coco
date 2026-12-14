@@ -862,7 +862,7 @@ describe('v1 HTTP route interface', () => {
         jsonSchema: { type: 'object' },
         parse: () => ({ ok: true }),
       },
-      handler: async () => ({ ok: true }),
+      handler: async () => ({ ok: true }) as const,
     });
 
     expect(() => buildV1Routes([route], credential.credentials)).toThrow(
@@ -994,7 +994,7 @@ describe('v1 HTTP route interface', () => {
           capability: 'wallet:admin',
           requestSchema,
           responseSchema,
-          handler: async () => ({ ok: true }),
+          handler: async () => ({ ok: true }) as const,
         }),
       ],
       credential.credentials,
@@ -1031,6 +1031,7 @@ function lifecycleRuntime(
   return {
     getStatus,
     getRunningSession: () => null,
+    runWithSession: () => null,
     initializeWallet: async () => {
       throw new Error('initializeWallet was not expected');
     },
