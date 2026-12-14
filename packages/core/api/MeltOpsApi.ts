@@ -18,7 +18,7 @@ export type PrepareMeltInput<TSupported extends MeltMethod = DefaultSupportedMel
 }[TSupported];
 
 export interface MeltRecoveryApi {
-  /** Runs the startup-style recovery sweep for melt operations. */
+  /** Repairs interrupted Melts, then checks pending Melts. */
   run(): Promise<void>;
   /** Returns true while a recovery sweep is running. */
   inProgress(): boolean;
@@ -123,8 +123,8 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    *
    * For a pending Melt, waits for competing settlement and rechecks the stored operation.
    * If still pending, uses complete PAID evidence or requests a fresh quote from the mint.
-   * Returns after applying any resulting proof and operation changes. Executing operations
-   * are recovered before returning the updated state.
+   * Recovers interrupted execution or legacy rollback without dispatching a payment.
+   * Other states, including prepared Melts, are returned unchanged.
    */
   async refresh(operationId: string): Promise<MeltOperation> {
     const operation = await this.requireOperation(operationId);
@@ -135,6 +135,11 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
 
     if (operation.state === 'executing') {
       await this.meltOperationService.recoverExecutingOperation(operation);
+      return this.requireOperation(operationId);
+    }
+
+    if (operation.state === 'rolling_back') {
+      await this.meltOperationService.recoverRollingBackOperation(operationId);
       return this.requireOperation(operationId);
     }
 
