@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { Amount, PaymentRequest } from '@cashu/cashu-ts';
 import { initializeCoco } from '@cashu/coco-core';
 import { SqlStorageRepositories } from '../repositories.ts';
 import {
@@ -61,10 +62,11 @@ const EXPECTED_MIGRATION_IDS = [
   '044_receive_operation_revision',
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
+  '047_canonical_mint_urls',
 ] as const;
 
-async function allocateP2pkKey(db: SqlDatabase) {
-  const manager = await initializeCoco({
+async function openWallet(db: SqlDatabase) {
+  return initializeCoco({
     repo: new SqlStorageRepositories({ database: db }),
     seedGetter: async () => new Uint8Array(64),
     watchers: {
@@ -78,6 +80,10 @@ async function allocateP2pkKey(db: SqlDatabase) {
       mintSwapOperationProcessor: { disabled: true },
     },
   });
+}
+
+async function allocateP2pkKey(db: SqlDatabase) {
+  const manager = await openWallet(db);
   try {
     return await manager.keyring.generateKeyPair(true);
   } finally {
@@ -187,6 +193,27 @@ async function seedSendOperationWithLegacyToken(db: SqlDatabase): Promise<void> 
   );
 }
 
+const oldMintUrl = 'https://mint.test//';
+const oldPayload = {
+  id: 'request',
+  mint: oldMintUrl,
+  unit: 'sat',
+  proofs: [{ id: 'key', secret: 'test', amount: '12', C: 'C', mintUrl: oldMintUrl }],
+};
+
+async function seedLegacyAttempt(
+  db: SqlDatabase,
+  state: 'received' | 'rejected' | 'finalized',
+  hash: string,
+) {
+  await db.run(
+    `INSERT INTO coco_cashu_payment_request_receive_attempts
+       (id, requestOperationId, requestId, transport, transportMessageId, payloadHash, mintUrl, unit, grossAmount, state, payloadJson, createdAt, updatedAt)
+     VALUES ('attempt', 'op', 'request', 'inband', 'message', ?, ?, 'sat', '12', ?, ?, 1, 1)`,
+    [hash, oldMintUrl, state, state === 'received' ? JSON.stringify(oldPayload) : null],
+  );
+}
+
 async function expectUniqueViolation(fn: () => Promise<void>): Promise<void> {
   let rejection: unknown;
   try {
@@ -223,6 +250,241 @@ describe('shared SQL schema migrations', () => {
 
     const busyTimeout = await db.get<{ timeout: number }>('PRAGMA busy_timeout');
     expect(busyTimeout?.timeout).toBe(5000);
+  });
+
+  itWithDatabase('canonicalizes mint URLs even without a matching Known Mint', async (db) => {
+    await ensureSchemaUpTo(db, '047_canonical_mint_urls');
+    const mintUrl = 'https://mint.test';
+    const legacy = mintUrl + '//';
+    const token = {
+      mint: legacy,
+      proofs: [{ ...LEGACY_SEND_TOKEN.proofs[0], mintUrl: legacy }],
+      memo: legacy,
+    };
+    await seedSendOperationWithLegacyToken(db);
+    await db.run('UPDATE coco_cashu_send_operations SET mintUrl = ?, tokenJson = ?', [
+      legacy,
+      JSON.stringify(token),
+    ]);
+    await db.run('INSERT INTO coco_cashu_counters VALUES (?, ?, ?)', [legacy, 'key', 123]);
+    await db.run(
+      `INSERT INTO coco_cashu_proofs (mintUrl, id, amount, secret, C, state, createdAt, usedByOperationId)
+       VALUES (?, 'key', '9007199254740993', 'proof', 'C', 'pending', 1, 'owner')`,
+      [mintUrl + '/'],
+    );
+    await db.run(
+      `INSERT INTO coco_cashu_receive_operations
+         (id, mintUrl, amount, unit, state, createdAt, updatedAt, inputProofsJson)
+       VALUES ('receive', ?, '12', 'sat', 'finalized', 1, 1, ?)`,
+      [legacy, JSON.stringify(oldPayload.proofs)],
+    );
+    await seedLegacyAttempt(
+      db,
+      'received',
+      'a9335a4b109b33c7205d6924c985f1488d0ec9bf741494b77bf00efbc1a5c084',
+    );
+    await ensureSchemaUpTo(db);
+    await ensureSchemaUpTo(db);
+    expect(await db.get('SELECT * FROM coco_cashu_counters')).toEqual({
+      mintUrl,
+      keysetId: 'key',
+      counter: 123,
+    });
+    expect(
+      await db.get('SELECT mintUrl, amount, state, usedByOperationId FROM coco_cashu_proofs'),
+    ).toEqual({
+      mintUrl,
+      amount: '9007199254740993',
+      state: 'pending',
+      usedByOperationId: 'owner',
+    });
+    const send = await db.get<{ mintUrl: string; tokenJson: string }>(
+      'SELECT mintUrl, tokenJson FROM coco_cashu_send_operations',
+    );
+    expect(send?.mintUrl).toBe(mintUrl);
+    expect(JSON.parse(send!.tokenJson)).toEqual({
+      ...token,
+      mint: mintUrl,
+      proofs: [{ ...token.proofs[0], mintUrl }],
+    });
+    const proofs = [{ ...oldPayload.proofs[0], mintUrl }];
+    expect(await db.get('SELECT inputProofsJson FROM coco_cashu_receive_operations')).toEqual({
+      inputProofsJson: JSON.stringify(proofs),
+    });
+    expect(
+      await db.get(
+        'SELECT mintUrl, payloadJson, payloadHash FROM coco_cashu_payment_request_receive_attempts',
+      ),
+    ).toEqual({
+      mintUrl,
+      payloadJson: JSON.stringify({ ...oldPayload, mint: mintUrl, proofs }),
+      payloadHash: '9546e4e889393f6036d5e8dade88ba709270a570063a47a47b0f1fb75d72115d',
+    });
+  });
+
+  itWithDatabase(
+    'does not replace a mismatched payment request payload hash during upgrade',
+    async (db) => {
+      await ensureSchemaUpTo(db, '047_canonical_mint_urls');
+      await seedLegacyAttempt(db, 'received', 'mismatch');
+      await expect(ensureSchemaUpTo(db)).rejects.toThrow('payload hash mismatch');
+      expect(
+        await db.get(
+          'SELECT mintUrl, payloadJson, payloadHash FROM coco_cashu_payment_request_receive_attempts',
+        ),
+      ).toEqual({
+        mintUrl: oldMintUrl,
+        payloadJson: JSON.stringify(oldPayload),
+        payloadHash: 'mismatch',
+      });
+    },
+  );
+
+  for (const [encoding, state] of [
+    ['creqA', 'rejected'],
+    ['CREQB', 'finalized'],
+  ] as const) {
+    itWithDatabase(
+      `migrates ${encoding} and recognizes a ${state} attempt without stored proofs`,
+      async (db) => {
+        await ensureSchemaUpTo(db, '047_canonical_mint_urls');
+        const request = new PaymentRequest({
+          id: 'request',
+          amount: Amount.from(12),
+          unit: 'sat',
+          mints: [oldMintUrl],
+          description: oldMintUrl,
+          singleUse: true,
+          transport: [],
+        });
+        const encoded = encoding === 'creqA' ? request.toEncodedCreqA() : request.toEncodedCreqB();
+        await db.run(
+          `INSERT INTO coco_cashu_payment_request_receive_operations
+         (id, requestId, encodedRequest, state, transport, amount, unit, mintsJson, singleUse, createdAt, updatedAt)
+         VALUES ('op','request', ?, ?, 'inband', '12', 'sat', ?, 1, 1, 1)`,
+          [encoded, state === 'finalized' ? 'completed' : 'active', JSON.stringify([oldMintUrl])],
+        );
+        await seedLegacyAttempt(
+          db,
+          state,
+          'a9335a4b109b33c7205d6924c985f1488d0ec9bf741494b77bf00efbc1a5c084',
+        );
+        const manager = await openWallet(db);
+        try {
+          const incoming = manager.paymentRequests.incoming;
+          const operation = await incoming.get('op');
+          expect(operation?.mints).toEqual(['https://mint.test']);
+          expect(operation?.encodedRequest).toStartWith(encoding);
+          expect(PaymentRequest.fromEncodedRequest(operation!.encodedRequest)).toMatchObject({
+            mints: ['https://mint.test'],
+            description: oldMintUrl,
+            id: 'request',
+            singleUse: true,
+          });
+          // Legacy ingest normalized twice, explicit claim once.
+          const payload = {
+            ...oldPayload,
+            mint: oldMintUrl + (state === 'finalized' ? '//' : '/'),
+          };
+          const source = { transport: 'inband' as const, transportMessageId: 'message' };
+          const replay =
+            state === 'finalized'
+              ? await incoming.ingestPayload(JSON.stringify(payload))
+              : await incoming.claimPayload('op', JSON.stringify(payload), source);
+          expect(replay.attempt).toMatchObject({
+            id: 'attempt',
+            state,
+            mintUrl: 'https://mint.test',
+          });
+          expect((await incoming.ingestPayload(JSON.stringify(payload), source)).attempt.id).toBe(
+            'attempt',
+          );
+          await expect(
+            incoming.ingestPayload(JSON.stringify({ ...payload, memo: 'different' }), source),
+          ).rejects.toThrow('different payload');
+          expect(
+            await db.get(
+              'SELECT COUNT(*) AS count FROM coco_cashu_payment_request_receive_attempts',
+            ),
+          ).toEqual({ count: 1 });
+        } finally {
+          await manager.dispose();
+        }
+      },
+    );
+  }
+
+  itWithDatabase(
+    'keeps both Mint Swap quote lookups aligned with the canonical record',
+    async (db) => {
+      await ensureSchemaUpTo(db, '047_canonical_mint_urls');
+      const source = 'https://mint.test/a//b';
+      const destination = 'https://other.test';
+      const record = {
+        id: 'swap',
+        revision: 0,
+        state: 'preparing',
+        unit: 'sat',
+        destinationAmount: '100',
+        createdAt: 1,
+        updatedAt: 1,
+        stateEnteredAt: 1,
+        sourceMintUrl: source + '//',
+        destinationMintUrl: destination + '/',
+        sourceQuote: { mintUrl: source + '//', method: 'bolt11', quoteId: 'melt' },
+        destinationQuote: { mintUrl: destination + '/', method: 'bolt11', quoteId: 'mint' },
+        sourceOperationId: 'source',
+        destinationOperationId: 'destination',
+        paymentRequestHash: 'ab'.repeat(32),
+        retry: { attemptCount: 0, lastAttemptAt: null, nextAttemptAt: 1, lastError: null },
+      };
+      await db.run(
+        `INSERT INTO coco_cashu_mint_swap_operations
+        (id, state, revision, nextAttemptAt, createdAt, updatedAt,
+         sourceQuoteMintUrl, sourceQuoteMethod, sourceQuoteId,
+         destinationQuoteMintUrl, destinationQuoteMethod, destinationQuoteId,
+         sourceOperationId, destinationOperationId, recordJson)
+       VALUES ('swap', 'preparing', 0, 1, 1, 1, ?, 'bolt11', 'melt', ?, 'bolt11', 'mint',
+               'source', 'destination', ?)`,
+        [record.sourceMintUrl, record.destinationMintUrl, JSON.stringify(record)],
+      );
+      const repositories = new SqlStorageRepositories({ database: db });
+      await repositories.init();
+      const swaps = repositories.mintSwap.operationRepository;
+      const sourceQuote = { mintUrl: source, method: 'bolt11', quoteId: 'melt' } as const;
+      const destinationQuote = { mintUrl: destination, method: 'bolt11', quoteId: 'mint' } as const;
+      expect((await swaps.getByQuote('melt', sourceQuote))?.id).toBe('swap');
+      expect((await swaps.getByQuote('mint', destinationQuote))?.id).toBe('swap');
+      const row = await db.get<{ recordJson: string }>(
+        'SELECT recordJson FROM coco_cashu_mint_swap_operations',
+      );
+      expect(JSON.parse(row!.recordJson)).toEqual({
+        ...record,
+        sourceMintUrl: source,
+        destinationMintUrl: destination,
+        sourceQuote,
+        destinationQuote,
+      });
+    },
+  );
+
+  itWithDatabase('rolls back canonical mint URLs on a compound key collision', async (db) => {
+    await ensureSchemaUpTo(db, '047_canonical_mint_urls');
+    const url = 'https://mint.test';
+    await db.run("INSERT INTO coco_cashu_mints VALUES (?, 'mint', '{}', 1, 1, 0)", [url + '//']);
+    await db.run("INSERT INTO coco_cashu_counters VALUES (?, 'key', 12), (?, 'key', 34)", [
+      url,
+      url + '/',
+    ]);
+    await expect(ensureSchemaUpTo(db)).rejects.toThrow();
+    expect(await db.get('SELECT mintUrl FROM coco_cashu_mints')).toEqual({ mintUrl: url + '//' });
+    expect(
+      await db.all('SELECT mintUrl, counter FROM coco_cashu_counters ORDER BY counter'),
+    ).toEqual([
+      { mintUrl: url, counter: 12 },
+      { mintUrl: url + '/', counter: 34 },
+    ]);
+    expect(await getMigrationIds(db)).not.toContain('047_canonical_mint_urls');
   });
 
   itWithDatabase('backfills legacy Send operation revisions to zero', async (db) => {

@@ -524,6 +524,7 @@ export class QuoteLifecycle {
     createQuoteDataOrMethod?: MintMethodCreateQuoteData | 'bolt11',
     defer?: DeferPublication,
   ): Promise<MintQuote> {
+    mintUrl = normalizeMintUrl(mintUrl);
     const method =
       typeof methodOrIntent === 'string'
         ? methodOrIntent
@@ -591,8 +592,11 @@ export class QuoteLifecycle {
     return this.mintQuoteRepository.getMintQuote(mintUrl, method, quoteId);
   }
 
-  getMintQuoteById(identity: QuoteIdentity): Promise<MintQuote | null> {
-    return this.mintQuoteRepository.getMintQuoteById(identity);
+  async getMintQuoteById(identity: QuoteIdentity): Promise<MintQuote | null> {
+    return this.mintQuoteRepository.getMintQuoteById({
+      mintUrl: normalizeMintUrl(identity.mintUrl),
+      quoteId: identity.quoteId,
+    });
   }
 
   getPendingMintQuotes(method?: MintMethod): Promise<MintQuote[]> {
@@ -968,7 +972,7 @@ export class QuoteLifecycle {
   }
 
   async refreshMintQuoteById(identity: QuoteIdentity): Promise<MintQuote> {
-    const existingQuote = await this.mintQuoteRepository.getMintQuoteById(identity);
+    const existingQuote = await this.getMintQuoteById(identity);
     if (!existingQuote) {
       throw new Error(`Mint quote ${identity.quoteId} at ${identity.mintUrl} was not found`);
     }
@@ -998,10 +1002,7 @@ export class QuoteLifecycle {
   }
 
   async requireMintQuoteRefForPrepare(ref: MintQuoteRef): Promise<MintQuote> {
-    const quote = await this.mintQuoteRepository.getMintQuoteById({
-      mintUrl: ref.mintUrl,
-      quoteId: ref.quoteId,
-    });
+    const quote = await this.getMintQuoteById(ref);
     if (!quote) {
       throw new Error(`Mint quote ${ref.quoteId} at ${ref.mintUrl} was not found`);
     }
@@ -1332,6 +1333,7 @@ export class QuoteLifecycle {
     unit = DEFAULT_UNIT,
     defer?: DeferPublication,
   ): Promise<MeltQuote<M>> {
+    mintUrl = normalizeMintUrl(mintUrl);
     const normalizedUnit = normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT });
     const trusted = await this.mintService.isTrustedMint(mintUrl);
     if (!trusted) {
@@ -1375,8 +1377,11 @@ export class QuoteLifecycle {
     return this.meltQuoteRepository.getMeltQuote(mintUrl, method, quoteId);
   }
 
-  getMeltQuoteById(identity: QuoteIdentity): Promise<MeltQuote | null> {
-    return this.meltQuoteRepository.getMeltQuoteById(identity);
+  async getMeltQuoteById(identity: QuoteIdentity): Promise<MeltQuote | null> {
+    return this.meltQuoteRepository.getMeltQuoteById({
+      mintUrl: normalizeMintUrl(identity.mintUrl),
+      quoteId: identity.quoteId,
+    });
   }
 
   getPendingMeltQuotes(method?: MeltMethod): Promise<MeltQuote[]> {
@@ -1398,7 +1403,7 @@ export class QuoteLifecycle {
   }
 
   async refreshMeltQuoteById(identity: QuoteIdentity): Promise<MeltQuote> {
-    const existingQuote = await this.meltQuoteRepository.getMeltQuoteById(identity);
+    const existingQuote = await this.getMeltQuoteById(identity);
     if (!existingQuote) {
       throw new Error(`Melt quote ${identity.quoteId} at ${identity.mintUrl} was not found`);
     }
@@ -1428,10 +1433,7 @@ export class QuoteLifecycle {
   }
 
   async requireMeltQuoteRefForPrepare(ref: MeltQuoteRef): Promise<MeltQuote> {
-    const quote = await this.meltQuoteRepository.getMeltQuoteById({
-      mintUrl: ref.mintUrl,
-      quoteId: ref.quoteId,
-    });
+    const quote = await this.getMeltQuoteById(ref);
     if (!quote) {
       throw new Error(`Melt quote ${ref.quoteId} at ${ref.mintUrl} was not found`);
     }

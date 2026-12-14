@@ -144,3 +144,4 @@ export {
   MintSwapIdentityConflictError,
   type MintSwapIdentityKind,
 } from './operations/mintSwap/MintSwapErrors.ts';
+export { getMintUrlMigrationChanges } from './repositories/mintUrlMigration.ts';

@@ -1,4 +1,8 @@
-import { getEncodedToken, type PaymentRequestSpendingConditionRequirement } from '@cashu/coco-core';
+import {
+  getEncodedToken,
+  normalizeMintUrl,
+  type PaymentRequestSpendingConditionRequirement,
+} from '@cashu/coco-core';
 import { nip19 } from 'nostr-tools';
 
 import { type AdministrativeCredential, type ClientCapability } from './credentials.js';
@@ -200,7 +204,7 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
             return Response.json({ error: 'Request is required' }, { status: 400 });
           }
 
-          const mintUrl = body.mintUrl || state.mintUrl;
+          const mintUrl = normalizeMintUrl(body.mintUrl || state.mintUrl);
           const parsed = await state.manager.paymentRequests.parse(body.request);
           const conditionError = spendingConditionError(parsed.spendingCondition);
           if (conditionError) {
@@ -246,8 +250,8 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
       POST: requireRunning(runtime, async (req, state: RunningCocoSession) => {
         try {
           const body = (await req.json()) as { url: string };
-          await state.manager.mint.addMint(body.url, { trusted: true });
-          return Response.json({ output: `Added mint: ${body.url}` });
+          const { mint } = await state.manager.mint.addMint(body.url, { trusted: true });
+          return Response.json({ output: `Added mint: ${mint.mintUrl}` });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return Response.json({ error: `Failed to add mint: ${message}` }, { status: 500 });

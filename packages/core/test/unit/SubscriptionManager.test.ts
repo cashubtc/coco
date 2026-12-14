@@ -104,6 +104,19 @@ describe('SubscriptionManager', () => {
     subManager = new SubscriptionManager(mockTransport, createMockMintAdapter(), new NullLogger());
   });
 
+  it('shares and closes subscriptions across aliases of the same mint', async () => {
+    const mint = 'https://mint.example.com';
+    const subscribe = (url: string) => subManager.subscribe(url, 'proof_state', ['Y']);
+    const first = await subscribe('https://MINT.example.com:443///');
+    expect((await subscribe(mint)).subId).toBe(first.subId);
+    await subManager.unsubscribe(mint + '//', first.subId);
+    expect(mockTransport.sentMessages.at(-1)?.method).toBe('unsubscribe');
+    const next = await subscribe(mint);
+    subManager.closeMint(mint + '///');
+    expect((await subscribe(mint)).subId).not.toBe(next.subId);
+    subManager.closeAll();
+  });
+
   it('keeps logical subscriptions active when a subscribe request is rejected', async () => {
     const mintUrl = 'https://mint.example.com';
     mockTransport.rejectSubscribes = true;

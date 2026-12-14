@@ -12,7 +12,7 @@ import type { RealTimeTransport, TransportMessageEvent } from './RealTimeTranspo
 import type { MintAdapter } from './MintAdapter.ts';
 import { PollingTransport } from './PollingTransport.ts';
 import { HybridTransport } from './HybridTransport.ts';
-import { generateSubId } from '../utils.ts';
+import { generateSubId, normalizeMintUrl } from '../utils.ts';
 import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 
 import type {
@@ -317,6 +317,7 @@ export class SubscriptionManager {
       throw new Error('filters must be a non-empty array');
     }
 
+    mintUrl = normalizeMintUrl(mintUrl);
     // Check if there's already an active subscription with the same filters
     // If so, reuse it by adding the callback instead of creating a new subscription
     // Filters are matched by: mintUrl, kind, and sorted filter arrays (order doesn't matter)
@@ -368,7 +369,13 @@ export class SubscriptionManager {
       // A single quote uses ordinary unsubscribe when its watch ends.
       if (filters.length === 1) return manager.subscribe(mintUrl, kind, filters, onNotification);
       // A watcher-owned batch may shrink while its original socket stays open.
-      return manager.openSubscription(mintUrl, kind, filters, onNotification, quoteIds);
+      return manager.openSubscription(
+        normalizeMintUrl(mintUrl),
+        kind,
+        filters,
+        onNotification,
+        quoteIds,
+      );
     };
   }
 
@@ -457,6 +464,7 @@ export class SubscriptionManager {
   }
 
   async unsubscribe(mintUrl: string, subId: string): Promise<void> {
+    mintUrl = normalizeMintUrl(mintUrl);
     const active = this.subscriptions.get(subId);
     if (!active || active.mintUrl !== mintUrl) return;
     this.logger?.debug('SubscriptionManager: unsubscribe called', {
@@ -514,6 +522,7 @@ export class SubscriptionManager {
   }
 
   closeMint(mintUrl: string): void {
+    mintUrl = normalizeMintUrl(mintUrl);
     this.logger?.info('Closing all subscriptions for mint', { mintUrl });
 
     // Get all subscriptions for this mint

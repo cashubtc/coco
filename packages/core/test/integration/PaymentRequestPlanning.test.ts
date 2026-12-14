@@ -79,12 +79,12 @@ describe('Payment Request planning after keyset rotation', () => {
       id: 'direct',
       amount: Amount.from(7),
       unit: 'sat',
-      mints: [mintUrl],
+      mints: [mintUrl + '///'],
     }).toEncodedRequest();
-    const prepared = await payer.paymentRequests.prepare(
-      await payer.paymentRequests.parse(encoded),
-      { mintUrl },
-    );
+    const parsed = await payer.paymentRequests.parse(encoded);
+    expect(parsed.payableMints).toEqual([mintUrl]);
+    expect(parsed.allowedMints).toEqual([mintUrl]);
+    const prepared = await payer.paymentRequests.prepare(parsed, { mintUrl: mintUrl + '//' });
     expect(prepared.request.amount).toEqual(Amount.from(7));
     expect(prepared.sendOperation.amount).toEqual(Amount.from(8));
     expect(prepared.sendOperation.fee).toEqual(Amount.zero());

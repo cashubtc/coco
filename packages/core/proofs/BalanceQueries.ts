@@ -10,6 +10,7 @@ import type {
 } from '@core/types.ts';
 import type { ProofUnitFilter } from '@core/repositories/index.ts';
 import { DEFAULT_UNIT, normalizeUnit, normalizeUnitList } from '@core/amounts.ts';
+import { normalizeMintUrl } from '../utils.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 
 export function emptyBalanceSnapshot(unit: string = DEFAULT_UNIT): BalanceSnapshot {
@@ -43,7 +44,9 @@ export class StoredBalanceQueries implements BalanceQueries {
   ) {}
 
   async getBalancesByMintAndUnit(scope?: BalanceQuery): Promise<BalancesByMintAndUnit> {
-    const requestedMintUrls = scope?.mintUrls ? Array.from(new Set(scope.mintUrls)) : undefined;
+    const requestedMintUrls = scope?.mintUrls
+      ? Array.from(new Set(scope.mintUrls.map(normalizeMintUrl)))
+      : undefined;
     const requestedUnits = normalizeUnitList(scope?.units);
     if (requestedUnits && requestedUnits.length === 0) {
       return {};

@@ -16,7 +16,7 @@ import type { BalanceQueries } from '../proofs/BalanceQueries.ts';
 import { WalletBalancesApi } from './WalletBalancesApi.ts';
 import type { SweepReport } from '../models/Sweep.ts';
 import { ProofValidationError } from '../models/Error.ts';
-import { normalizeMintUrl } from '../utils.ts';
+import { normalizeMintUrl, normalizePaymentRequestMints } from '../utils.ts';
 import { normalizeUnitList } from '../amounts.ts';
 import { normalizeKeysetUnit } from '../proofs/KeysetSelection.ts';
 
@@ -76,6 +76,7 @@ export class WalletApi {
   // Restoration logic is delegated to WalletRestoreService
 
   async restore(mintUrl: string, options?: WalletRestoreOptions) {
+    mintUrl = normalizeMintUrl(mintUrl);
     this.logger?.info('Starting restore', { mintUrl });
     const mint = await this.mintService.addMintByUrl(mintUrl, { trusted: true });
     this.logger?.debug('Mint fetched for restore', {
@@ -179,7 +180,7 @@ export class WalletApi {
    * @returns Encoded token string
    */
   encodeToken(token: Token, opts?: { removeDleq?: boolean }): string {
-    return getEncodedToken(token, opts);
+    return getEncodedToken({ ...token, mint: normalizeMintUrl(token.mint) }, opts);
   }
 
   /**
@@ -189,6 +190,7 @@ export class WalletApi {
    * @returns Encoded payment request string
    */
   encodePaymentRequest(paymentRequest: PaymentRequest, version?: 'creqA' | 'creqB'): string {
+    paymentRequest = normalizePaymentRequestMints(paymentRequest);
     if (version === 'creqB') {
       return paymentRequest.toEncodedCreqB();
     }

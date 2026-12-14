@@ -563,7 +563,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             logger,
           });
 
-          const { mint, keysets } = await mgr.mint.addMint(mintUrl, { trusted: true });
+          const { mint, keysets } = await mgr.mint.addMint(`${mintUrl}///`, { trusted: true });
           expect(mint.mintUrl).toBe(mintUrl);
           expect(keysets.length).toBeGreaterThan(0);
 
@@ -571,7 +571,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           expect(mintInfo.pubkey).toBeDefined();
           expect(mintInfo.version).toBeDefined();
 
-          const isKnown = await mgr.mint.isTrustedMint(mintUrl);
+          const isKnown = await mgr.mint.isTrustedMint(`${mintUrl}//`);
           expect(isKnown).toBe(true);
 
           const allMints = await mgr.mint.getAllMints();
@@ -719,7 +719,18 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             operationId: string;
             operation: { quoteId: string };
           }>(mgr!, 'mint-op:pending');
-          const pendingMint = await prepareMintOperation(mgr!, mintUrl, 100, testUnit);
+          const quote = await mgr.quotes.mint.create({
+            mintUrl: mintUrl + '///',
+            method: 'bolt11',
+            amount: 100,
+            unit: testUnit,
+          });
+          expect(quote.mintUrl).toBe(mintUrl);
+          const pendingMint = await mgr.ops.mint.prepare({
+            quote: { ...quote, mintUrl: mintUrl + '//' },
+            amount: 100,
+          });
+          expect(pendingMint.mintUrl).toBe(mintUrl);
           expect(pendingMint.quoteId).toBeDefined();
           expect(pendingMint.request).toBeDefined();
           expectAmountEquals(expect, pendingMint.amount, 100);
@@ -744,7 +755,15 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           expect(finalizedEvent.mintUrl).toBe(mintUrl);
           expect(finalizedEvent.operation.quoteId).toBe(pendingMint.quoteId);
 
-          expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBeGreaterThanOrEqual(100);
+          const total = await getMintTotalBalance(mgr, mintUrl, testUnit);
+          expect(total).toBeGreaterThanOrEqual(100);
+          const scoped = await mgr.wallet.balances.byMint({
+            mintUrls: [mintUrl + '//', mintUrl + '///'],
+            trustedOnly: true,
+            units: [testUnit],
+          });
+          expect(Object.keys(scoped)).toHaveLength(1);
+          expectAmountEquals(expect, scoped[mintUrl]!.total, total);
         } finally {
           if (mgr) {
             await mgr.dispose();
@@ -1550,7 +1569,11 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
 
       it('should execute a melt operation by quote params', async () => {
         const invoice = createFakeInvoice(25);
-        const prepared = await prepareMeltOperation(mgr!, mintUrl, invoice, testUnit);
+        const quote = await createMeltQuote(mgr!, mintUrl + '///', invoice, testUnit);
+        expect(quote.mintUrl).toBe(mintUrl);
+        const prepared = await mgr!.ops.melt.prepare({
+          quote: { mintUrl: mintUrl + '//', method: 'bolt11', quoteId: quote.quoteId },
+        });
 
         expect(prepared.quoteId).toBeDefined();
 
@@ -1562,7 +1585,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         expect(stored[0]!.state).toBe('prepared');
 
         const byQuote = await mgr!.ops.melt.getByQuote({
-          mintUrl,
+          mintUrl: mintUrl + '//',
           quoteId: prepared.quoteId,
         });
         expect(byQuote?.id).toBeDefined();

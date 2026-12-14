@@ -1,4 +1,5 @@
 import type { OutputDataCreator } from '@cashu/cashu-ts';
+import { normalizeMintUrl } from './utils.ts';
 import { StoredMintQueries } from './mints/MintMetadata.ts';
 import { StoredBalanceQueries, type BalanceQueries } from './proofs/BalanceQueries.ts';
 import { CashuSendRemote } from './infra/handlers/send/CashuSendRemote.ts';
@@ -685,6 +686,7 @@ export class Manager {
   ): Promise<{ reconciled: string[]; skipped: string[] }> {
     const reconciled: string[] = [];
     const skipped: string[] = [];
+    if (mintUrl !== undefined) mintUrl = normalizeMintUrl(mintUrl);
     const quotes = await this.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
 
     for (const quote of quotes) {

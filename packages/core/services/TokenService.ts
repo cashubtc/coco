@@ -3,6 +3,7 @@ import type { Keyset } from '../models/Keyset';
 import type { Logger } from '../logging/Logger';
 import type { MintService } from './MintService';
 import { ProofValidationError, TokenValidationError } from '../models/Error';
+import { normalizeMintUrl } from '../utils.ts';
 import { decodeTokenWithKeysets } from '../tokens/TokenDecoding.ts';
 
 export class TokenService {
@@ -33,6 +34,7 @@ export class TokenService {
     let mintKeysets: Keyset[];
 
     try {
+      mintUrl = normalizeMintUrl(mintUrl);
       const { keysets } = await this.mintService.ensureUpdatedMint(mintUrl);
       mintKeysets = keysets;
     } catch (err) {

@@ -1,4 +1,8 @@
-import { normalizeMintUrl, stringifyJson } from '@cashu/coco-core/adapter';
+import {
+  getMintUrlMigrationChanges,
+  normalizeMintUrl,
+  stringifyJson,
+} from '@cashu/coco-core/adapter';
 import type { IdbDb, MeltQuoteRow } from './db.ts';
 
 function normalizeStoredAmount(value: unknown): string | null | undefined {
@@ -1308,4 +1312,41 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
     coco_cashu_batch_mint_members:
       '&[operationId+ordinal], &[operationId+mintUrl+quoteId], operationId, [mintUrl+quoteId]',
   });
+
+  // Version 37: Re-key even rows whose URL differs from their Known Mint.
+  db.version(37)
+    .stores({})
+    .upgrade(async (tx) => {
+      for (const store of [
+        'coco_cashu_mints',
+        'coco_cashu_keysets',
+        'coco_cashu_counters',
+        'coco_cashu_proofs',
+        'coco_cashu_mint_quotes',
+        'coco_cashu_canonical_mint_quotes',
+        'coco_cashu_melt_quotes',
+        'coco_cashu_history',
+        'coco_cashu_auth_sessions',
+        'coco_cashu_send_operations',
+        'coco_cashu_receive_operations',
+        'coco_cashu_mint_operations',
+        'coco_cashu_melt_operations',
+        'coco_cashu_batch_mint_operations',
+        'coco_cashu_batch_mint_members',
+        'coco_cashu_payment_request_receive_attempts',
+        'coco_cashu_payment_request_receive_operations',
+        'coco_cashu_mint_swap_operations',
+      ]) {
+        // Dexie moves changed primary keys with add/delete. A collision rejects
+        // modify() and rolls back the version change instead of replacing a row.
+        await tx
+          .table(store)
+          .toCollection()
+          .modify((row) => {
+            const changes = getMintUrlMigrationChanges(row);
+            if (!Object.keys(changes).length) return false;
+            Object.assign(row, changes);
+          });
+      }
+    });
 }

@@ -2,6 +2,7 @@ import { getDecodedToken, getTokenMetadata, isBlsKeyset, type Token } from '@cas
 import type { Keyset } from '@core/models/Keyset.ts';
 import { ProofValidationError, TokenValidationError } from '@core/models/Error.ts';
 import { DEFAULT_UNIT, assertSameUnit, normalizeUnit } from '@core/amounts.ts';
+import { normalizeMintUrl, normalizeProofMintUrls } from '../utils.ts';
 import { normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 
 /** Pure decoding against an explicit metadata snapshot. */
@@ -20,7 +21,12 @@ export function decodeTokenWithKeysets(
     throw new ProofValidationError('BLS v3 keysets are not supported');
   }
   const unit = resolveTokenUnit(decodedForUnitResolution, keysets, expectedUnit);
-  return { ...decoded, unit };
+  return {
+    ...decoded,
+    mint: normalizeMintUrl(decoded.mint),
+    proofs: normalizeProofMintUrls(decoded.proofs),
+    unit,
+  };
 }
 
 function resolveTokenUnit(token: Token, keysets: Keyset[], expectedUnit?: string): string {

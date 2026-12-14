@@ -73,13 +73,15 @@ describe('MeltQuote model', () => {
             payment_preimage: state === 'PAID' ? 'preimage' : null,
             ...(changeKind === 'omitted' ? {} : { change }),
           };
+          const alias = mintUrl + '///';
           const quote =
             method === 'onchain'
-              ? meltQuoteFromOnchainResponse(mintUrl, makeOnchainResponse(response))
+              ? meltQuoteFromOnchainResponse(alias, makeOnchainResponse(response))
               : method === 'bolt11'
-                ? meltQuoteFromBolt11Response(mintUrl, response)
-                : meltQuoteFromBolt12Response(mintUrl, response);
+                ? meltQuoteFromBolt11Response(alias, response)
+                : meltQuoteFromBolt12Response(alias, response);
 
+          expect(quote.mintUrl).toBe(mintUrl);
           expect(quote.state).toBe(state);
           expect(quote.change).toEqual(
             changeKind === 'omitted' && state !== 'PAID' ? undefined : change,

@@ -82,6 +82,27 @@ operation recovery support.
 
 See [ADR-0013](docs/adr/0013-keep-custom-adapters-with-scoped-compatibility.md) for the rationale.
 
+### Mint URL identity
+
+Manager APIs normalize mint URLs before using them as identities. Balance queries return
+canonical keys and count each selected mint once. Use `normalizeMintUrl` from `@cashu/coco-core`
+to look up a balance by a user-entered URL. The Wallet token and payment request codecs
+normalize mint URLs. The standalone cashu-ts re-exports (`getEncodedToken`, `getDecodedToken`
+and `getTokenMetadata`) retain their original wire behavior.
+
+Adapters can import `normalizeMintUrl` from `@cashu/coco-core/adapter`. It removes
+all trailing slashes in one pass. For example, `https://MINT.test:443/a//B///` becomes
+`https://mint.test/a//B`. Path case and interior slashes remain significant.
+
+The supplied SQLite and IndexedDB adapters upgrade existing records on open. Custom adapters
+should migrate mint keys and references together, including embedded token and payment request
+data and both Mint Swap quotes. Adapters using the supplied row formats can use
+`getMintUrlMigrationChanges` to compute the changed fields. The supplied adapters update
+the mint list in stored `creqA` and `creqB` requests and verify retained payloads before
+recomputing their hashes. Finalized and rejected attempts have discarded their proofs, so
+Coco checks the original delivery against legacy hashes on replay. A unique key collision
+aborts the upgrade so the conflicting records can be resolved without overwriting Wallet data.
+
 ## Mint Swap operations
 
 Mint Swap moves an exact sat amount between two distinct trusted mints using BOLT11. Its API is

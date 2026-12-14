@@ -9,8 +9,6 @@ import {
   type Proof,
   sumProofs,
 } from '@cashu/cashu-ts';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
 
 import type { Logger } from '@core/logging';
 import { DEFAULT_UNIT, normalizeUnit, parseUnitAmount, type UnitAmountLike } from '../amounts.ts';
@@ -47,7 +45,11 @@ import type {
   PaymentRequestReceiveOperationRepository,
   ReceiveOperationRepository,
 } from '../repositories';
-import { computeYHexForSecrets, generateSubId, normalizeMintUrl } from '../utils';
+import {
+  identifyPaymentRequestDelivery,
+  type PaymentRequestDelivery,
+} from '../operations/paymentRequestReceive/hashPaymentRequestPayload.ts';
+import { generateSubId, normalizeMintUrl } from '../utils';
 import { OperationIdLock } from '../operations/OperationIdLock';
 import type {
   PaymentRequestReceiveTransportCreateInput,
@@ -274,9 +276,17 @@ export class PaymentRequestReceiveService {
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
     const operation = await this.requireOperation(operationOrId);
-    const releaseLock = await this.lock.acquire(operation.id);
+    return this.claimDelivery(operation.id, this.parsePayload(payloadInput), source);
+  }
+
+  private async claimDelivery(
+    operationId: string,
+    delivery: PaymentRequestDelivery,
+    source?: PaymentRequestReceiveSource,
+  ): Promise<PaymentRequestReceiveClaimResult> {
+    const releaseLock = await this.lock.acquire(operationId);
     try {
-      return await this.claimPayloadLocked(operation.id, payloadInput, source);
+      return await this.claimPayloadLocked(operationId, delivery, source);
     } finally {
       releaseLock();
     }
@@ -286,18 +296,18 @@ export class PaymentRequestReceiveService {
     payloadInput: PaymentRequestPayload | string,
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
-    const payload = this.parsePayload(payloadInput);
+    const delivery = this.parsePayload(payloadInput);
+    const { payload, hashes } = delivery;
     if (!payload.id) {
       throw new PaymentRequestError('Payment request payload id is required for ingestion');
     }
 
-    const payloadHash = this.hashPayload(payload);
     if (source?.transportMessageId) {
       const existingByMessage = await this.attemptRepository.getByTransportMessageId(
         source.transportMessageId,
       );
       if (existingByMessage) {
-        if (existingByMessage.payloadHash !== payloadHash) {
+        if (!hashes.includes(existingByMessage.payloadHash)) {
           throw new PaymentRequestError(
             `Transport message ${source.transportMessageId} belongs to a different payload`,
           );
@@ -306,12 +316,11 @@ export class PaymentRequestReceiveService {
       }
     }
 
-    const existingByRequestPayload = await this.attemptRepository.getByRequestIdAndPayloadHash(
-      payload.id,
-      payloadHash,
-    );
-    if (existingByRequestPayload?.state === 'finalized') {
-      return this.resultForStoredAttempt(existingByRequestPayload);
+    let existingByRequestPayload: PaymentRequestReceiveAttempt | null = null;
+    for (const hash of hashes) {
+      const match = await this.attemptRepository.getByRequestIdAndPayloadHash(payload.id, hash);
+      if (match?.state === 'finalized') return this.resultForStoredAttempt(match);
+      existingByRequestPayload ??= match;
     }
 
     const candidates = await this.operationRepository.getActiveByRequestId(payload.id);
@@ -326,15 +335,20 @@ export class PaymentRequestReceiveService {
     }
 
     const operation = candidates[0]!;
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
-    );
+    const existingByPayload = await this.findDelivery(operation.id, hashes);
     if (existingByPayload) {
       return this.resultForAttempt(operation, existingByPayload);
     }
 
-    return this.claimPayload(operation, payload, source);
+    return this.claimDelivery(operation.id, delivery, source);
+  }
+
+  private async findDelivery(operationId: string, hashes: string[]) {
+    for (const hash of hashes) {
+      const attempt = await this.attemptRepository.getByPayloadHash(operationId, hash);
+      if (attempt) return attempt;
+    }
+    return null;
   }
 
   async recoverPendingAttempts(): Promise<void> {
@@ -575,9 +589,8 @@ export class PaymentRequestReceiveService {
         : attempt;
 
     try {
-      const payload = this.parsePayload(storedPayload);
-      const payloadHash = this.hashPayload(payload);
-      if (payloadHash !== currentAttempt.payloadHash) {
+      const { payload, hashes } = this.parsePayload(storedPayload);
+      if (hashes[0] !== currentAttempt.payloadHash) {
         await this.rejectAttempt(currentAttempt, 'Stored payment request payload hash mismatch');
         return;
       }
@@ -671,12 +684,10 @@ export class PaymentRequestReceiveService {
 
   private async claimPayloadLocked(
     operationId: string,
-    payloadInput: PaymentRequestPayload | string,
+    { payload, hashes }: PaymentRequestDelivery,
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
     const operation = await this.requireOperation(operationId);
-    const payload = this.parsePayload(payloadInput);
-    const payloadHash = this.hashPayload(payload);
     if (source?.transportMessageId) {
       const existingByMessage = await this.attemptRepository.getByTransportMessageId(
         source.transportMessageId,
@@ -688,7 +699,7 @@ export class PaymentRequestReceiveService {
               'payment request receive operation',
           );
         }
-        if (existingByMessage.payloadHash !== payloadHash) {
+        if (!hashes.includes(existingByMessage.payloadHash)) {
           throw new PaymentRequestError(
             `Transport message ${source.transportMessageId} belongs to a different payload`,
           );
@@ -697,10 +708,7 @@ export class PaymentRequestReceiveService {
       }
     }
 
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
-    );
+    const existingByPayload = await this.findDelivery(operation.id, hashes);
     if (existingByPayload) {
       return this.resultForAttempt(operation, existingByPayload);
     }
@@ -719,7 +727,7 @@ export class PaymentRequestReceiveService {
       requestId: payload.id,
       transport: source?.transport ?? operation.transport,
       transportMessageId: source?.transportMessageId,
-      payloadHash,
+      payloadHash: hashes[0],
       senderPubkey: source?.senderPubkey,
       memo: payload.memo,
       mintUrl: payload.mint,
@@ -907,7 +915,7 @@ export class PaymentRequestReceiveService {
     }
   }
 
-  private parsePayload(payloadInput: PaymentRequestPayload | string): ParsedPaymentRequestPayload {
+  private parsePayload(payloadInput: PaymentRequestPayload | string): PaymentRequestDelivery {
     const raw =
       typeof payloadInput === 'string'
         ? (JSONInt.parse(payloadInput) as Partial<PaymentRequestPayload>)
@@ -929,13 +937,13 @@ export class PaymentRequestReceiveService {
       ...proof,
       amount: Amount.from(proof.amount),
     }));
-    return {
+    return identifyPaymentRequestDelivery({
       id: raw.id,
       memo: raw.memo,
-      mint: normalizeMintUrl(raw.mint),
+      mint: raw.mint,
       unit: normalizeUnit(raw.unit, { defaultUnit: DEFAULT_UNIT }),
       proofs,
-    };
+    });
   }
 
   private async validatePayload(
@@ -988,57 +996,6 @@ export class PaymentRequestReceiveService {
       throw new PaymentRequestError('Single-use payment request has already been paid');
     }
     throw new PaymentRequestError('Single-use payment request has an in-flight claim');
-  }
-
-  private hashPayload(payload: ParsedPaymentRequestPayload): string {
-    const proofYHexes = computeYHexForSecrets(payload.proofs.map((proof) => proof.secret));
-    const proofSummaries = payload.proofs
-      .map((proof, index) => {
-        const {
-          id,
-          amount,
-          C,
-          secret: _secret,
-          ...proofMetadata
-        } = proof as typeof proof & Record<string, unknown>;
-        return {
-          y: proofYHexes[index] ?? '',
-          id,
-          amount: Amount.from(amount).toString(),
-          C,
-          metadata: this.canonicalizePayloadHashValue(proofMetadata),
-        };
-      })
-      .sort((a, b) => a.y.localeCompare(b.y));
-    const canonical = JSON.stringify({
-      id: payload.id,
-      memo: payload.memo,
-      mint: payload.mint,
-      unit: payload.unit,
-      proofs: proofSummaries,
-    });
-    return bytesToHex(sha256(new TextEncoder().encode(canonical)));
-  }
-
-  private canonicalizePayloadHashValue(value: unknown): unknown {
-    if (value === undefined) {
-      return undefined;
-    }
-    if (typeof value === 'bigint') {
-      return value.toString();
-    }
-    if (Array.isArray(value)) {
-      return value.map((item) => this.canonicalizePayloadHashValue(item));
-    }
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>)
-          .filter(([, entryValue]) => entryValue !== undefined)
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([key, entryValue]) => [key, this.canonicalizePayloadHashValue(entryValue)]),
-      );
-    }
-    return value;
   }
 
   private async updateAttempt(

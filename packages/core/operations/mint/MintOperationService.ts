@@ -161,6 +161,7 @@ export class MintOperationService {
   }
 
   async prepare(quoteRef: MintQuoteRef, requestedAmount: Amount): Promise<PendingMintOperation> {
+    quoteRef = { ...quoteRef, mintUrl: normalizeMintUrl(quoteRef.mintUrl) };
     await this.assertCanResolve(quoteRef);
     const quote = await this.dependencies.quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
     // Serializes same-mint preparation, including the metadata refresh. Not required for correctness.

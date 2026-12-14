@@ -21,7 +21,7 @@ import type {
   ReceiveOperation,
   ReceiveOperationSource,
 } from '../../operations/receive/ReceiveOperation';
-import type { ParsedPaymentRequestPayload } from '../../operations/paymentRequestReceive/PaymentRequestReceiveOperation';
+import { hashPaymentRequestPayload } from '../../operations/paymentRequestReceive/hashPaymentRequestPayload.ts';
 import { MemoryRepositories } from '../../repositories/memory';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { seedReceiveMint } from '../fixtures/ReceiveEnvironment.ts';
@@ -637,16 +637,19 @@ describe('PaymentRequestReceiveService', () => {
     expect((await operationRepository.getById(operation.id))?.state).toBe('completed');
   });
 
-  it('returns the existing finalized attempt for duplicate payload delivery', async () => {
+  it('returns the existing finalized attempt for duplicate delivery across mint aliases', async () => {
     const operation = await service.create({
       amount: Amount.from(100),
-      mints: [mintUrl],
+      mints: [mintUrl + '///'],
       requestId: 'request-id',
     });
-    const payload = createPayload();
+    expect(operation.mints).toEqual([mintUrl]);
+    expect(PaymentRequest.fromEncodedRequest(operation.encodedRequest).mints).toEqual([mintUrl]);
+    const payload = createPayload({ mint: mintUrl + '//' });
 
     const first = await service.claimPayload(operation.id, payload);
-    const second = await service.claimPayload(operation.id, payload);
+    expect(first.attempt.mintUrl).toBe(mintUrl);
+    const second = await service.claimPayload(operation.id, createPayload());
 
     expect(second.attempt.id).toBe(first.attempt.id);
     expect(receiveOperationService.init).toHaveBeenCalledTimes(1);
@@ -1238,11 +1241,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const now = Date.now();
     await attemptRepository.create({
       id: 'attempt-1',
@@ -1277,11 +1276,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const now = Date.now();
     await attemptRepository.create({
       id: 'attempt-1',
@@ -1314,11 +1309,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const now = Date.now();
     await attemptRepository.create({
       id: 'attempt-1',
@@ -1445,11 +1436,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const preparedReceive = createPreparedReceiveOperation();
     const now = Date.now();
     await attemptRepository.create({
@@ -1490,11 +1477,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const initReceive = createInitReceiveOperation();
     let currentReceive: ReceiveOperation | null = initReceive;
     const order: string[] = [];
@@ -1564,11 +1547,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const now = Date.now();
     await attemptRepository.create({
       id: 'attempt-1',
@@ -1601,11 +1580,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     (mintService.isTrustedMint as unknown as ReturnType<typeof mock>).mockRejectedValueOnce(
       new Error('temporary trusted mint lookup failure'),
     );
@@ -1627,11 +1602,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     (receiveOperationService.init as unknown as ReturnType<typeof mock>).mockRejectedValueOnce(
       new Error('temporary mint metadata failure'),
     );
@@ -1653,11 +1624,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     (receiveOperationService.init as unknown as ReturnType<typeof mock>).mockRejectedValueOnce(
       new ProofValidationError('Only P2PK locking scripts are supported'),
     );
@@ -1684,13 +1651,8 @@ describe('PaymentRequestReceiveService', () => {
         },
       ],
     });
-    const hashPayload = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload.bind(service);
-    const missingWitnessHash = hashPayload(missingWitnessPayload);
-    const correctedHash = hashPayload(correctedPayload);
+    const missingWitnessHash = hashPaymentRequestPayload(missingWitnessPayload);
+    const correctedHash = hashPaymentRequestPayload(correctedPayload);
     (receiveOperationService.init as unknown as ReturnType<typeof mock>).mockImplementation(
       async (token: PaymentRequestPayload, source?: ReceiveOperationSource) => {
         if (!token.proofs[0]?.witness) {
@@ -1727,11 +1689,7 @@ describe('PaymentRequestReceiveService', () => {
       requestId: 'request-id',
     });
     const payload = createPayload();
-    const payloadHash = (
-      service as unknown as {
-        hashPayload(payload: ParsedPaymentRequestPayload): string;
-      }
-    ).hashPayload(payload);
+    const payloadHash = hashPaymentRequestPayload(payload);
     const preparedReceive = createPreparedReceiveOperation();
     const rolledBackReceive = {
       ...preparedReceive,

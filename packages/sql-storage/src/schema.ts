@@ -1,4 +1,4 @@
-import { normalizeMintUrl } from '@cashu/coco-core/adapter';
+import { getMintUrlMigrationChanges, normalizeMintUrl } from '@cashu/coco-core/adapter';
 import type { SqlDatabase } from './index.ts';
 
 export interface Migration {
@@ -504,6 +504,74 @@ async function reconcileMigrationAliases(db: SqlDatabase): Promise<void> {
 
   if (await tableExists(db, 'coco_cashu_receive_operations')) {
     await insertMigrationIds(db, RECEIVE_OPERATION_MIGRATION_IDS);
+  }
+}
+
+async function canonicalizeMintUrls(db: SqlDatabase): Promise<void> {
+  // Different code paths normalized a URL different numbers of times. Each table
+  // can therefore have its own spelling, even after a Known Mint was removed.
+  for (const table of [
+    'coco_cashu_mints',
+    'coco_cashu_keysets',
+    'coco_cashu_counters',
+    'coco_cashu_proofs',
+    'coco_cashu_mint_quotes',
+    'coco_cashu_canonical_mint_quotes',
+    'coco_cashu_melt_quotes',
+    'coco_cashu_history',
+    'coco_cashu_auth_sessions',
+    'coco_cashu_send_operations',
+    'coco_cashu_receive_operations',
+    'coco_cashu_mint_operations',
+    'coco_cashu_melt_operations',
+    'coco_cashu_batch_mint_operations',
+    'coco_cashu_batch_mint_members',
+    'coco_cashu_payment_request_receive_attempts',
+  ]) {
+    const urls = await db.all<{ mintUrl: string }>(`SELECT DISTINCT mintUrl FROM ${table}`);
+    for (const { mintUrl } of urls) {
+      const canonical = normalizeMintUrl(mintUrl);
+      if (canonical !== mintUrl) {
+        // Plain UPDATE lets a key collision abort the whole migration.
+        await db.run(`UPDATE ${table} SET mintUrl = ? WHERE mintUrl = ?`, [canonical, mintUrl]);
+      }
+    }
+  }
+
+  // Bound memory use for wallets with a long history of stored tokens.
+  for (const [table, fields] of [
+    ['coco_cashu_history', ['tokenJson']],
+    ['coco_cashu_send_operations', ['tokenJson']],
+    ['coco_cashu_receive_operations', ['inputProofsJson']],
+    ['coco_cashu_payment_request_receive_operations', ['mintsJson', 'encodedRequest']],
+    ['coco_cashu_payment_request_receive_attempts', ['payloadJson', 'payloadHash']],
+    [
+      'coco_cashu_mint_swap_operations',
+      ['recordJson', 'sourceQuoteMintUrl', 'destinationQuoteMintUrl'],
+    ],
+  ] as const) {
+    type Row = Parameters<typeof getMintUrlMigrationChanges>[0] & { cursor: string };
+    // Keep SQLite's 64-bit rowids exact across the JavaScript boundary.
+    let cursor: string | undefined;
+    while (true) {
+      const rows = await db.all<Row>(
+        `SELECT CAST(rowid AS TEXT) AS cursor, ${fields.join(', ')} FROM ${table}
+         WHERE ${cursor === undefined ? '' : 'rowid > ? AND '}${fields[0]} IS NOT NULL
+         ORDER BY rowid LIMIT 100`,
+        cursor === undefined ? [] : [cursor],
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        cursor = row.cursor;
+        const changes = getMintUrlMigrationChanges(row);
+        const columns = fields.filter((field) => changes[field] !== undefined);
+        if (!columns.length) continue;
+        await db.run(
+          `UPDATE ${table} SET ${columns.map((column) => column + ' = ?').join(', ')} WHERE rowid = ?`,
+          [...columns.map((column) => changes[column]!), cursor],
+        );
+      }
+    }
   }
 }
 
@@ -1653,6 +1721,10 @@ const MIGRATIONS: readonly Migration[] = [
   {
     id: '046_keyset_final_expiry',
     sql: `ALTER TABLE coco_cashu_keysets ADD COLUMN finalExpiry INTEGER`,
+  },
+  {
+    id: '047_canonical_mint_urls',
+    run: canonicalizeMintUrls,
   },
 ];
 

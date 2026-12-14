@@ -192,7 +192,7 @@ describe('WalletApi - Trust Enforcement', () => {
 
       mockWalletRestoreService.restoreKeyset = mock(async () => {});
 
-      await walletApi.restore(testMintUrl);
+      await walletApi.restore(testMintUrl + '///');
 
       expect(mockMintService.addMintByUrl).toHaveBeenCalledWith(testMintUrl, { trusted: true });
     });
@@ -403,6 +403,16 @@ describe('WalletApi - Trust Enforcement', () => {
   });
 
   describe('decodeToken', () => {
+    it('normalizes the embedded mint independently of the keyset lookup override', async () => {
+      const encoded = encodeLegacyTokenWithoutUnit({
+        mint: 'https://MINT.test:443///',
+        proofs: testProofs,
+      });
+      const decoded = await walletApi.decodeToken(encoded, 'https://other.test:3338//');
+      expect(mockMintService.ensureUpdatedMint).toHaveBeenCalledWith('https://other.test:3338');
+      expect(decoded.mint).toBe(testMintUrl);
+    });
+
     it('should use the wallet for the token mint', async () => {
       const token = {
         mint: testMintUrl,
@@ -438,6 +448,12 @@ describe('WalletApi - Trust Enforcement', () => {
   });
 
   describe('encodeToken', () => {
+    it('encodes the canonical mint without changing the caller’s token', () => {
+      const token = { mint: testMintUrl + '///', proofs: testProofs };
+      expect(walletApi.encodeToken(token)).toBe(getEncodedToken({ ...token, mint: testMintUrl }));
+      expect(token.mint).toBe(testMintUrl + '///');
+    });
+
     it('should encode tokens with default encoding', () => {
       const token = {
         mint: testMintUrl,
@@ -451,6 +467,16 @@ describe('WalletApi - Trust Enforcement', () => {
   });
 
   describe('encodePaymentRequest', () => {
+    it.each(['creqA', 'creqB'] as const)(
+      'canonicalizes %s mint lists without mutating the request',
+      (version) => {
+        const request = new PaymentRequest({ id: 'test-id', mints: [testMintUrl + '///'] });
+        const encoded = walletApi.encodePaymentRequest(request, version);
+        expect(PaymentRequest.fromEncodedRequest(encoded).mints).toEqual([testMintUrl]);
+        expect(request.mints).toEqual([testMintUrl + '///']);
+      },
+    );
+
     it('should encode payment request as creqA by default', () => {
       const pr = new PaymentRequest({
         transport: [],

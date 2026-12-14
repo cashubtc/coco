@@ -54,7 +54,7 @@ describe('AuthService', () => {
 
   describe('login', () => {
     it('persists session and wires AuthProvider into MintAdapter', async () => {
-      const session = await service.login(mintUrl, {
+      const session = await service.login(mintUrl + '///', {
         access_token: 'cat-token-abc',
         expires_in: 3600,
       });
@@ -96,7 +96,7 @@ describe('AuthService', () => {
       expect(service.getAuthProvider(mintUrl)).toBeDefined();
 
       // Then logout
-      await service.logout(mintUrl);
+      await service.logout(mintUrl + '//');
 
       expect(authSessionService.deleteSession).toHaveBeenCalledTimes(1);
       expect(mintAdapter.clearAuthProvider).toHaveBeenCalledTimes(1);

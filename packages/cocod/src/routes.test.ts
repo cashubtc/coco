@@ -485,7 +485,10 @@ describe('routes', () => {
     const routes = createRouteHandlers(runtime);
 
     const response = await routes['/x-cashu/handle']!.POST!(
-      postJson('/x-cashu/handle', { request: 'creqA-fake' }),
+      postJson('/x-cashu/handle', {
+        request: 'creqA-fake',
+        mintUrl: 'https://MINT.example.com:443///',
+      }),
     );
 
     const body = (await response.json()) as { output?: string };

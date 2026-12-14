@@ -9,7 +9,7 @@ import type {
   MeltMethodQuoteSnapshot,
   MeltMethodRemoteState,
 } from '../operations/melt/MeltMethodHandler';
-import { deserializeBlindedSignatures } from '../utils.ts';
+import { deserializeBlindedSignatures, normalizeMintUrl } from '../utils.ts';
 
 type BoltMeltMethod = Extract<MeltMethod, 'bolt11' | 'bolt12'>;
 
@@ -60,7 +60,7 @@ function meltQuoteFromBoltResponse<M extends BoltMeltMethod>(
 ): MeltQuote<M> {
   const now = options?.now ?? Date.now();
   return {
-    mintUrl,
+    mintUrl: normalizeMintUrl(mintUrl),
     method,
     quoteId: quote.quote,
     quote: quote.quote,
@@ -106,7 +106,7 @@ export function meltQuoteFromOnchainResponse(
   const now = options?.now ?? Date.now();
   const feeOptions = normalizeOnchainFeeOptions(quote.quote, quote.fee_options);
   return {
-    mintUrl,
+    mintUrl: normalizeMintUrl(mintUrl),
     method: 'onchain',
     quoteId: quote.quote,
     quote: quote.quote,

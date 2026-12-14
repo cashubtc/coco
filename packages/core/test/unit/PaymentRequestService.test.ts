@@ -597,6 +597,19 @@ describe('PaymentRequestService', () => {
   });
 
   describe('prepare', () => {
+    it('accepts a previously resolved request with legacy mint aliases', async () => {
+      const request = createResolvedRequest({
+        amount: Amount.from(100),
+        allowedMints: [testMintUrl + '///'],
+      });
+      const transaction = await service.prepare(request, { mintUrl: testMintUrl + '//' });
+      expect(transaction.sendOperation.mintUrl).toBe(testMintUrl);
+      expect(transaction.request.allowedMints).toEqual([testMintUrl]);
+      expect(transaction.request.payableMints).toEqual([testMintUrl]);
+      expect(transaction.request.paymentRequest.mints).toEqual([testMintUrl]);
+      expect(request.paymentRequest.mints).toEqual([testMintUrl + '///']);
+    });
+
     it('should prepare a transaction for a valid request', async () => {
       const request = createResolvedRequest({ amount: Amount.from(100) });
 

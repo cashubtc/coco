@@ -5,6 +5,7 @@ import {
   type MintQuoteBolt12Response,
   type MintQuoteOnchainResponse,
 } from '@cashu/cashu-ts';
+import { normalizeMintUrl } from '../utils.ts';
 import type { MintQuote } from './MintQuote';
 
 /** Maps a normalized BOLT11 response without enforcing canonical accounting invariants. */
@@ -16,7 +17,7 @@ export function mintQuoteObservationFromBolt11Response(
   const now = options?.now ?? Date.now();
   const amount = Amount.from(quote.amount as unknown as AmountLike);
   return {
-    mintUrl,
+    mintUrl: normalizeMintUrl(mintUrl),
     method: 'bolt11',
     quoteId: quote.quote,
     quote: quote.quote,
@@ -44,7 +45,7 @@ export function mintQuoteObservationFromOnchainResponse(
 ): MintQuote<'onchain'> {
   const now = options?.now ?? Date.now();
   return {
-    mintUrl,
+    mintUrl: normalizeMintUrl(mintUrl),
     method: 'onchain',
     quoteId: quote.quote,
     quote: quote.quote,
@@ -71,7 +72,7 @@ export function mintQuoteObservationFromBolt12Response(
   const now = options?.now ?? Date.now();
   const amount = quote.amount ? Amount.from(quote.amount as unknown as AmountLike) : undefined;
   return {
-    mintUrl,
+    mintUrl: normalizeMintUrl(mintUrl),
     method: 'bolt12',
     quoteId: quote.quote,
     quote: quote.quote,

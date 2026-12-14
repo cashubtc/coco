@@ -8,6 +8,7 @@ import {
   type P2PKOptions,
   type Token,
 } from '@cashu/cashu-ts';
+import { normalizeMintUrl, normalizeMintUrls, normalizePaymentRequestMints } from '../utils.ts';
 import { PaymentRequestError } from '../models/Error';
 import type { BalanceQueries } from '../proofs/BalanceQueries.ts';
 import type { MintService } from '../services/MintService.ts';
@@ -216,14 +217,26 @@ export class PaymentRequestService {
     request: ResolvedPaymentRequest,
     options: { mintUrl: string; amount?: UnitAmount },
   ): Promise<PreparedPaymentRequest> {
-    const { mintUrl, amount } = options;
+    const { amount } = options;
+    const mintUrl = normalizeMintUrl(options.mintUrl);
     this.assertLockIsPayable(request.paymentRequest);
     if (this.hasUnsupportedMethodRequirements(request.paymentRequest)) {
       throw new PaymentRequestError(
         'Payment request specifies supported payment methods (sm), which Coco cannot validate or price yet',
       );
     }
-    this.validateMint(mintUrl, request.allowedMints);
+    // Callers can retain a resolved request across a Wallet upgrade.
+    const allowedMints = normalizeMintUrls(request.allowedMints);
+    const payableMints = normalizeMintUrls(request.payableMints);
+    const paymentRequest = normalizePaymentRequestMints(request.paymentRequest);
+    if (
+      allowedMints !== request.allowedMints ||
+      payableMints !== request.payableMints ||
+      paymentRequest !== request.paymentRequest
+    ) {
+      request = { ...request, allowedMints, payableMints, paymentRequest };
+    }
+    this.validateMint(mintUrl, allowedMints);
     const finalAmount = this.validateAmount(request, amount);
     const preparedRequest = await this.resolvePreparedRequest(request, finalAmount);
     const sendOptions = await this.resolveSendOptions(preparedRequest, mintUrl);
@@ -310,6 +323,10 @@ export class PaymentRequestService {
   private async readPaymentRequest(paymentRequest: string): Promise<PaymentRequest> {
     this.logger?.debug('Reading payment request', { paymentRequest });
     const decodedPaymentRequest = PaymentRequest.fromEncodedRequest(paymentRequest);
+    // Requests already shared before the Wallet upgrade can still contain legacy aliases.
+    if (decodedPaymentRequest.mints) {
+      decodedPaymentRequest.mints = decodedPaymentRequest.mints.map(normalizeMintUrl);
+    }
     this.logger?.info('Payment request decoded', {
       decodedPaymentRequest,
     });

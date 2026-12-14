@@ -147,6 +147,7 @@ export class MeltOperationService {
     quoteRef: MeltQuoteRef,
     options: { feeIndex?: number } = {},
   ): Promise<PreparedMeltOperation> {
+    quoteRef = { ...quoteRef, mintUrl: normalizeMintUrl(quoteRef.mintUrl) };
     await this.assertCanPay(quoteRef);
     const quote = await this.dependencies.quoteLifecycle.requireMeltQuoteRefForPrepare(quoteRef);
     return this.prepareResolvedQuote(quote, generateSubId(), options);

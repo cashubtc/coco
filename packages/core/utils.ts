@@ -2,6 +2,7 @@ import {
   Amount,
   hashToCurve,
   OutputData,
+  PaymentRequest,
   type AmountLike,
   type OutputDataLike,
   type Proof,
@@ -455,34 +456,60 @@ export function buildYHexMapsForSecrets(secrets: string[]): {
 
 /**
  * Normalize a mint URL to prevent duplicates from variations like:
- * - Trailing slashes: https://mint.com/ -> https://mint.com
+ * - Trailing slashes: https://mint.com/a//b/// -> https://mint.com/a//b
  * - Case differences in hostname: https://MINT.com -> https://mint.com
  * - Default ports: https://mint.com:443 -> https://mint.com
  * - Redundant path segments: https://mint.com/./path -> https://mint.com/path
  */
 export function normalizeMintUrl(mintUrl: string): string {
+  return parseMintUrl(mintUrl).canonical;
+}
+
+/** Keep the original list when every mint is already canonical. */
+export function normalizeMintUrls(mints: string[]): string[] {
+  const normalized = mints.map(normalizeMintUrl);
+  return normalized.some((mint, index) => mint !== mints[index]) ? normalized : mints;
+}
+
+export function normalizePaymentRequestMints(request: PaymentRequest): PaymentRequest {
+  if (!request.mints) return request;
+  const mints = normalizeMintUrls(request.mints);
+  return mints === request.mints ? request : new PaymentRequest({ ...request, mints });
+}
+
+/** Retain the trailing slash count for matching legacy payment request hashes. */
+export function parseMintUrl(mintUrl: string) {
   const url = new URL(mintUrl);
 
-  // URL constructor already lowercases hostname and normalizes path
-  // Remove default ports
-  if (
-    (url.protocol === 'https:' && url.port === '443') ||
-    (url.protocol === 'http:' && url.port === '80')
-  ) {
-    url.port = '';
+  // URL normalizes the host, default port and dot segments. Interior slashes are significant.
+  const path = url.pathname;
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end--;
+  return {
+    canonical: `${url.protocol}//${url.host}${path.slice(0, end)}`,
+    trailingSlashes: path.length - end,
+  };
+}
+
+/**
+ * Exact Sends can carry local CoreProof metadata into tokens and incoming payloads.
+ * Preserve all proof material and return the original array when no URL changed.
+ */
+export function normalizeProofMintUrls<T extends object>(proofs: T[]): T[] {
+  let normalized = proofs;
+  for (const [index, proof] of proofs.entries()) {
+    if (!('mintUrl' in proof) || typeof proof.mintUrl !== 'string') continue;
+    // Unrecognized extensions on incoming proofs are opaque to Coco.
+    let mintUrl: string;
+    try {
+      mintUrl = normalizeMintUrl(proof.mintUrl);
+    } catch {
+      continue;
+    }
+    if (mintUrl === proof.mintUrl) continue;
+    if (normalized === proofs) normalized = proofs.slice();
+    normalized[index] = { ...proof, mintUrl };
   }
-
-  // Build normalized URL without trailing slash
-  let normalized = `${url.protocol}//${url.host}${url.pathname}`;
-
-  // Remove trailing slash (but keep root path as just the origin)
-  if (normalized.endsWith('/') && url.pathname !== '/') {
-    normalized = normalized.slice(0, -1);
-  } else if (url.pathname === '/') {
-    // For root path, remove the trailing slash entirely
-    normalized = `${url.protocol}//${url.host}`;
-  }
-
   return normalized;
 }
 

@@ -20,7 +20,7 @@ import {
 
 describe('MintQuote model', () => {
   it('copies cashu-ts-normalized BOLT11 accounting into the canonical model', () => {
-    const quote = mintQuoteFromBolt11Response('https://mint.test', {
+    const quote = mintQuoteFromBolt11Response('https://MINT.test:443///', {
       quote: 'quote-1',
       request: 'lnbc...',
       method: 'bolt11',
@@ -33,6 +33,7 @@ describe('MintQuote model', () => {
       state: 'PAID',
     } satisfies MintQuoteBolt11Response);
 
+    expect(quote.mintUrl).toBe('https://mint.test');
     expect(quote.amount.equals(Amount.from(100))).toBe(true);
     expect(quote.quoteData.amount.equals(Amount.from(100))).toBe(true);
     expect(quote.amountPaid.equals(Amount.from(100))).toBe(true);

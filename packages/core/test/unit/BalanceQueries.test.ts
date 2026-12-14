@@ -333,7 +333,9 @@ describe('StoredBalanceQueries', () => {
 
     await proofRepo.saveProofs(mintUrl, [makeProof({ secret: 'dup-1', amount: Amount.from(100) })]);
 
-    await expect(queries.getBalancesByMint({ mintUrls: [mintUrl, mintUrl] })).resolves.toEqual({
+    await expect(
+      queries.getBalancesByMint({ mintUrls: [mintUrl, mintUrl, 'https://MINT.test:443///'] }),
+    ).resolves.toEqual({
       [mintUrl]: {
         spendable: Amount.from(100),
         reserved: Amount.zero(),

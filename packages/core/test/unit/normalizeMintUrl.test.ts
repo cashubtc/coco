@@ -32,8 +32,14 @@ describe('normalizeMintUrl', () => {
       expect(normalizeMintUrl('https://mint.example.com')).toBe('https://mint.example.com');
     });
 
-    it('should handle root path trailing slash', () => {
-      expect(normalizeMintUrl('https://mint.example.com/')).toBe('https://mint.example.com');
+    it.each([
+      ['https://mint.example.com//', 'https://mint.example.com'],
+      ['https://MINT.example.com:443/a//B///?q=1#fragment', 'https://mint.example.com/a//B'],
+      ['http://localhost:3338/%2F////', 'http://localhost:3338/%2F'],
+    ])('removes all trailing slashes in one pass for %s', (url, expected) => {
+      const normalized = normalizeMintUrl(url);
+      expect(normalized).toBe(expected);
+      expect(normalizeMintUrl(normalized)).toBe(normalized);
     });
   });
 
