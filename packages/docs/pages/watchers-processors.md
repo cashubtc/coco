@@ -4,11 +4,10 @@
 Selection **and options are fixed for the lifetime of that Coco Session**. Set `disabled: true`
 to omit an owner for the entire session. There are no runtime enable/disable controls.
 
-The initializer still runs one-time Send, Melt, payment-request Receive (including pending Receive),
-and Mint/Batch Mint Operation Recovery, even when every owner is disabled. Mint Swap automatic
-recovery retains its separate `mintSwapOperationProcessor.disabled` selection. Disabled owners do
-not promise initialization without mint requests or operation advancement. Explicit operations and
-recovery APIs remain available.
+After plugins and legacy Mint Quote import, Coco starts the selected ordinary watchers and
+processors, runs one session repair, resumes transports for active incoming payment requests and
+starts the selected Mint Swap processor. Even with every owner disabled, startup can contact
+mints to repair interrupted operations, including due Mint Swaps.
 
 Watchers observe the mint and persist canonical evidence before notifying processors. Processors
 reassess persisted evidence at startup and on runtime events; event payloads do not override current
@@ -16,7 +15,6 @@ Wallet state. Mint and Melt watchers and processors can be selected independentl
 enabled and its watcher disabled, cached evidence or an explicit quote refresh can drive advancement.
 With only the watcher enabled, observations update quotes without automatically advancing operations.
 With both disabled, explicit operation APIs such as `refresh()` and `checkPayment()` remain available.
-Startup recovery sweeps still run independently of these switches and can advance pending operations.
 
 To disable them during initialization with `initializeCoco()`:
 
@@ -36,6 +34,37 @@ const coco = await initializeCoco({
   },
 });
 ```
+
+## Session reconciliation
+
+**Manually driven apps** should call `await coco.reconcile()` to catch up on payments missed while
+closed. Startup now performs only the repair phase. Selected owners can independently poll or act
+on cached evidence during startup.
+
+1. Repair resolves interrupted work and local inconsistencies. It can complete pending Sends from
+   local spent evidence and replay authorized requests. Incoming payment attempts and standalone
+   Receives share one Receive sweep. Repair leaves untouched prepared payments and unstarted Mint
+   issuance alone. Call `await coco.reconcile({ mode: 'repair' })` to repeat just this phase.
+2. Full reconciliation (the default) also checks remaining pending Sends, settles or checks pending
+   Melts, observes eligible Mint Quotes and advances existing pending Mint Operations. It checks
+   due Mint Swaps and can redeem funded destinations. A paid Mint Quote without an operation
+   remains available for an explicit or automatic claim.
+
+Full reconciliation groups compatible Mint Quote checks by mint and method using NUT-29. A
+definitive batch downgrade switches outstanding checks to rate-limited individual requests in
+the same pass. `coco.quotes.mint.refresh({ mintUrl, quoteId })` always checks just that quote.
+Use `coco.ops.mint.refresh(id)` to advance one operation.
+
+Overlapping calls share work. A full call during repair adds pending checks. Repair callers
+return when repair finishes. Repair requested during pending checks waits and joins one new
+repair pass. Each pass finishes its own work without rescanning for newly created operations
+or waiting for automatic claims. A mint failure can leave work pending while other mints
+progress. Discovery failures reject the affected phase. Disposal drains reconciliation and
+rejects new calls.
+
+The existing `ops.*.recovery.run()` calls keep their family scope. Session reconciliation
+replaces the removed Manager helpers `recoverPendingMintOperations()` and
+`recoverPendingPaymentRequestReceiveAttempts()`.
 
 ## MintOperationProcessor
 
@@ -138,11 +167,10 @@ This module observes proofs belonging to pending Sends and submits SPENT evidenc
 operation service. The proof changes and any resulting Send completion commit atomically; the
 watcher never writes proofs itself. Its startup scan uses local evidence to discover pending Sends,
 including those whose proofs are already locally spent and supported legacy tokenless P2PK Sends
-whose output proof rows were not retained. Operation Recovery owns the startup mint checks; discovery
-installs subscriptions without waiting for or repeating those requests. The subscription transport
-continues to observe through polling and WebSocket notifications. Legacy completion still requires
-remote verification of the complete output allocation, through recovery or a new proof observation,
-and the original input metadata; it does not fabricate proofs or a token.
+whose output proof rows were not retained. The transport observes through polling and WebSocket
+notifications. Startup repair can complete a legacy Send locally when every matching, Send-owned
+output is retained and spent. With missing rows, a proof observation, `ops.send.refresh(id)` or full
+reconciliation must verify the whole allocation remotely. Coco never fabricates proofs or a token.
 
 Unowned inflight proofs, including records whose referenced operations are missing or terminal,
 are no longer automatically reconciled. This retires the old compatibility fallback. Restore's
@@ -210,9 +238,10 @@ Final disposal withdraws parent interests and waits for required cleanup. Intere
 happens as parents progress, preserving shared interests. Initialization may finish while
 operation-owned acquisition is still pending. Selected watcher dependencies never change.
 
-Normal parent scans use cached evidence. Startup prefers sufficient cached evidence but currently
-retains bounded recovery for unresolved observations and already-authorized destination accounting.
-Explicit refresh/recovery remains available, and source proof release still requires fresh nonpayment confirmation under the shared child lock.
+The processor starts with cached evidence and performs no additional startup polling pass.
+Disabling it leaves interrupted swaps eligible for session repair. Both reconciliation modes
+respect retry deadlines. `ops.mintSwap.refresh(id)` checks immediately. Source proof release
+still requires fresh nonpayment confirmation under the shared child lock.
 
 ## Mint requeue removal
 

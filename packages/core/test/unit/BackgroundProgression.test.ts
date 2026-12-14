@@ -18,6 +18,8 @@ import type {
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { scheduleMintSwapRetry } from '../../operations/mintSwap/MintSwapValidation.ts';
+import { mintSwapFixtures } from '../fixtures/MintSwap.ts';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -325,6 +327,116 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   function failedMeltCheck() {
     return Response.json({ code: 10000, detail: 'check failed' }, { status: 400 });
   }
+
+  it('repairs interrupted execution once, then checks only waiting Melts without paying again', async () => {
+    const interrupted = await seedMelt('UNPAID');
+    await repo.meltOperationRepository.update({ ...interrupted, state: 'executing' });
+    const prepared = await seedMelt('UNPAID', false, 'prepared', 'prepared');
+    const cached = await seedMelt('PAID', false, 'pending', 'cached');
+    const unused = meltQuoteFromBolt11Response(mintUrl, {
+      ...remoteMelt('UNPAID'),
+      quote: 'unused',
+      amount: Amount.from(1),
+      fee_reserve: Amount.zero(),
+    });
+    await repo.meltQuoteRepository.upsertMeltQuote(unused);
+
+    await coco.reconcile({ mode: 'repair' });
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(interrupted.id))?.state).toBe('pending');
+    expect((await coco.ops.melt.get(cached.id))?.state).toBe('pending');
+    requests.length = 0;
+    await coco.reconcile({ mode: 'repair' });
+    expect(requests).toEqual([]);
+
+    meltState = 'PAID';
+    await coco.reconcile();
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(interrupted.id))?.state).toBe('finalized');
+    expect((await coco.ops.melt.get(cached.id))?.state).toBe('finalized');
+    expect((await coco.ops.melt.get(prepared.id))?.state).toBe('prepared');
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, 'cached-input'))?.state).toBe(
+      'spent',
+    );
+  });
+
+  it('requires fresh UNPAID evidence under the operation lock before releasing inputs', async () => {
+    const pending = await seedMelt('UNPAID');
+    await coco.reconcile({ mode: 'repair' });
+    expect(requests).toEqual([]);
+    await coco.reconcile(); // The mint still reports PENDING despite the stale local UNPAID.
+    expect((await coco.ops.melt.get(pending.id))?.state).toBe('pending');
+    const check = holdMeltCheck();
+    const checking = coco.reconcile();
+    await check.entered;
+    try {
+      expect(coco.ops.melt.diagnostics.isLocked(pending.id)).toBe(true);
+      expect(
+        (await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.usedByOperationId,
+      ).toBe(pending.id);
+    } finally {
+      check.respond(Response.json(remoteMelt('UNPAID')));
+      await checking;
+    }
+    expect(requests).toEqual(Array(2).fill('/v1/melt/quote/bolt11/melt'));
+    expect((await coco.ops.melt.get(pending.id))?.state).toBe('rolled_back');
+    expect((await repo.proofRepository.getAvailableProofs(mintUrl)).map((p) => p.secret)).toEqual([
+      'melt-input',
+    ]);
+  });
+
+  it('refreshes only the requested legacy rollback under lock and keeps family recovery exclusive', async () => {
+    const first = await seedMelt('UNPAID');
+    const second = await seedMelt('UNPAID', false, 'pending', 'second');
+    for (const op of [first, second]) {
+      await repo.meltOperationRepository.update({ ...op, state: 'rolling_back' });
+    }
+    const check = holdMeltCheck();
+    const refreshing = coco.ops.melt.refresh(first.id);
+    await check.entered;
+    const locked = coco.ops.melt.diagnostics.isLocked(first.id);
+    check.respond(Response.json(remoteMelt('UNPAID')));
+    expect((await refreshing).state).toBe('rolled_back');
+    expect(locked).toBe(true);
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(second.id))?.state).toBe('rolling_back');
+
+    meltState = 'UNPAID';
+    const recovery = coco.ops.melt.recovery;
+    const running = recovery.run();
+    expect(recovery.inProgress()).toBe(true);
+    await expect(recovery.run()).rejects.toThrow('Recovery is already in progress');
+    await running;
+    expect(recovery.inProgress()).toBe(false);
+    expect((await coco.ops.melt.get(second.id))?.state).toBe('rolled_back');
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt', '/v1/melt/quote/bolt11/second']);
+  });
+
+  it('leaves interrupted and waiting source children to the active Mint Swap', async () => {
+    const op = await seedMelt('UNPAID');
+    await repo.mintSwap.operationRepository.create({
+      ...scheduleMintSwapRetry(
+        mintSwapFixtures().source_pending,
+        { category: 'transient', code: 'remote_unavailable' },
+        Date.now(),
+        0.5,
+        Date.now() + 60_000,
+      ),
+      sourceOperationId: op.id,
+      sourceMintUrl: mintUrl,
+      sourceQuote: { mintUrl, method: 'bolt11', quoteId: op.quoteId },
+    });
+    await coco.reconcile();
+    for (const state of ['executing', 'rolling_back'] as const) {
+      await repo.meltOperationRepository.update({ ...op, state });
+      await coco.reconcile({ mode: 'repair' });
+      await expect(coco.ops.melt.refresh(op.id)).rejects.toMatchObject({
+        name: 'MintSwapChildOperationError',
+      });
+      expect((await coco.ops.melt.get(op.id))?.state).toBe(state);
+    }
+    expect(requests).toEqual([]);
+  });
 
   // Hold the real operation lock through transport I/O. A failed request leaves any
   // concurrently committed evidence for the processor to assess after the lock is released.
@@ -723,13 +835,15 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     expectMeltRequests(1);
   });
 
-  it('runs one-time Mint recovery with every background owner omitted', async () => {
+  it('waits for explicit reconciliation to check a pending Mint with all owners omitted', async () => {
     const operation = await seedMint();
     await coco.dispose();
     coco = await initializeCoco({ ...sessionConfig, ...disabledRuntime });
+    expect((await coco.ops.mint.get(operation.id))?.state).toBe('pending');
+    expect(requests).toEqual([]);
+    await coco.reconcile();
     expect((await coco.ops.mint.get(operation.id))?.state).toBe('finalized');
-    expect(requests).toContain('/v1/mint/quote/bolt11/mint');
-    expect(requests).toContain('/v1/mint/bolt11');
+    expect(requests).toEqual(['/v1/mint/quote/bolt11/mint', '/v1/mint/bolt11']);
   });
 
   it('keeps owners omitted at initialization absent during networking repair', async () => {
@@ -780,8 +894,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     expect(requests).toEqual([]);
     await coco.ops.mint.recovery.run();
     expect((await coco.ops.mint.get(operation.id))?.state).toBe('finalized');
-    expect(requests).toContain('/v1/mint/quote/bolt11/mint');
-    expect(requests).toContain('/v1/mint/bolt11');
+    expect(requests).toEqual(['/v1/mint/quote/bolt11/mint', '/v1/mint/bolt11']);
   });
 
   it('settles complete polling evidence with both owners enabled without refetching', async () => {
@@ -1084,7 +1197,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     expect(eventsReceived).toBe(1);
   });
 
-  it('subscribes to Sends while legacy startup recovery waits without duplicate discovery checks', async () => {
+  it('subscribes to Sends without duplicating the initial poll for legacy proofs', async () => {
     const input = {
       id: keysetId,
       amount: Amount.from(1),
@@ -1159,8 +1272,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       expect(ordinarySubscription).toBeDefined();
       expect(subscriptionFor(outputs[0]!.secret)).toBeDefined();
       expect(subscriptionFor(outputs[1]!.secret)).toBeDefined();
-      // One recovery check plus the hybrid transport's initial poll. Discovery adds no check.
-      expect(legacyChecks).toHaveLength(2);
+      // Only the hybrid transport polls. Startup repair and discovery add no checks.
+      expect(legacyChecks).toHaveLength(1);
 
       const finalized: string[] = [];
       let ordinaryCompleted!: () => void;
@@ -1184,14 +1297,14 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
 
       releaseRecovery();
       await opening;
-      expect(legacyChecks).toHaveLength(2);
+      expect(legacyChecks).toHaveLength(1);
       expect((await coco.ops.send.get('legacy-send'))?.state).toBe('pending');
 
       // A later legacy observation still verifies the complete allocation before finalization.
       legacySpent = true;
       notifySpent(subscriptionFor(outputs[0]!.secret)!, outputs[0]!.secret);
       await legacyDone;
-      expect(legacyChecks).toHaveLength(3);
+      expect(legacyChecks).toHaveLength(2);
       // cashu-ts shuffles the Ys of a state check, so compare them as a set.
       expect([...legacyChecks.at(-1)!].sort()).toEqual([...legacyYs].sort());
       expect((await coco.ops.send.get('legacy-send'))?.state).toBe('finalized');

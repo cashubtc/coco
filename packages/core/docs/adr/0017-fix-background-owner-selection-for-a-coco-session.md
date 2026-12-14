@@ -10,10 +10,10 @@ restart machinery. Startup configuration can omit an owner for the entire sessio
 let owners be replaced independently, which required dependency rebinding, transfer of observation
 interests, and coordination between draining owners and replacement owners.
 
-Even with all owners disabled, the initializer runs one-time Operation Recovery, which can contact
-mints and advance operations. Automatic recovery of Mint Swap parents belongs to the Mint Swap
-processor. Disabling it skips both its startup pass and its timers. Callers can still request
-parent recovery explicitly.
+[ADR-0023](0023-separate-startup-repair-from-full-reconciliation.md) revises Mint Swap startup
+ownership. The Session repairs interrupted operations, including due Mint Swaps, even with all
+owners disabled. Repair can contact mints. Disabling the Mint Swap processor omits its cached
+progression, observation interests and timers. Explicit reconciliation remains available.
 
 This decision assumes Wallet Import preparation can precede automatic work; the API discussed in
 [issue #604](https://github.com/cashubtc/coco/issues/604) remains undecided. Networking-only

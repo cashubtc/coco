@@ -2526,6 +2526,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         processors: {
           mintOperationProcessor: { disabled: true },
           meltSettlementProcessor: { disabled: true },
+          mintSwapOperationProcessor: { disabled: true },
         },
       };
 
@@ -2681,6 +2682,32 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         });
       }, 30000);
 
+      it('catches up a paid pending Mint only on explicit reconciliation with all owners disabled', async () => {
+        await withSession(async (manager, repo) => {
+          const operation = await prepareMintOperation(manager, mintUrl, 40, testUnit);
+          await stopSession();
+
+          // Wait for payment at the mint without updating the closed Wallet's canonical quote.
+          const observer = new Wallet(createTestMint(mintUrl), { unit: testUnit });
+          await observer.loadMint();
+          let quote = await observer.checkMintQuoteBolt11(operation.quoteId);
+          for (let attempt = 0; quote.state !== 'PAID' && attempt < 80; attempt++) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, MINT_QUOTE_READY_REFRESH_INTERVAL_MS),
+            );
+            quote = await observer.checkMintQuoteBolt11(operation.quoteId);
+          }
+          expect(quote.state).toBe('PAID');
+
+          mgr = await startSession(repo);
+          expect((await mgr.ops.mint.get(operation.id))?.state).toBe('pending');
+          expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBe(0);
+          await mgr.reconcile();
+          expect((await mgr.ops.mint.get(operation.id))?.state).toBe('finalized');
+          expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBe(40);
+        });
+      }, 30000);
+
       it('completes a pending Send with locally spent proofs during Session startup', async () => {
         await withSession(async (manager, repo) => {
           const { operation, token } = await fundedPendingSend(manager);
@@ -2758,14 +2785,16 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           expect(await getMintSpendableBalance(manager, mintUrl, testUnit)).toBe(spendable);
         }
 
-        it('completes one already redeemed before the Session starts', async () => {
+        it('verifies missing outputs on full reconciliation after redemption while closed', async () => {
           await withSession(async (manager, repo) => {
             const { operation, token, redeem } = await persistLegacySend(manager, repo);
             const spendable = await getMintSpendableBalance(manager, mintUrl, testUnit);
 
             await stopSession();
             await redeem();
-            mgr = await startSession(repo, { watchers: { proofStateWatcher: {} } });
+            mgr = await startSession(repo);
+            expect((await mgr.ops.send.get(operation.id))?.state).toBe('pending');
+            await mgr.reconcile();
             await expectCompleted(mgr, repo, operation.id, token, spendable);
           });
         }, 30000);

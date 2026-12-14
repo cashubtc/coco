@@ -14,7 +14,7 @@ describe('Mint Swap runtime persistent restart', () => {
     mock.restore();
   });
   for (const paid of [true, false]) {
-    it(`recovers with default processing across store reopen (${paid ? 'PAID' : 'UNPAID'})`, async () => {
+    it(`refreshes a waiting source explicitly after store reopen (${paid ? 'PAID' : 'UNPAID'})`, async () => {
       const dir = mkdtempSync(join(tmpdir(), 'mint-swap-runtime-'));
       const path = join(dir, 'wallet.sqlite');
       let database = new Database(path);
@@ -38,8 +38,8 @@ describe('Mint Swap runtime persistent restart', () => {
         });
         await manager.ops.mintSwap.execute('swap');
         await manager.ops.mintSwap.cancel('swap');
-        const original = await manager.ops.mintSwap.get('swap');
-        expect(original?.state).toBe('source_pending');
+        const original = (await manager.ops.mintSwap.get('swap'))!;
+        expect(original.state).toBe('source_pending');
         await manager.dispose();
         manager = undefined;
         database.close();
@@ -76,11 +76,13 @@ describe('Mint Swap runtime persistent restart', () => {
           seedGetter: fixture.dependencies.loadSeed,
           ...mintSwapRuntimeConfig,
         });
-        const recovered = await manager.ops.mintSwap.get('swap');
-        expect(recovered?.state).toBe(paid ? 'completed' : 'cancelled');
-        expect(recovered?.sourceOperationId).toBe(original?.sourceOperationId);
-        expect(recovered?.destinationOperationId).toBe(original?.destinationOperationId);
-        expect(recovered?.cancellationRequestedAt).toBe(original?.cancellationRequestedAt);
+        expect((await manager.ops.mintSwap.get('swap'))?.state).toBe('source_pending');
+        expect(fixture.requests).toEqual([]);
+        const recovered = await manager.ops.mintSwap.refresh('swap');
+        expect(recovered.state).toBe(paid ? 'completed' : 'cancelled');
+        expect(recovered.sourceOperationId).toBe(original.sourceOperationId);
+        expect(recovered.destinationOperationId).toBe(original.destinationOperationId);
+        expect(recovered.cancellationRequestedAt).toBe(original.cancellationRequestedAt);
         expect(fixture.requests).not.toContain('melt');
       } finally {
         await manager?.dispose();

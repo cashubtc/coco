@@ -9,7 +9,7 @@ processors })`; `disabled: true` omits that owner for the whole session. Use `di
 cleanup. Changing selection requires a new Session and its normal startup recovery.
 
 Networking-only `ensureSubscriptions()` does not activate owners, scan storage or run recovery.
-Existing one-time Send, Melt, payment-request Receive, Mint/Batch recovery still runs even when all
-owners are omitted. Mint Swap automatic recovery keeps its existing selection semantics. Explicit
-operations and recovery APIs remain available. Proof watcher shutdown still allows started work to
-finish under ADR-0014; other drain guarantees are unchanged. No persistence migration is needed.
+One-time repair of interrupted operations, including Mint Swaps, runs even when all owners are
+omitted. Explicit operations and recovery APIs remain available. Proof watcher shutdown still
+allows started work to finish under ADR-0014. Other drain guarantees are unchanged. No persistence
+migration is needed.

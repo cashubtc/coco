@@ -33,7 +33,7 @@ export interface PrepareSendInput extends PrepareSendOptions {
 }
 
 export interface SendRecoveryApi {
-  /** Runs the startup-style recovery sweep for send operations. */
+  /** Repairs interrupted Sends, then checks remaining pending Sends with their mints. */
   run(): Promise<void>;
   /** Returns true while a recovery sweep is running. */
   inProgress(): boolean;
@@ -50,7 +50,7 @@ export interface SendDiagnosticsApi {
  * This API exposes the send lifecycle explicitly:
  * 1. `prepare()` to create and reserve inputs
  * 2. `execute()` to produce the outgoing token
- * 3. `refresh()` to re-check pending operations
+ * 3. `refresh()` to recover an interrupted Send or check a pending token
  * 4. `cancel()` or `reclaim()` to roll back when allowed
  */
 export class SendOpsApi {
@@ -126,19 +126,26 @@ export class SendOpsApi {
   }
 
   /**
-   * Re-checks a send operation and returns its latest persisted state.
-   *
-   * Pending operations are actively checked with the service before the updated
-   * operation is returned.
+   * Recover only this Send and return its latest persisted state. An interrupted execution or
+   * reclaim resumes from its stored request. A Send already pending is checked for redemption.
+   * Other states are returned without contacting the mint. Rejects for an unknown ID.
    */
   async refresh(operationId: string): Promise<SendOperation> {
     const operation = await this.requireOperation(operationId);
-    if (operation.state === 'pending') {
-      await this.sendOperationService.checkPendingOperation(operation);
-      return this.requireOperation(operationId);
+    switch (operation.state) {
+      case 'executing':
+        await this.sendOperationService.recoverExecutingOperation(operation);
+        break;
+      case 'rolling_back':
+        await this.sendOperationService.recoverRollingBackOperation(operation);
+        break;
+      case 'pending':
+        await this.sendOperationService.checkPendingOperation(operation);
+        break;
+      default:
+        return operation;
     }
-
-    return operation;
+    return this.requireOperation(operationId);
   }
 
   /**

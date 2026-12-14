@@ -1887,6 +1887,32 @@ describe('Send transitions legacy tokenless P2PK completion', () => {
   );
 
   it.each([
+    { state: 'inflight' as const },
+    { createdByOperationId: 'other' },
+    { usedByOperationId: 'other' },
+    { id: 'other-keyset' },
+    { amount: Amount.from(20) },
+    { unit: 'usd' },
+  ])('rejects conflicting local legacy output evidence %j', async (conflict) => {
+    const { repositories, transactionRunner, operation, input, send, completion } = await pending();
+    await repositories.proofRepository.saveProofs(mintUrl, [
+      { ...send, state: 'spent', ...conflict },
+    ]);
+    // Bare observed secrets cannot substitute for a pinned observation or already spent rows.
+    delete completion.legacyP2pkOutputObservation;
+    await expect(
+      transactionRunner.run((tx) => tx.perform(completePendingSend, completion)),
+    ).rejects.toThrow();
+    expect((await repositories.sendOperationRepository.getById(operation.id))?.state).toBe(
+      'pending',
+    );
+    expect(
+      (await repositories.proofRepository.getProofBySecret(mintUrl, input.secret))
+        ?.usedByOperationId,
+    ).toBe(operation.id);
+  });
+
+  it.each([
     'missing',
     'incomplete',
     'duplicate',

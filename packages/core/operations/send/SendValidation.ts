@@ -9,6 +9,7 @@ import type {
 } from '@core/operations/send/SendOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
 import type { CoreProof } from '@core/types.ts';
+import type { SerializedOutputData } from '@core/utils.ts';
 import type {
   ApplySendResultInput,
   ExecuteExactSendInput,
@@ -21,6 +22,33 @@ export function canCompleteWithInput(proof: CoreProof, operationId: string): boo
     proof.usedByOperationId === operationId ||
     (proof.usedByOperationId == null && proof.state === 'spent')
   );
+}
+
+/**
+ * Older Restore omitted spent outputs. Only a pinned full mint observation can stand in for
+ * missing rows or mark inflight rows spent. Retained rows must always match the allocation.
+ */
+export function matchesLegacyP2pkOutputs(
+  operation: PendingSendOperation & { outputData: SerializedOutputData },
+  secrets: string[],
+  bySecret: ReadonlyMap<string, CoreProof>,
+  evidence: 'local' | 'mint',
+): boolean {
+  return operation.outputData.send.every(({ blindedMessage }, index) => {
+    const secret = secrets[index];
+    if (!secret || !blindedMessage.id) return false;
+    const proof = bySecret.get(secret);
+    if (!proof) return evidence === 'mint';
+    return (
+      proof.id === blindedMessage.id &&
+      Amount.from(proof.amount).equals(Amount.from(blindedMessage.amount)) &&
+      proof.mintUrl === operation.mintUrl &&
+      normalizeUnit(proof.unit) === normalizeUnit(operation.unit) &&
+      proof.createdByOperationId === operation.id &&
+      (proof.usedByOperationId == null || proof.usedByOperationId === operation.id) &&
+      (proof.state === 'spent' || (evidence === 'mint' && proof.state === 'inflight'))
+    );
+  });
 }
 
 export function getIdempotentExactResult(

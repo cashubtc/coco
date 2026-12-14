@@ -34,6 +34,8 @@ export type MintQuotePollingOutcome =
 export interface MintQuotePollingResult {
   outcomes: MintQuotePollingOutcome[];
   responseFailures: MintQuotePollingFailure[];
+  /** This batch requires single checks for outstanding quotes, even for a batch of one. */
+  batchDowngraded?: boolean;
 }
 
 /** Batch-aware quote lifecycle boundary used by Background Watcher polling. */

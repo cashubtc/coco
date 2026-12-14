@@ -20,7 +20,7 @@ export type PrepareMintInput<TSupported extends MintMethod = DefaultSupportedMin
 };
 
 export interface MintRecoveryApi {
-  /** Runs the startup-style recovery sweep for mint operations. */
+  /** Repairs interrupted Mint Operations and checks pending Mint Operations. */
   run(): Promise<void>;
   /** Returns true while a recovery sweep is running. */
   inProgress(): boolean;

@@ -10,6 +10,8 @@ import { MintSwapChildOperationError } from '../../operations/mintSwap/MintSwapE
 import { MintSwapInvariantError } from '../../operations/mintSwap/MintSwapErrors.ts';
 import { flagMintSwapAttention } from '../../operations/mintSwap/MintSwapTransitions.ts';
 import { MintService } from '../../services/MintService.ts';
+import { beginMeltExecution } from '../../operations/melt/MeltTransitions.ts';
+import { reserveMintQuoteForExecution } from '../../operations/mint/MintTransitions.ts';
 import { MintOperationService } from '../../operations/mint/MintOperationService.ts';
 import { MeltOperationService } from '../../operations/melt/MeltOperationService.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
@@ -249,6 +251,59 @@ describe('Mint Swap real runtime boundaries', () => {
     };
   }
 
+  it('rejects startup and the pending pass when active parents cannot be enumerated', async () => {
+    const { repo, manager } = await setup();
+    const failure = new Error('Active swaps unavailable');
+    const parents = repo.mintSwap.operationRepository;
+    const listActive = parents.listActive.bind(parents);
+    let scans = 0;
+    parents.listActive = async () => {
+      if (++scans > 1) throw failure;
+      return listActive();
+    };
+    await expect(manager.reconcile()).rejects.toBe(failure);
+    await manager.dispose();
+    await expect(setup({ repo, prepared: false, initialize: false })).rejects.toMatchObject({
+      name: 'CocoInitializationError',
+      cleanupState: 'confirmed',
+      cause: failure,
+    });
+  });
+
+  it('stops source repair at normal pending without postponing the next check', async () => {
+    const env = await setup();
+    env.melt.mockRejectedValueOnce(new Error('Payment response lost'));
+    await env.manager.ops.mintSwap.execute('swap');
+    spyOn(Date, 'now').mockReturnValue(30_000);
+    env.setSourceState('PENDING');
+    await env.manager.reconcile({ mode: 'repair' });
+    expect((await env.manager.ops.melt.get('source-child'))?.state).toBe('pending');
+    expect(env.sourceCheck).toHaveBeenCalledTimes(1);
+    expect(env.destinationCheck).not.toHaveBeenCalled();
+    env.setSourceState('PAID');
+    await env.manager.reconcile();
+    expect(env.sourceCheck).toHaveBeenCalledTimes(2);
+    expect(env.melt).toHaveBeenCalledTimes(1);
+    expect(env.issuance).toHaveBeenCalledTimes(1);
+  });
+
+  it('backs off an ambiguous destination repair before the pending pass can retry it', async () => {
+    const { manager, issuance, destinationCheck } = await setup();
+    issuance.mockRejectedValue(new Error('Issuance result lost'));
+    const interrupted = await manager.ops.mintSwap.execute('swap');
+    spyOn(Date, 'now').mockReturnValue(30_000);
+    await manager.reconcile({ mode: 'repair' });
+    const deferred = await manager.ops.mintSwap.get('swap');
+    expect(deferred?.retry.attemptCount).toBe(interrupted.retry.attemptCount + 1);
+    expect(deferred?.retry.nextAttemptAt).toBeGreaterThan(Date.now());
+    expect(deferred?.retry.lastError?.category).toBe('ambiguous');
+    await manager.reconcile();
+    expect(await manager.ops.mintSwap.get('swap')).toEqual(deferred);
+    expect((await manager.ops.mint.get('destination-child'))?.state).toBe('executing');
+    expect(destinationCheck).toHaveBeenCalledTimes(2);
+    expect(issuance).toHaveBeenCalledTimes(2);
+  });
+
   for (const phase of ['startup', 'runtime'] as const) {
     for (const setupOutcome of ['blocked', 'failed'] as const) {
       it(`advances cached parent evidence at ${phase} while destination observation setup is ${setupOutcome}`, async () => {
@@ -417,21 +472,19 @@ describe('Mint Swap real runtime boundaries', () => {
       expect((await repo.meltOperationRepository.getById('source-child-b'))?.state).toBe(
         'finalized',
       );
-      // 'swap' has no cached settlement yet, so only it may observe its source at startup.
-      expect(env.sourceCheck.mock.calls.map(([, quoteId]) => quoteId)).not.toContain(
-        'source-quote-b',
-      );
+      expect(env.sourceCheck).not.toHaveBeenCalled();
     } finally {
       release.resolve();
       await manager.dispose();
     }
   });
 
-  describe('startup across a persistent store reopen', () => {
+  describe('startup across a session restart', () => {
     const directories: string[] = [];
     const databases: Database[] = [];
 
-    afterEach(() => {
+    afterEach(async () => {
+      for (const manager of managers.splice(0)) await within(manager.dispose());
       for (const database of databases.splice(0)) database.close();
       for (const directory of directories.splice(0)) {
         rmSync(directory, { recursive: true, force: true });
@@ -468,78 +521,188 @@ describe('Mint Swap real runtime boundaries', () => {
       expect(sockets.get(destinationMintUrl)).toHaveLength(2);
     });
 
-    /** Persist one parent state, then scan it from a new Session over the reopened database. */
-    async function restartAndScan(
-      persist: (env: Awaited<ReturnType<typeof setup>>) => Promise<void>,
-      expectedState: MintSwapOperation['state'],
-    ) {
-      const directory = mkdtempSync(join(tmpdir(), 'mint-swap-startup-'));
-      directories.push(directory);
-      const path = join(directory, 'wallet.sqlite');
-      const before = await setup({ prepared: true, repo: openStore(path) });
-      await persist(before);
-      expect((await before.manager.ops.mintSwap.get('swap'))?.state).toBe(expectedState);
-      await within(before.manager.dispose());
-      databases.pop()!.close();
+    for (const storage of ['Memory', 'SQLite'] as const) {
+      describe(storage, () => {
+        async function restart(
+          persist: (env: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+          processorEnabled = false,
+        ) {
+          let path: string | undefined;
+          if (storage === 'SQLite') {
+            const directory = mkdtempSync(join(tmpdir(), 'mint-swap-startup-'));
+            directories.push(directory);
+            path = join(directory, 'wallet.sqlite');
+          }
+          const before = await setup({ repo: path ? openStore(path) : new MemoryRepositories() });
+          await persist(before);
+          const original = await before.manager.ops.mintSwap.get('swap');
+          await within(before.manager.dispose());
+          if (path) databases.pop()!.close();
 
-      spyOn(Date, 'now').mockReturnValue(30_000);
-      const after = await setup({
-        prepared: false,
-        repo: openStore(path),
-        initialize: false,
-        processors: { mintSwapOperationProcessor: { processIntervalMs: 60_000 } },
+          spyOn(Date, 'now').mockReturnValue(30_000);
+          const after = await setup({
+            prepared: false,
+            repo: path ? openStore(path) : before.repo,
+            initialize: false,
+            processors: {
+              mintSwapOperationProcessor: {
+                disabled: !processorEnabled,
+                processIntervalMs: 60_000,
+              },
+            },
+          });
+          expect(after.melt).not.toHaveBeenCalled();
+          return { ...after, original };
+        }
+
+        for (const enabled of [false, true]) {
+          it(`repairs one interrupted source and leaves issuance to the processor (enabled=${enabled})`, async () => {
+            const env = await restart(async ({ manager, melt, fixture }) => {
+              melt.mockRejectedValueOnce(new Error('Payment response lost'));
+              await manager.ops.mintSwap.execute('swap');
+              expect((await manager.ops.melt.get('source-child'))?.state).toBe('executing');
+              await manager.quotes.mint.refresh(fixture.parent.destinationQuote);
+            }, enabled);
+            const { manager, sourceCheck, destinationCheck, issuance } = env;
+            expect(sourceCheck).toHaveBeenCalledTimes(1);
+            expect(destinationCheck).not.toHaveBeenCalled();
+            expect((await manager.ops.melt.get('source-child'))?.state).toBe('finalized');
+            expect((await manager.ops.mintSwap.get('swap'))?.state).toBe(
+              enabled ? 'destination_pending' : 'destination_funded',
+            );
+            expect((await manager.ops.mint.get('destination-child'))?.state).toBe(
+              enabled ? 'finalized' : 'pending',
+            );
+            expect(issuance).toHaveBeenCalledTimes(enabled ? 1 : 0);
+          });
+
+          it(`repairs the exact authorized destination once (processor enabled=${enabled})`, async () => {
+            let outputs: Parameters<Wallet['mintProofs']>[4];
+            const env = await restart(async ({ manager, issuance }) => {
+              issuance.mockRejectedValueOnce(new Error('Issuance result lost'));
+              await manager.ops.mintSwap.execute('swap');
+              expect((await manager.ops.mint.get('destination-child'))?.state).toBe('executing');
+              outputs = issuance.mock.calls[0]![4];
+              expect(outputs?.type).toBe('custom');
+            }, enabled);
+            expect(env.sourceCheck).not.toHaveBeenCalled();
+            expect(env.destinationCheck).toHaveBeenCalledTimes(1);
+            expect(env.issuance).toHaveBeenCalledTimes(1);
+            expect(env.issuance.mock.calls[0]![4]).toEqual(outputs);
+            expect((await env.manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+          });
+        }
+
+        for (const waiting of [
+          'source_pending',
+          'destination_funded',
+          'destination_pending',
+        ] as const) {
+          it(`leaves ${waiting} due for the full pass without polling or rescheduling`, async () => {
+            const env = await restart(async (before) => {
+              if (waiting === 'source_pending') before.setSourceState('PENDING');
+              if (waiting === 'destination_funded') before.setDestinationState('UNPAID');
+              await before.manager.ops.mintSwap.execute('swap');
+              if (waiting === 'destination_funded') {
+                await before.manager.mint.untrustMint(before.fixture.parent.destinationMintUrl);
+              }
+            });
+            const { manager, original, sourceCheck, destinationCheck, issuance } = env;
+            expect(original?.state).toBe(waiting);
+            expect(await manager.ops.mintSwap.get('swap')).toEqual(original);
+            expect(sourceCheck).not.toHaveBeenCalled();
+            expect(destinationCheck).not.toHaveBeenCalled();
+            expect(issuance).not.toHaveBeenCalled();
+
+            if (waiting === 'destination_pending') env.setDestinationState('ISSUED');
+            await manager.reconcile();
+            expect(sourceCheck).toHaveBeenCalledTimes(waiting === 'source_pending' ? 1 : 0);
+            expect(destinationCheck).toHaveBeenCalledTimes(1);
+            expect(issuance).toHaveBeenCalledTimes(waiting === 'destination_pending' ? 0 : 1);
+            expect(env.melt).not.toHaveBeenCalled();
+            expect((await manager.ops.mintSwap.get('swap'))?.state).toBe(
+              waiting === 'destination_pending' ? 'completed' : 'destination_pending',
+            );
+            expect((await manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+          });
+        }
+
+        it('honors future retry deadlines in both passes while targeted refresh acts immediately', async () => {
+          const env = await restart(async ({ manager, melt }) => {
+            melt.mockRejectedValueOnce(new RateLimitError('rate limited', 120_000));
+            await manager.ops.mintSwap.execute('swap');
+          });
+          expect(env.original?.retry.nextAttemptAt).toBeGreaterThan(Date.now());
+          await env.manager.reconcile();
+          expect(await env.manager.ops.mintSwap.get('swap')).toEqual(env.original);
+          expect(env.sourceCheck).not.toHaveBeenCalled();
+          expect(env.destinationCheck).not.toHaveBeenCalled();
+          expect((await env.manager.ops.mintSwap.refresh('swap')).state).toBe(
+            'destination_pending',
+          );
+          expect(env.sourceCheck).toHaveBeenCalledTimes(1);
+          expect(env.issuance).toHaveBeenCalledTimes(1);
+          expect(env.melt).not.toHaveBeenCalled();
+        });
+
+        it('uses cached source settlement without polling an unobserved destination', async () => {
+          const env = await restart(async (before) => {
+            before.setSourceState('PENDING');
+            await before.manager.ops.mintSwap.execute('swap');
+            before.setSourceState('PAID');
+            await before.manager.quotes.melt.refresh(before.fixture.parent.sourceQuote);
+          }, true);
+          expect((await env.manager.ops.mintSwap.get('swap'))?.state).toBe('destination_funded');
+          expect(env.sourceCheck).not.toHaveBeenCalled();
+          expect(env.destinationCheck).not.toHaveBeenCalled();
+          expect(env.issuance).not.toHaveBeenCalled();
+        });
+
+        it('issues a funded destination from cached accounting without another quote check', async () => {
+          const env = await restart(async (before) => {
+            before.setDestinationState('UNPAID');
+            await before.manager.ops.mintSwap.execute('swap');
+            before.setDestinationState('PAID');
+            await before.manager.quotes.mint.refresh(before.fixture.parent.destinationQuote);
+          }, true);
+          expect(env.sourceCheck).not.toHaveBeenCalled();
+          expect(env.destinationCheck).not.toHaveBeenCalled();
+          expect(env.issuance).toHaveBeenCalledTimes(1);
+          expect((await env.manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+        });
+
+        it('adopts an executing source behind a prepared parent without paying again', async () => {
+          const env = await restart(async ({ fixture }) => {
+            const now = Date.now();
+            await fixture.runner.run((tx) =>
+              tx.perform(beginMeltExecution, { operationId: 'source-child', now }),
+            );
+          });
+          expect(env.original?.state).toBe('prepared');
+          expect((await env.manager.ops.mintSwap.get('swap'))?.state).toBe('destination_funded');
+          expect(env.sourceCheck).toHaveBeenCalledTimes(1);
+          expect(env.destinationCheck).not.toHaveBeenCalled();
+          expect(env.issuance).not.toHaveBeenCalled();
+        });
+
+        it('repairs an executing destination behind a funded parent', async () => {
+          const env = await restart(async (before) => {
+            before.setDestinationState('UNPAID');
+            await before.manager.ops.mintSwap.execute('swap');
+            before.setDestinationState('PAID');
+            await before.manager.quotes.mint.refresh(before.fixture.parent.destinationQuote);
+            const now = Date.now();
+            await before.fixture.runner.run((tx) =>
+              tx.perform(reserveMintQuoteForExecution, { operationId: 'destination-child', now }),
+            );
+          });
+          expect(env.original?.state).toBe('destination_funded');
+          expect(env.destinationCheck).toHaveBeenCalledTimes(1);
+          expect(env.issuance).toHaveBeenCalledTimes(1);
+          expect((await env.manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+        });
       });
-      // The parent completes on a later scan, once it observes the issued destination accounting.
-      expect((await after.manager.ops.mintSwap.get('swap'))?.state).toBe('destination_pending');
-      expect((await after.manager.ops.melt.get('source-child'))?.state).toBe('finalized');
-      expect((await after.manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
-      expect(after.melt).not.toHaveBeenCalled();
-      await within(after.manager.dispose());
-      return after;
     }
-
-    it('settles the source from cached PAID evidence without another source check', async () => {
-      const { sourceCheck, destinationCheck, issuance } = await restartAndScan(async (env) => {
-        env.setSourceState('PENDING');
-        await env.manager.ops.mintSwap.execute('swap');
-        env.setSourceState('PAID');
-        await env.manager.quotes.melt.refresh({
-          mintUrl: env.fixture.parent.sourceMintUrl,
-          quoteId: 'source-quote',
-        });
-      }, 'source_pending');
-      expect(sourceCheck).not.toHaveBeenCalled();
-      // Nothing cached says the destination is funded yet, so startup observes it once.
-      expect(destinationCheck).toHaveBeenCalledTimes(1);
-      expect(issuance).toHaveBeenCalledTimes(1);
-    });
-
-    it('issues a funded destination from cached accounting without another quote check', async () => {
-      const { sourceCheck, destinationCheck, issuance } = await restartAndScan(async (env) => {
-        env.setDestinationState('UNPAID');
-        await env.manager.ops.mintSwap.execute('swap');
-        env.setDestinationState('PAID');
-        await env.manager.quotes.mint.refresh({
-          mintUrl: env.fixture.parent.destinationMintUrl,
-          quoteId: 'destination-quote',
-        });
-      }, 'destination_funded');
-      expect(sourceCheck).not.toHaveBeenCalled();
-      expect(destinationCheck).not.toHaveBeenCalled();
-      expect(issuance).toHaveBeenCalledTimes(1);
-    });
-
-    it('refreshes an authorized destination once after a lost issuance result', async () => {
-      const { sourceCheck, destinationCheck, issuance } = await restartAndScan(async (env) => {
-        env.issuance.mockImplementationOnce(async () => {
-          throw new Error('Issuance result lost');
-        });
-        await env.manager.ops.mintSwap.execute('swap');
-      }, 'destination_pending');
-      expect(sourceCheck).not.toHaveBeenCalled();
-      expect(destinationCheck).toHaveBeenCalledTimes(1);
-      expect(issuance).toHaveBeenCalledTimes(1);
-    });
   });
 
   it('rejects ordinary child commands and quote claims while preserving reads and parent commands', async () => {

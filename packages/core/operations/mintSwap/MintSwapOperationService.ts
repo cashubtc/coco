@@ -62,9 +62,7 @@ import {
   flagMintSwapAttention,
 } from './MintSwapTransitions.ts';
 
-// Startup retains a bounded recovery fallback for unresolved evidence.
-// Ordinary scans consume cached observations; explicit commands retain immediate refresh.
-type ObservationPolicy = 'cached' | 'startup' | 'refresh';
+type ObservationPolicy = 'cached' | 'refresh';
 
 interface ChildSnapshot {
   parent: MintSwapOperation | null;
@@ -250,8 +248,35 @@ export class MintSwapOperationService {
     return this.withParent(id, async () => this.recoverParent(await this.requireParent(id)));
   }
 
+  /** Repair interrupted work without starting a payment, issuance or routine quote check. */
+  repairDue(): Promise<void> {
+    return this.scanDue('repair');
+  }
+
+  /** Refresh due automatic work after repair, including funded destinations awaiting issuance. */
+  reconcileDuePending(): Promise<void> {
+    return this.scanDue('pending');
+  }
+
+  reconcileInBackground(id: string): Promise<void> {
+    return this.reconcileIfDue(id, 'background');
+  }
+
+  private scanDue(pass: 'repair' | 'pending'): Promise<void> {
+    return this.own(async () => {
+      for (const parent of await this.dependencies.parentQueries.listActive()) {
+        if (this.disposed) break;
+        if (parent.state === 'needs_attention') continue;
+        await this.reconcileIfDue(parent.id, pass);
+      }
+    });
+  }
+
   /** Skip busy work and recheck durable eligibility after acquiring the parent lock. */
-  async reconcileInBackground(id: string, startup = false): Promise<void> {
+  private async reconcileIfDue(
+    id: string,
+    pass: 'repair' | 'pending' | 'background',
+  ): Promise<void> {
     try {
       await this.withParent(
         id,
@@ -261,13 +286,15 @@ export class MintSwapOperationService {
             isMintSwapAutomaticState(parent.state) &&
             parent.retry.nextAttemptAt !== null &&
             parent.retry.nextAttemptAt <= this.now();
-          if (parent.state !== 'prepared' && !due) return;
+          // Repair and processor sweeps also adopt prepared parents that missed a child hint.
+          if (!due && (parent.state !== 'prepared' || pass === 'pending')) return;
           if (
             this.dependencies.sourceOperationLock.isLocked(parent.sourceOperationId) ||
             this.dependencies.destinationOperationLock.isLocked(parent.destinationOperationId)
           )
             return;
-          await this.recoverParent(parent, startup ? 'startup' : 'cached');
+          if (pass === 'repair') await this.repairParent(parent);
+          else await this.recoverParent(parent, pass === 'background' ? 'cached' : 'refresh');
         },
         false,
       );
@@ -293,7 +320,7 @@ export class MintSwapOperationService {
     return this.disposePromise;
   }
 
-  /** Startup scans include prepared parents so independently advanced children are adopted. */
+  /** Explicit family recovery ignores retry deadlines and adopts independently advanced children. */
   async recoverActive(): Promise<void> {
     return this.own(async () => {
       for (const parent of await this.dependencies.parentQueries.listActive()) {
@@ -344,10 +371,7 @@ export class MintSwapOperationService {
       releases.push(
         await this.dependencies.destinationOperationLock.acquire(parent.destinationOperationId),
       );
-      const observedAt = this.now();
-      parent = await this.commit(parent.id, (tx) =>
-        tx.perform(reconcileMintSwap, { id: parent.id, now: observedAt }),
-      );
+      parent = await this.reconcileLocally(parent.id);
       if (parent.state !== 'preparing') return parent;
       for (const url of [parent.sourceMintUrl, parent.destinationMintUrl].sort())
         releases.push(await this.dependencies.mintScopedLock.acquire(url));
@@ -515,6 +539,41 @@ export class MintSwapOperationService {
     await this.applySourceObservation(parent, operation, quote, false);
   }
 
+  private reconcileLocally(id: string): Promise<MintSwapOperation> {
+    const now = this.now();
+    return this.commit(id, (tx) => tx.perform(reconcileMintSwap, { id, now }));
+  }
+
+  private async repairParent(parent: MintSwapOperation): Promise<void> {
+    if (parent.state === 'preparing') {
+      await this.prepareParent(parent);
+      return;
+    }
+    const release = await this.dependencies.sourceOperationLock.acquire(parent.sourceOperationId);
+    try {
+      // Adopt exact child progress first. A funded parent with an executing destination
+      // becomes destination_pending here, without authorizing another issuance.
+      parent = await this.reconcileLocally(parent.id);
+      if (parent.state === 'source_pending') {
+        const source = await this.dependencies.sourceQueries.getById(parent.sourceOperationId);
+        if (source?.state === 'executing') await this.recoverSource(parent, source, 'refresh');
+        // Leave newly funded value immediately due for the processor or the pending pass.
+        return;
+      }
+      if (parent.state !== 'destination_pending') return;
+      const destination = await this.dependencies.destinationQueries.getById(
+        parent.destinationOperationId,
+      );
+      if (destination?.state !== 'executing') return;
+    } catch (error) {
+      await this.handleError(parent.id, error);
+      return;
+    } finally {
+      release();
+    }
+    await this.recoverDestination(parent, 'refresh');
+  }
+
   private async recoverParent(
     parent: MintSwapOperation,
     observation: ObservationPolicy = 'refresh',
@@ -525,32 +584,17 @@ export class MintSwapOperationService {
     if (parent.state === 'preparing') return this.prepareParent(parent);
     const release = await this.dependencies.sourceOperationLock.acquire(parent.sourceOperationId);
     try {
-      const now = this.now();
-      parent = await this.commit(parent.id, (tx) =>
-        tx.perform(reconcileMintSwap, { id: parent.id, now }),
-      );
+      parent = await this.reconcileLocally(parent.id);
       if (parent.state === 'prepared' || parent.state === 'source_pending') {
         const source = await this.dependencies.sourceQueries.getById(parent.sourceOperationId);
         if (source?.state === 'rolled_back') {
           await this.observeSource(parent, observation);
-          const observedAt = this.now();
-          parent = await this.commit(parent.id, (tx) =>
-            tx.perform(reconcileMintSwap, { id: parent.id, now: observedAt }),
-          );
-        }
-      }
-      if (parent.state === 'source_pending') {
-        // Payment may already have succeeded remotely even when its observation never committed.
-        // Recover the authorized child regardless of current trust; never redispatch payment here.
-        const source = await this.dependencies.sourceQueries.getById(parent.sourceOperationId);
-        if (source?.state === 'executing' || source?.state === 'pending') {
-          const quote = await this.observeSource(parent, observation);
-          if (!quote) return this.defer(parent);
-          const originalsUnspent =
-            source.needsSwap && source.state === 'executing'
-              ? await this.recoverPreSwap(parent, source, quote)
-              : false;
-          await this.applySourceObservation(parent, source, quote, originalsUnspent);
+          parent = await this.reconcileLocally(parent.id);
+        } else if (
+          parent.state === 'source_pending' &&
+          (source?.state === 'executing' || source?.state === 'pending')
+        ) {
+          await this.recoverSource(parent, source, observation);
         }
       }
     } catch (error) {
@@ -565,6 +609,21 @@ export class MintSwapOperationService {
         : parent.retry.attemptCount > 0;
     if (isMintSwapAutomaticState(parent.state) && !alreadyScheduled) return this.defer(parent);
     return parent;
+  }
+
+  /** Authorization survives trust revocation. Observe the payment, never dispatch it again. */
+  private async recoverSource(
+    parent: MintSwapOperation,
+    source: ExecutingMeltOperation | PendingMeltOperation,
+    observation: ObservationPolicy,
+  ): Promise<void> {
+    const quote = await this.observeSource(parent, observation);
+    if (!quote) return;
+    const originalsUnspent =
+      source.needsSwap && source.state === 'executing'
+        ? await this.recoverPreSwap(parent, source, quote)
+        : false;
+    await this.applySourceObservation(parent, source, quote, originalsUnspent);
   }
 
   private async recoverPreSwap(
@@ -690,10 +749,7 @@ export class MintSwapOperationService {
       // The scoped authorization below validates funding and ownership without restoring trust.
       let observedQuote = await this.observeDestination(parent, observation);
       if (!observedQuote) return parent;
-      let now = this.now();
-      parent = await this.commit(parent.id, (tx) =>
-        tx.perform(reconcileMintSwap, { id: parent.id, now }),
-      );
+      parent = await this.reconcileLocally(parent.id);
       if (parent.state === 'completed' || parent.state === 'needs_attention') return parent;
       let newlyAuthorized = false;
       if (parent.state === 'destination_funded') {
@@ -701,7 +757,7 @@ export class MintSwapOperationService {
           parent.destinationMintUrl,
           this.deferPublication(parent.id),
         );
-        now = this.now();
+        const now = this.now();
         const result = await this.commit(parent.id, (tx) =>
           tx.perform(beginMintSwapDestination, { id: parent.id, now }),
         );
@@ -758,13 +814,11 @@ export class MintSwapOperationService {
         });
         if (result.status === 'REJECTED')
           throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-        if (result.status !== 'ISSUED') {
-          const retryAfter = this.retryDeadline(result.retryAfterMs);
-          return retryAfter === undefined ? parent : this.defer(parent, true, retryAfter);
-        }
+        if (result.status !== 'ISSUED')
+          return this.defer(parent, true, this.retryDeadline(result.retryAfterMs));
         proofs = result.proofs;
       }
-      now = this.now();
+      const now = this.now();
       parent = await this.commit(parent.id, (tx) =>
         tx.perform(applyMintSwapDestination, { id: parent.id, operation, proofs, now }),
       );
@@ -840,11 +894,10 @@ export class MintSwapOperationService {
     observation: ObservationPolicy,
   ): Promise<MeltQuote | null> {
     const { mintUrl, method, quoteId } = parent.sourceQuote;
-    if (observation !== 'refresh') {
+    if (observation === 'cached') {
       const quote = await this.dependencies.quoteLifecycle.getMeltQuote(mintUrl, method, quoteId);
-      if (quote?.state === 'PAID' && Array.isArray(quote.change)) return quote;
       // Releasing source inputs requires a fresh check after the payment attempt has settled.
-      if (observation === 'cached' && (!quote || quote.state !== 'UNPAID')) return quote;
+      if (quote?.state !== 'UNPAID') return quote;
     }
     return this.dependencies.quoteLifecycle.refreshMeltQuote(
       mintUrl,
@@ -856,18 +909,8 @@ export class MintSwapOperationService {
 
   private async observeDestination(parent: MintSwapOperation, observation: ObservationPolicy) {
     const { mintUrl, method, quoteId } = parent.destinationQuote;
-    if (observation !== 'refresh') {
-      const quote = await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
-      if (observation === 'cached') return quote;
-      // A fully funded quote is enough to advance a pending destination. An already-authorized
-      // destination still needs startup recovery's fresh accounting after a lost issuance result.
-      if (
-        parent.state === 'destination_funded' &&
-        quote?.amountPaid.greaterThanOrEqual(parent.destinationAmount)
-      )
-        return quote;
-      if (quote?.amountIssued.greaterThanOrEqual(parent.destinationAmount)) return quote;
-    }
+    if (observation === 'cached')
+      return this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
     return this.dependencies.quoteLifecycle.refreshMintQuote(
       mintUrl,
       method,
