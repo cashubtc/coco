@@ -455,16 +455,6 @@ export class QuoteLifecycle {
     this.batchUnavailablePollingMethodsByMint.delete(normalizeMintUrl(mintUrl));
   }
 
-  private recordDefinitiveBatchPollingFailure(
-    mintUrl: string,
-    method: MintMethod,
-    category: MintQuotePollingFailure['category'],
-  ): void {
-    if (DEFINITIVE_BATCH_FAILURE_CATEGORIES.has(category)) {
-      this.markBatchUnavailableForPolling(mintUrl, method);
-    }
-  }
-
   private buildDeps() {
     return {
       proofRepository: this.proofRepository,
@@ -614,10 +604,12 @@ export class QuoteLifecycle {
    * elements are missing, duplicated, extra, malformed, or conflict with canonical
    * quote data. A single selection falls back to the existing single-quote endpoint
    * when NUT-29 is unavailable; multiple selections never fan out implicitly.
+   * Full reconciliation can pin the single endpoint for the rest of a downgraded pass.
    */
   async checkMintQuotesForPolling(
     method: MintMethod,
     identities: readonly QuoteIdentity[],
+    endpoint: 'auto' | 'single' = 'auto',
   ): Promise<MintQuotePollingResult> {
     if (identities.length === 0) {
       return { outcomes: [], responseFailures: [] };
@@ -658,8 +650,10 @@ export class QuoteLifecycle {
     );
     if (!allowed.length) throw new UnknownMintError(`Mint ${mintUrl} is not trusted`);
     const rejected = normalizedIdentities.filter((identity) => !allowed.includes(identity));
-    const result = await this.checkAdmittedMintQuotesForPolling(method, allowed);
+    const result = await this.checkAdmittedMintQuotesForPolling(method, allowed, endpoint);
+    if (!rejected.length) return result;
     return {
+      ...result,
       outcomes: [
         ...result.outcomes,
         ...failedMintQuotePollingResult(
@@ -668,18 +662,19 @@ export class QuoteLifecycle {
           new UnknownMintError(`Mint ${mintUrl} is not trusted`),
         ).outcomes,
       ],
-      responseFailures: result.responseFailures,
     };
   }
 
   private async checkAdmittedMintQuotesForPolling(
     method: MintMethod,
     normalizedIdentities: QuoteIdentity[],
+    endpoint: 'auto' | 'single',
   ): Promise<MintQuotePollingResult> {
     const mintUrl = normalizedIdentities[0]!.mintUrl;
     let useBatch: boolean;
     try {
       useBatch =
+        endpoint === 'auto' &&
         !this.isBatchUnavailableForPolling(mintUrl, method) &&
         (await this.mintService.supportsNut29MintQuoteCheck(mintUrl, method));
     } catch (error) {
@@ -701,15 +696,20 @@ export class QuoteLifecycle {
       );
     }
     if (!useBatch && normalizedIdentities.length > 1) {
-      return failedMintQuotePollingResult(
+      const result = failedMintQuotePollingResult(
         normalizedIdentities,
         'incompatibility',
         new MintQuoteValidationError(
           `Mint ${mintUrl} does not advertise NUT-29 quote checks for ${method}`,
         ),
       );
+      return { ...result, batchDowngraded: true };
     }
 
+    const downgrade = (result: MintQuotePollingResult): MintQuotePollingResult => {
+      this.markBatchUnavailableForPolling(mintUrl, method);
+      return { ...result, batchDowngraded: true };
+    };
     let response: unknown;
     try {
       response = useBatch
@@ -727,18 +727,19 @@ export class QuoteLifecycle {
           ];
     } catch (error) {
       const category = classifyMintQuotePollingFailure(error);
-      if (useBatch) this.recordDefinitiveBatchPollingFailure(mintUrl, method, category);
-      return failedMintQuotePollingResult(normalizedIdentities, category, error);
+      const result = failedMintQuotePollingResult(normalizedIdentities, category, error);
+      return useBatch && DEFINITIVE_BATCH_FAILURE_CATEGORIES.has(category)
+        ? downgrade(result)
+        : result;
     }
     if (!Array.isArray(response)) {
-      if (useBatch) {
-        this.recordDefinitiveBatchPollingFailure(mintUrl, method, 'malformed-response');
-      }
-      return failedMintQuotePollingResult(
+      // The single endpoint response is always wrapped in an array above.
+      const result = failedMintQuotePollingResult(
         normalizedIdentities,
         'malformed-response',
         new MintQuoteValidationError('Mint quote batch check returned a non-array response'),
       );
+      return downgrade(result);
     }
     const snapshots = response;
     const selectedQuoteIds = new Set(normalizedIdentities.map((identity) => identity.quoteId));
@@ -923,10 +924,7 @@ export class QuoteLifecycle {
       return { status: 'failed', identity, failure: failedByQuoteId.get(identity.quoteId)! };
     });
     const result = { outcomes, responseFailures };
-    if (useBatch && hasDefinitiveBatchFailure) {
-      this.markBatchUnavailableForPolling(mintUrl, method);
-    }
-    return result;
+    return useBatch && hasDefinitiveBatchFailure ? downgrade(result) : result;
   }
 
   private async assertAttributableMintQuotePollingSnapshot(

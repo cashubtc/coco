@@ -62,6 +62,8 @@ import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 export interface ClaimMintQuoteOptions {
   autoClaimRemaining?: boolean;
+  /** Limit execution to intents discovered by this reconciliation pass. */
+  pendingOperationIds?: ReadonlySet<string>;
 }
 
 /**
@@ -479,6 +481,7 @@ export class MintOperationService {
     const { quoteLifecycle, mintOperationQueries, mintService, logger } = this.dependencies;
     const quotes = await quoteLifecycle.getPendingMintQuotes();
     const operations = await mintOperationQueries.getByState('pending');
+    const pendingOperationIds = new Set(operations.map((op) => op.id));
     const candidates = new Map<string, { ref: MintQuoteRef; hasPendingOperation: boolean }>();
     const include = ({ mintUrl, method, quoteId }: MintQuoteRef, hasPendingOperation: boolean) => {
       const ref = { mintUrl: normalizeMintUrl(mintUrl), method, quoteId };
@@ -522,7 +525,10 @@ export class MintOperationService {
 
     for (const { mintUrl, method, quoteId } of toAdvance) {
       try {
-        await this.claimMintQuote(mintUrl, method, quoteId, { autoClaimRemaining: false });
+        await this.claimMintQuote(mintUrl, method, quoteId, {
+          autoClaimRemaining: false,
+          pendingOperationIds,
+        });
       } catch (error) {
         logger?.warn('Pending Mint Operation advancement deferred', {
           mintUrl,
@@ -541,11 +547,12 @@ export class MintOperationService {
   ): Promise<void> {
     const { quoteLifecycle, logger } = this.dependencies;
     let limit = Math.max(1, await quoteLifecycle.getMintQuotePollingLimit(mintUrl, method));
+    let endpoint: 'auto' | 'single' = 'auto';
     let offset = 0;
     while (offset < identities.length) {
       const chunk = identities.slice(offset, offset + limit);
       offset += chunk.length;
-      const result = await quoteLifecycle.checkMintQuotesForPolling(method, chunk);
+      const result = await quoteLifecycle.checkMintQuotesForPolling(method, chunk, endpoint);
       const failed = result.outcomes.filter((outcome) => outcome.status === 'failed');
       for (const { failure } of failed) {
         switch (failure.category) {
@@ -556,14 +563,9 @@ export class MintOperationService {
             throw failure.error;
         }
       }
-      if (!failed.length && !result.responseFailures.length) continue;
-
-      // Only QuoteLifecycle knows whether validation rejected the batch or just one local
-      // write. On downgrade, retry unresolved members once and finish this group singly.
-      if (
-        chunk.length > 1 &&
-        (await quoteLifecycle.getMintQuotePollingLimit(mintUrl, method)) <= 1
-      ) {
+      // NUT-29 can be used even for one quote. Retry only unresolved batch members once.
+      if (result.batchDowngraded && endpoint === 'auto') {
+        endpoint = 'single';
         limit = 1;
         identities = [...failed.map(({ identity }) => identity), ...identities.slice(offset)];
         offset = 0;
@@ -750,14 +752,18 @@ export class MintOperationService {
       }
       const facts = await this.readClaimFacts({ mintUrl, method, quoteId });
       const siblings = facts.standaloneOperations;
+      // Check accounting and reservations against every sibling, even those added during polling.
+      const pending = siblings.filter(
+        (op): op is PendingMintOperation =>
+          op.state === 'pending' &&
+          (!options.pendingOperationIds || options.pendingOperationIds.has(op.id)),
+      );
       const assessment = assessMintQuoteClaim(quote, facts);
       const claimable = assessment.claimAmount ?? Amount.zero();
       if (assessment.status === 'complete') {
         const completed: MintOperation[] = [];
-        for (const operation of siblings) {
-          if (operation.state === 'pending') {
-            completed.push(await this.executeReadyOperation(operation.id));
-          }
+        for (const operation of pending) {
+          completed.push(await this.executeReadyOperation(operation.id));
         }
         return completed;
       }
@@ -773,17 +779,13 @@ export class MintOperationService {
       const selected: PendingMintOperation[] = [];
       const autoClaimRemaining = options.autoClaimRemaining ?? true;
 
-      for (const operation of siblings) {
-        if (operation.state !== 'pending') {
-          continue;
-        }
-
+      for (const operation of pending) {
         const nextAmount = selectedAmount.add(operation.amount);
         if (nextAmount.greaterThan(claimable)) {
           break;
         }
 
-        selected.push(operation as PendingMintOperation);
+        selected.push(operation);
         selectedAmount = nextAmount;
       }
 

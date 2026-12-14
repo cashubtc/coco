@@ -180,6 +180,62 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     expect((await h.coco.ops.mint.execute(await prepare('unowned'))).state).toBe('finalized');
   });
 
+  it('retries a rejected singleton batch once and never retries a failed single check', async () => {
+    const remote = await fixed('single');
+    const op = await prepare('single');
+    remote.amountPaid = 8;
+    const serve = globalThis.fetch;
+    const attempts: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      attempts.push(path);
+      if (path === check || path.endsWith('/missing')) {
+        return Response.json({ error: 'unavailable' }, { status: 404 });
+      }
+      return serve(input, init);
+    }) as typeof fetch;
+    await reconcile();
+    expect(attempts).toEqual([check, '/v1/mint/quote/bolt11/single', '/v1/mint/bolt11']);
+    expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
+    await fixed('missing');
+    attempts.length = 0;
+    await reconcile();
+    expect(attempts).toEqual(['/v1/mint/quote/bolt11/single', '/v1/mint/quote/bolt11/missing']);
+  });
+
+  it('only advances intents discovered before polling a reusable quote', async () => {
+    const remote = await h.quote({
+      quote: 'offer',
+      method: 'bolt12',
+      amountPaid: 0,
+      pubkey: ownedKey.publicKeyHex,
+    });
+    const quote = { mintUrl, method: 'bolt12' as const, quoteId: 'offer' };
+    const first = await h.coco.ops.mint.prepare({ quote, amount: 2 });
+    const serve = globalThis.fetch;
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    globalThis.fetch = (async (input, init) => {
+      if (new URL(String(input)).pathname === '/v1/mint/quote/bolt12/check') {
+        started.resolve();
+        await resume.promise;
+      }
+      return serve(input, init);
+    }) as typeof fetch;
+
+    const pass = reconcile();
+    await started.promise;
+    remote.amountPaid = 8;
+    const late = await h.coco.ops.mint.prepare({ quote, amount: 3 }).finally(resume.resolve);
+    await pass;
+    expect((await h.coco.ops.mint.get(first.id))?.state).toBe('finalized');
+    expect((await h.coco.ops.mint.get(late.id))?.state).toBe('pending');
+    expect(remote.amountIssued).toBe(2);
+    await reconcile();
+    expect((await h.coco.ops.mint.get(late.id))?.state).toBe('finalized');
+    expect(remote.amountIssued).toBe(5);
+  });
+
   it('leaves automatic claiming of an unowned payment to the enabled processor', async () => {
     await h.dispose();
     h = await createBatchMintHarness({
