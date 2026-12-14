@@ -309,7 +309,7 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
     },
     '/events': {
       capability: 'wallet:read',
-      GET: requireRunning(runtime, async (req, state: RunningCocoSession) => {
+      GET: requireRunning(runtime, async (req, state, stopping) => {
         const KEEP_ALIVE_INTERVAL = 5000; // 5 seconds (prevent 8-10s idle timeout)
 
         const stream = new ReadableStream({
@@ -330,12 +330,14 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
               controller.enqueue(new TextEncoder().encode(': ping\n\n'));
             }, KEEP_ALIVE_INTERVAL);
 
-            // Cleanup on client disconnect
-            req.signal.addEventListener('abort', () => {
+            const close = () => {
               clearInterval(keepAliveInterval);
               unsubscribe();
               controller.close();
-            });
+            };
+            const signal = AbortSignal.any([req.signal, stopping]);
+            if (signal.aborted) close();
+            else signal.addEventListener('abort', close, { once: true });
           },
         });
 
@@ -370,13 +372,11 @@ function spendingConditionError(
 
 function requireRunning(
   runtime: CocodRuntime,
-  handler: (req: Request, session: RunningCocoSession) => Promise<Response>,
+  handler: (req: Request, session: RunningCocoSession, stopping: AbortSignal) => Promise<Response>,
 ): RouteHandler {
   return async (req: Request) => {
-    const session = runtime.getRunningSession();
-    if (session) {
-      return handler(req, session);
-    }
+    const response = runtime.runWithSession((session, stopping) => handler(req, session, stopping));
+    if (response) return response;
 
     const status = runtime.getStatus();
     if (!status.wallet) {

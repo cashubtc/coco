@@ -455,7 +455,9 @@ Proposed behavior:
 - Calling stop while the session is `stopping` returns `202 Accepted` with status.
 - Calling stop while the session is `starting` requests cancellation; cocod MUST finish cleaning up
   before reporting `stopped`.
-- New Wallet-dependent requests MUST be rejected once stopping begins.
+- New Wallet-dependent requests MUST be rejected once stopping begins. Cocod closes event streams
+  and waits for admitted Wallet commands before disposing the Manager. A disconnected client
+  does not cancel an admitted command. This work counts against the shutdown deadline.
 - Successful disposal results in a stopped session. Wallet Seed Access becomes locked when a
   passphrase is configured and remains available otherwise.
 - Explicit stop remains in effect until another session-start request or process restart. Cocod
