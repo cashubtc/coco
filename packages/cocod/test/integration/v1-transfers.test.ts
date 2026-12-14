@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { PaymentRequest, PaymentRequestTransportType } from '@cashu/cashu-ts';
-import { Amount, type SendOperation } from '@cashu/coco-core';
+import { Amount } from '@cashu/coco-core';
 import { startFakeMint } from '../helpers/fake-mint.js';
 import {
   startWalletHarness,
   cleanupWalletHarnesses,
   addWalletCleanup,
   errorOf,
+  rolledBackSend,
 } from '../helpers/v1-wallet.js';
 
 afterEach(cleanupWalletHarnesses);
@@ -15,25 +16,6 @@ afterEach(cleanupWalletHarnesses);
 // generated once with the workspace @cashu/cashu-ts.
 const CREQB_P2PK_FIXTURE =
   'CREQB1QYQQ2UN9WYKNZQSQPQQQQQQQQQQQQ9GRQQQSQPQQQYQQ2QQCDP68GURN8GHJ7MTFDE6ZUETCV9KHQMR99E3K7MGXQQX8GETNWSS8QCTED4JKUAQ8QQ0QZQQPQYPQQ9MGW368QUE69UHK27RPD4CXCEFWVDHK6TMSV9USSQZFQYQQZQQZQPPRQVNP89SKXCE3V56RSCEJX4JK2ETZ8YERSWTZX5CRXVTRVV6NWERP89NX2DEJVCEKVEFJ8QMRZEPJXC6XYERRXQMNGV3S893RZVPHVFSNYU24ZDV';
-
-function rolledBackSend(mintUrl: string): SendOperation {
-  return {
-    id: 'send-rolled-back',
-    state: 'rolled_back',
-    mintUrl,
-    amount: Amount.from(5),
-    unit: 'sat',
-    method: 'default',
-    methodData: {},
-    createdAt: 1_000,
-    updatedAt: 2_000,
-    needsSwap: false,
-    fee: Amount.from(0),
-    inputAmount: Amount.from(5),
-    inputProofSecrets: [],
-    token: { mint: mintUrl, unit: 'sat', proofs: [] },
-  };
-}
 
 describe('v1 transfers over a real Coco Session and SQLite', () => {
   test('report lifecycle admission failures for each transfer family before accessing core', async () => {

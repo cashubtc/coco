@@ -1,3 +1,4 @@
+import { createV1Client, requestBolt11Receive, watchHistory } from '../../src/cli-shared.js';
 import { afterEach, expect, test } from 'bun:test';
 import {
   resourceEventSchema,
@@ -147,4 +148,46 @@ test('a disconnect during a credential check cannot reopen the stream', async ()
   expect((await reader.read()).done).toBe(true);
   verified.resolve(true);
   expect((await reader.read()).done).toBe(true);
+});
+
+test('CLI history watch refetches committed entries and terminates after the real Coco Session stops', async () => {
+  const harness = await startWalletHarness();
+  const client = createV1Client({ url: harness.url, credentialFile: harness.clientCredentialFile });
+  await client.registerMint({ mintUrl: harness.mint.url, trusted: true });
+  const firstEntry = Promise.withResolvers<unknown>();
+  const seen: string[] = [];
+  const watching = watchHistory(client, [], {
+    limit: 5,
+    onEntry: (entry) => {
+      seen.push(entry.id);
+      firstEntry.resolve(entry);
+    },
+    reconnectDelayMs: 0,
+  });
+  // Attach the rejection handler immediately so a terminal error is always owned by the test.
+  const stopped = watching.catch((error: unknown) => error);
+  expect(await requestBolt11Receive(client, { amount: '5', mintUrl: harness.mint.url })).toBe(
+    'lnbc5fake',
+  );
+  expect(await firstEntry.promise).toMatchObject({
+    type: 'mint',
+    amount: '5',
+    unit: 'sat',
+    state: 'pending',
+  });
+  await client.stopSession();
+  await harness.runtime.stopSession();
+  expect(await stopped).toMatchObject({ status: 503, code: 'session_stopped' });
+  expect(new Set(seen).size).toBe(1);
+  expect(seen).toHaveLength(1);
+  // A new watcher fails without delivering any callback after shutdown.
+  await expect(
+    watchHistory(client, [], {
+      limit: 5,
+      onEntry: () => {
+        throw new Error('late history callback');
+      },
+      reconnectDelayMs: 0,
+    }),
+  ).rejects.toMatchObject({ code: 'session_stopped' });
 });

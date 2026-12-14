@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initializeCoco, type Manager } from '@cashu/coco-core';
+import { Amount, type SendOperation, initializeCoco, type Manager } from '@cashu/coco-core';
 import { SqliteRepositories } from '@cashu/coco-sqlite-bun';
 
 import {
@@ -34,6 +34,7 @@ export async function cleanupWalletHarnesses() {
 }
 
 export interface WalletHarness {
+  home: string;
   manager: Manager;
   database: Database;
   repositories: SqliteRepositories;
@@ -126,10 +127,11 @@ export async function startWalletHarness(
   await runtime.initializeWallet({ mintUrl: mint.url, passphrase: options.passphrase });
   await runtime.startSession({ passphrase: options.passphrase }).completion;
 
+  const credentialDirectory = join(directory, '.cocod', 'credentials');
   const paths = {
-    credentialDirectory: join(directory, 'credentials'),
-    verifierFile: join(directory, 'credentials', 'current', 'verifier.json'),
-    clientCredentialFile: join(directory, 'credentials', 'current', 'client'),
+    credentialDirectory,
+    verifierFile: join(credentialDirectory, 'current', 'verifier.json'),
+    clientCredentialFile: join(credentialDirectory, 'current', 'client'),
   };
   const credentials = await AdministrativeCredential.loadOrBootstrap(paths);
   const adminCredential = await loadClientCredential(paths.clientCredentialFile);
@@ -157,6 +159,7 @@ export async function startWalletHarness(
   }
 
   return {
+    home: directory,
     runtime,
     get manager() {
       const session = runtime.getRunningSession();
@@ -197,4 +200,23 @@ export async function startWalletHarness(
 
 export async function errorOf(response: Response) {
   return ((await response.json()) as { error: Record<string, unknown> }).error;
+}
+
+export function rolledBackSend(mintUrl: string): SendOperation {
+  return {
+    id: 'send-rolled-back',
+    state: 'rolled_back',
+    mintUrl,
+    amount: Amount.from(5),
+    unit: 'sat',
+    method: 'default',
+    methodData: {},
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    needsSwap: false,
+    fee: Amount.from(0),
+    inputAmount: Amount.from(5),
+    inputProofSecrets: [],
+    token: { mint: mintUrl, unit: 'sat', proofs: [] },
+  };
 }

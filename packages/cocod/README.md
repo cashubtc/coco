@@ -78,6 +78,14 @@ cocod send bolt11 "lnbc..."
 cocod mints add https://mint.example.com/Bitcoin
 cocod mints list
 
+# Find, inspect or cancel an Operation after a lost response
+cocod operations prepared melt
+cocod operations show melt <operation-id>
+cocod operations cancel melt <operation-id>
+
+# Retrieve the existing token privately if a Send result was lost
+cocod operations result send <operation-id>
+
 # History
 cocod history --limit 10
 cocod history --watch
@@ -201,6 +209,10 @@ The CDK fakewallet returns an empty BOLT11 preimage, so that case returns
 The same runner tests authenticated Send, Receive, in-band Payment Requests, receiver fees,
 cancellation, reclaim and token permissions. To exercise transfers with a zero-fee USD Mint,
 run `bun run test:integration cocod --custom-unit usd`. The sat Mint charges 100 ppk.
+
+The sat run also exercises the CLI with lost preparation and execution responses, explicit
+token recovery, invoice payment and restricted credentials. The Payment Request flow runs
+on both units.
 
 ## Docs
 

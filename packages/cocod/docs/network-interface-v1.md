@@ -255,9 +255,9 @@ NOT expose the shared administrative credential to browser storage or browser ap
 ## Legacy command compatibility
 
 The existing unversioned command routes move from the Unix socket to the same TCP listener as
-`/v1`. They retain their current request and response shapes temporarily so the CLI's balance,
-send, receive, mint, history, NPC, and X-Cashu commands remain usable while their v1 resources are
-specified.
+`/v1`. They retain their current request and response shapes temporarily for existing clients.
+The CLI now uses v1 Wallet resources for balance, send, receive, mint, history, and X-Cashu
+commands. NPC commands continue to use their existing unversioned routes.
 
 Every unversioned route except the minimal health check requires the same administrative Client
 Credential. Cocod does not run a Unix listener or a second compatibility transport. Later interface
@@ -333,6 +333,14 @@ history and balance before taking further action.
 is the default. The separate `/{quoteId}?mintUrl=…` route accepts Mint-assigned IDs, including
 the literal ID `pending`.
 
+The CLI makes separate prepare and execute requests. After a lost prepare response, use
+`cocod operations prepared <type>` to find the ID. After an execution failure the CLI reads the
+Operation and reports its state. It never retries execution automatically. Use
+`cocod operations show` to inspect it and `cocod operations cancel` to cancel prepared work.
+The separate administrative command `cocod operations result` retrieves a Send token or available
+Melt receipt. `receive bolt11` creates a Quote and prepares a pending Mint Operation for automatic
+redemption.
+
 ### Lifecycle failures
 
 | Condition                                                | Status | Code                             |
@@ -389,7 +397,15 @@ releases all subscriptions without waiting for a keep-alive. Its application que
 bounded to 256 chunks, including comments; if another chunk arrives while full, it closes and
 releases subscriptions. Already queued chunks may still drain. Clients reconnect and refetch after
 any disconnect. The stream does not publish lifecycle status; use `GET /v1/status` to observe
-session start or shutdown completion. Legacy `/events` and CLI behavior remain available unchanged.
+session start or shutdown completion. Legacy `/events` remains available during migration.
+
+`cocod history --watch` uses `/v1/events`. After each connection opens, it refetches the newest
+history page and refetches entries by ID. Repeated notifications for a queued ID share a read.
+The client pauses consumption at 256 queued IDs. It suppresses unchanged documents for 256
+recent IDs, so older entries may appear again. New optional response fields and unknown event
+families are ignored. The watch reconnects after transport or retryable resource failures and
+exits on a non-retryable error such as a stopped Coco Session. The reconnect page is bounded by
+`--limit`. Use paginated history to check beyond that page.
 
 ## Interface description
 
