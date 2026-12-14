@@ -26,5 +26,8 @@
     "commander": "^14.0.2",
     "nostr-tools": "^2.22.1",
     "zod": "4.3.5"
+  },
+  "devDependencies": {
+    "@cashu/cashu-ts": "5.0.0-rc.13"
   }
 }

@@ -26,6 +26,14 @@ export class CocoSessionStartupError extends Error {
   }
 }
 
+/** The configured Mint is trusted on first registration. Trust changes belong to the Wallet. */
+export async function registerConfiguredMint(manager: Manager, mintUrl: string): Promise<void> {
+  const known = await manager.mint.getAllMints();
+  if (!known.some((mint) => mint.mintUrl === mintUrl)) {
+    await manager.mint.addMint(mintUrl, { trusted: true });
+  }
+}
+
 /** Storage belongs to the runtime. Already-started proof checks can outlive a Session (ADR-0014). */
 export function createSessionInitializer(logger?: Logger) {
   let repo: SqliteRepositories | undefined;
@@ -61,12 +69,12 @@ async function initializeWallet(
     plugins: [npcPlugin],
   });
   try {
+    await registerConfiguredMint(coco, config.mintUrl);
     const npcAccount = await npcPlugin.addAccount({
       id: 'default',
       signer,
       useWebsocket: true,
     });
-    await coco.mint.addMint(config.mintUrl, { trusted: true });
 
     return { manager: coco, mintUrl: config.mintUrl, npcAccount };
   } catch (error) {

@@ -10,6 +10,9 @@ import {
 } from './contract.js';
 import { generateV1OpenApiDocument } from './openapi.js';
 import { openApiDocumentSchema } from './resource-schemas.js';
+import { balanceRoutes } from './resources/balances.js';
+import { historyRoutes } from './resources/history.js';
+import { mintRoutes } from './resources/mints.js';
 import type { ResourceRoute } from './resources/shared.js';
 import {
   healthSchema,
@@ -38,6 +41,7 @@ import {
 
 export * from './contract.js';
 export * from './resource-schemas.js';
+export type { PageDocument } from './schema-nodes.js';
 export { buildV1FallbackHandler, buildV1Routes } from './runner.js';
 export * from './schema.js';
 export { generateV1OpenApiDocument, type V1OpenApiDocument } from './openapi.js';
@@ -135,7 +139,11 @@ const OPENAPI_ROUTE = {
 } as const satisfies V1RouteMetadata;
 
 /** Only Wallet routes require a running Coco Session. */
-const RESOURCE_ROUTES: readonly ResourceRoute[] = [];
+const RESOURCE_ROUTES: readonly ResourceRoute[] = [
+  ...balanceRoutes,
+  ...mintRoutes,
+  ...historyRoutes,
+];
 
 /** Returns all v1 route metadata without constructing a runtime or executable handlers. */
 export function createV1RouteMetadata(): Array<V1RouteMetadata> {

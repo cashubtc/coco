@@ -271,6 +271,329 @@
           }
         }
       }
+    },
+    "/v1/balances": {
+      "get": {
+        "operationId": "getBalances",
+        "summary": "Spendable, reserved, and total balances by Mint and unit",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "mintUrl",
+            "in": "query",
+            "required": false,
+            "description": "Restrict balances to these Known Mints.",
+            "schema": {
+              "type": "array",
+              "items": { "type": "string", "format": "uri", "pattern": "^https?://" }
+            },
+            "style": "form",
+            "explode": true
+          },
+          {
+            "name": "unit",
+            "in": "query",
+            "required": false,
+            "description": "Restrict balances to these units.",
+            "schema": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "style": "form",
+            "explode": true
+          },
+          {
+            "name": "trustedOnly",
+            "in": "query",
+            "required": false,
+            "description": "Restrict balances to trusted Known Mints.",
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Balances" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mints": {
+      "get": {
+        "operationId": "getMints",
+        "summary": "List Known Mints",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "trustedOnly",
+            "in": "query",
+            "required": false,
+            "description": "List only trusted Known Mints.",
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KnownMints" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postMints",
+        "summary": "Register a Known Mint, optionally setting its trust",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
+            "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RegisterMintRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KnownMint" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mints/trust": {
+      "post": {
+        "operationId": "postMintsTrust",
+        "summary": "Trust a Known Mint",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
+            "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/MintTrustRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KnownMint" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mints/untrust": {
+      "post": {
+        "operationId": "postMintsUntrust",
+        "summary": "Stop trusting a Known Mint",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Identical requests join pending work and replay successful results for 300 seconds after completion within this process. At capacity, new keys receive 503. Reconcile before retrying after expiry or restart.",
+            "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/MintTrustRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KnownMint" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mints/info": {
+      "get": {
+        "operationId": "getMintsInfo",
+        "summary": "Mint information of a Known Mint",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "mintUrl",
+            "in": "query",
+            "required": true,
+            "description": "Known Mint URL.",
+            "schema": { "type": "string", "format": "uri", "pattern": "^https?://" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MintInformation" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/mints/payment-method-capabilities": {
+      "get": {
+        "operationId": "getMintsPaymentMethodCapabilities",
+        "summary": "Enabled NUT-04 and NUT-05 methods and units of a Known Mint",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "mintUrl",
+            "in": "query",
+            "required": true,
+            "description": "Known Mint URL.",
+            "schema": { "type": "string", "format": "uri", "pattern": "^https?://" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentMethodCapabilities" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history": {
+      "get": {
+        "operationId": "getHistory",
+        "summary": "List Wallet history, newest first",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "default": 0 }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HistoryPage" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history/{historyEntryId}": {
+      "get": {
+        "operationId": "getHistoryHistoryEntryId",
+        "summary": "Read a Wallet history entry",
+        "security": [{ "clientCredential": [] }],
+        "x-cocod-capability": "wallet:read",
+        "parameters": [
+          {
+            "name": "historyEntryId",
+            "in": "path",
+            "required": true,
+            "description": "History entry ID such as `send:{operationId}` or `legacy:{legacyHistoryId}`.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 512 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/History" } }
+            }
+          },
+          "default": {
+            "description": "Error document; `error.code` is stable interface data.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -671,6 +994,251 @@
           }
         },
         "required": ["openapi", "info", "paths", "components"]
+      },
+      "Balances": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "mintUrl": {
+                  "type": "string",
+                  "maxLength": 2048,
+                  "pattern": "^https?:\\/\\/",
+                  "format": "uri"
+                },
+                "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+                "spendable": { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+                "reserved": { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+                "total": { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" }
+              },
+              "required": ["mintUrl", "unit", "spendable", "reserved", "total"]
+            }
+          }
+        },
+        "required": ["items"]
+      },
+      "KnownMints": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "mintUrl": {
+                  "type": "string",
+                  "maxLength": 2048,
+                  "pattern": "^https?:\\/\\/",
+                  "format": "uri"
+                },
+                "name": { "type": "string" },
+                "trusted": { "type": "boolean" },
+                "createdAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                  "format": "date-time"
+                },
+                "updatedAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                  "format": "date-time"
+                }
+              },
+              "required": ["mintUrl", "name", "trusted", "createdAt", "updatedAt"]
+            }
+          }
+        },
+        "required": ["items"]
+      },
+      "RegisterMintRequest": {
+        "type": "object",
+        "properties": {
+          "mintUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/",
+            "format": "uri"
+          },
+          "trusted": { "type": "boolean" }
+        },
+        "required": ["mintUrl"],
+        "additionalProperties": false
+      },
+      "KnownMint": {
+        "type": "object",
+        "properties": {
+          "mintUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/",
+            "format": "uri"
+          },
+          "name": { "type": "string" },
+          "trusted": { "type": "boolean" },
+          "createdAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "format": "date-time"
+          }
+        },
+        "required": ["mintUrl", "name", "trusted", "createdAt", "updatedAt"]
+      },
+      "MintTrustRequest": {
+        "type": "object",
+        "properties": {
+          "mintUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/",
+            "format": "uri"
+          }
+        },
+        "required": ["mintUrl"],
+        "additionalProperties": false
+      },
+      "MintInformation": {
+        "type": "object",
+        "properties": {
+          "mintUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/",
+            "format": "uri"
+          },
+          "info": {
+            "type": "object",
+            "propertyNames": { "type": "string" },
+            "additionalProperties": {}
+          }
+        },
+        "required": ["mintUrl", "info"]
+      },
+      "PaymentMethodCapabilities": {
+        "type": "object",
+        "properties": {
+          "mintUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https?:\\/\\/",
+            "format": "uri"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "operation": { "type": "string", "enum": ["mint", "melt"] },
+                "nut": { "type": "number", "enum": [4, 5] },
+                "method": { "type": "string" },
+                "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+                "minAmount": {
+                  "anyOf": [
+                    { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+                    { "type": "null" }
+                  ]
+                },
+                "maxAmount": {
+                  "anyOf": [
+                    { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+                    { "type": "null" }
+                  ]
+                },
+                "options": {}
+              },
+              "required": ["operation", "nut", "method", "unit"]
+            }
+          }
+        },
+        "required": ["mintUrl", "items"]
+      },
+      "HistoryPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "type": { "type": "string", "enum": ["mint", "melt", "send", "receive"] },
+                "source": { "type": "string", "enum": ["operation", "legacy"] },
+                "operationId": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "quoteId": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "state": { "type": "string" },
+                "mintUrl": { "type": "string" },
+                "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+                "amount": { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+                "createdAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                  "format": "date-time"
+                },
+                "updatedAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "id",
+                "type",
+                "source",
+                "state",
+                "mintUrl",
+                "unit",
+                "amount",
+                "createdAt",
+                "updatedAt"
+              ]
+            }
+          },
+          "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "limit": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991 }
+        },
+        "required": ["items", "offset", "limit"]
+      },
+      "History": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "type": { "type": "string", "enum": ["mint", "melt", "send", "receive"] },
+          "source": { "type": "string", "enum": ["operation", "legacy"] },
+          "operationId": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "quoteId": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "state": { "type": "string" },
+          "mintUrl": { "type": "string" },
+          "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "amount": { "type": "string", "maxLength": 20, "pattern": "^(0|[1-9][0-9]*)$" },
+          "createdAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "source",
+          "state",
+          "mintUrl",
+          "unit",
+          "amount",
+          "createdAt",
+          "updatedAt"
+        ]
       }
     },
     "securitySchemes": { "clientCredential": { "type": "http", "scheme": "bearer" } }

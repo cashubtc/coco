@@ -1,0 +1,13 @@
+--- a/src/accounts/NPCAccountRuntime.ts
++++ b/src/accounts/NPCAccountRuntime.ts
+@@ -472,6 +472,8 @@
+         try {
+-          await ctx.mint.addMint(mintUrl, { trusted: true });
++          if (!(await ctx.mint.isTrustedMint(mintUrl))) {
++            throw new Error("NPC requires a trusted Mint");
++          }
+         } catch (err) {
+           this.logger?.error?.(
+-            formatLogMessage("Failed to add trusted mint for quotes", {
++            formatLogMessage("Cannot sync quotes for this Mint", {
+               err: String(err),

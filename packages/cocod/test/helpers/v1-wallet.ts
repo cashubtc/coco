@@ -1,0 +1,178 @@
+import { afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { initializeCoco, type Manager } from '@cashu/coco-core';
+import { SqliteRepositories } from '@cashu/coco-sqlite-bun';
+
+import { AdministrativeCredential, loadClientCredential } from '../../src/credentials.js';
+import { buildRoutes, createRouteHandlers } from '../../src/routes.js';
+import { CocodRuntime } from '../../src/runtime.js';
+import { registerConfiguredMint } from '../../src/utils/wallet.js';
+import { mnemonicToSeedSync } from '@scure/bip39';
+import { NPCPlugin } from 'coco-cashu-plugin-npc';
+import { privateKeyFromSeedWords } from 'nostr-tools/nip06';
+import { finalizeEvent, type EventTemplate } from 'nostr-tools';
+import {
+  buildV1FallbackHandler,
+  buildV1Routes,
+  createV1RouteDefinitions,
+} from '../../src/v1/http.js';
+import { startFakeMint, type FakeMint } from './fake-mint.js';
+import { startTcpTestServer } from './tcp.js';
+
+export const UNREACHABLE_MINT = 'http://127.0.0.1:1';
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+export interface WalletHarness {
+  manager: Manager;
+  database: Database;
+  repositories: SqliteRepositories;
+  mint: FakeMint;
+  runtime: CocodRuntime;
+  call(
+    method: 'GET' | 'POST',
+    path: string,
+    options?: { body?: unknown; headers?: Record<string, string>; credential?: string },
+  ): Promise<Response>;
+  readOnlyCredential(): Promise<string>;
+  clientCredentialFile: string;
+  url: string;
+  adminCredential: string;
+}
+
+export function addWalletCleanup(cleanup: () => Promise<void>) {
+  cleanups.push(cleanup);
+}
+
+/** Default to explicit commands for deterministic protocol tests. Use daemon defaults for recovery. */
+export async function startWalletHarness(
+  options: {
+    mintUrl?: string;
+    registerMint?: boolean;
+    background?: boolean;
+    passphrase?: string;
+    npcBaseUrl?: string;
+  } = {},
+): Promise<WalletHarness> {
+  const directory = await mkdtemp(join(tmpdir(), 'cocod-v1-wallet-'));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  const mint: FakeMint = options.mintUrl
+    ? { url: options.mintUrl, requests: [], stop: async () => {} }
+    : startFakeMint();
+  cleanups.push(() => mint.stop());
+
+  let database: Database;
+  let repositories: SqliteRepositories;
+  const runtime = await CocodRuntime.load({
+    configFile: join(directory, 'config.json'),
+    saltFile: join(directory, 'salt'),
+    initializeSession: async (config) => {
+      database?.close();
+      database = new Database(join(directory, 'wallet.sqlite'));
+      repositories = new SqliteRepositories({ database });
+      const seed = mnemonicToSeedSync(config.mnemonic);
+      const npc = new NPCPlugin({ defaultBaseUrl: options.npcBaseUrl ?? UNREACHABLE_MINT });
+      const manager = await initializeCoco({
+        repo: repositories,
+        seedGetter: async () => seed,
+        plugins: [npc],
+        ...(options.background
+          ? {}
+          : {
+              requestRateLimit: { disabled: true },
+              watchers: {
+                mintOperationWatcher: { disabled: true },
+                proofStateWatcher: { disabled: true },
+                meltQuoteWatcher: { disabled: true },
+              },
+              processors: {
+                mintOperationProcessor: { disabled: true },
+                meltSettlementProcessor: { disabled: true },
+                mintSwapOperationProcessor: { disabled: true },
+              },
+            }),
+      });
+      try {
+        if (options.registerMint) await registerConfiguredMint(manager, config.mintUrl);
+        const sk = privateKeyFromSeedWords(config.mnemonic);
+        const npcAccount = await npc.addAccount({
+          id: 'default',
+          signer: async (event: EventTemplate) => finalizeEvent(event, sk),
+          useWebsocket: false,
+          autoStart: false,
+        });
+        return { manager, mintUrl: config.mintUrl, npcAccount };
+      } catch (error) {
+        await manager.dispose();
+        throw error;
+      }
+    },
+  });
+  cleanups.push(async () => database?.close());
+  cleanups.push(() => runtime.dispose());
+  await runtime.initializeWallet({ mintUrl: mint.url, passphrase: options.passphrase });
+  await runtime.startSession({ passphrase: options.passphrase }).completion;
+
+  const paths = {
+    credentialDirectory: join(directory, 'credentials'),
+    verifierFile: join(directory, 'credentials', 'current', 'verifier.json'),
+    clientCredentialFile: join(directory, 'credentials', 'current', 'client'),
+  };
+  const credentials = await AdministrativeCredential.loadOrBootstrap(paths);
+  const adminCredential = await loadClientCredential(paths.clientCredentialFile);
+  const shutdown = { request: () => Promise.reject(new Error('unexpected')) };
+  const server = startTcpTestServer({
+    routes: {
+      ...buildRoutes(createRouteHandlers(runtime), runtime, credentials),
+      ...buildV1Routes(createV1RouteDefinitions(runtime, '0.0.17', shutdown), credentials),
+    },
+    fetch: buildV1FallbackHandler(credentials, async () => new Response('legacy', { status: 404 })),
+  });
+  cleanups.push(() => server.stop(true));
+  const url = server.url.toString().replace(/\/$/, '');
+
+  return {
+    runtime,
+    get manager() {
+      const session = runtime.getRunningSession();
+      if (!session) throw new Error('Expected a running Coco Session');
+      return session.manager;
+    },
+    get database() {
+      return database;
+    },
+    get repositories() {
+      return repositories;
+    },
+    mint,
+    url,
+    adminCredential,
+    clientCredentialFile: paths.clientCredentialFile,
+    call: (method, path, callOptions = {}) =>
+      fetch(`${url}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${callOptions.credential ?? adminCredential}`,
+          ...(callOptions.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...callOptions.headers,
+        },
+        ...(callOptions.body !== undefined ? { body: JSON.stringify(callOptions.body) } : {}),
+      }),
+    // Narrows the stored verifier to `wallet:read`; authorization re-reads it on every request.
+    readOnlyCredential: async () => {
+      const state = JSON.parse(await readFile(paths.verifierFile, 'utf8')) as {
+        capabilities: string[];
+      };
+      state.capabilities = ['wallet:read'];
+      await writeFile(paths.verifierFile, JSON.stringify(state), { mode: 0o600 });
+      return adminCredential;
+    },
+  };
+}
