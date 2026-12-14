@@ -143,8 +143,7 @@ before completing.
 Quote and metadata updates committed by a parent command are also published after its locks are
 released, so listeners can await a refresh of that parent.
 Hints can be lost, duplicated by application delivery, or arrive out of order; reload and retain
-the newest revision. Waiters keep polling even without events. Lifecycle requests should be made
-outside awaited operation or lifecycle event listeners, so a listener does not await shutdown of its own work.
+the newest revision. Waiters keep polling even without events.
 
 Use one effect-driving Coco Session per Wallet store. Manager shares child locks with ordinary
 Mint/Melt services; Core does not enforce a universal cross-process singleton. Reuse host session
@@ -425,6 +424,11 @@ Trust changes, including `addMint()` with a different `trusted` value for a Know
 before Coco refreshes stale metadata. If that refresh fails, the trust change still succeeds and
 publishes the stored metadata; only a mint with no stored metadata propagates the refresh failure.
 
+Before publishing `mint:untrusted`, Coco closes that mint's subscriptions and discards collected
+automatic claims for it. Enabled watchers finish local setup for the exact quotes still authorized
+for Mint Swap recovery. Setup failures are logged and the command does not wait for remote
+acknowledgement. Recovery leaves the mint untrusted.
+
 ### WalletApi
 
 - `receive(token: Token | string): Promise<void>`
@@ -435,6 +439,7 @@ publishes the stored metadata; only a mint with no stored metadata propagates th
 - `balances.totalByUnit(scope?: { mintUrls?: string[]; units?: string[]; trustedOnly?: boolean }): Promise<BalancesByUnit>`
 - `restore(mintUrl: string, options?: { units?: string[] }): Promise<void>`
 - `sweep(mintUrl: string, bip39seed: Uint8Array, options?: { units?: string[] }): Promise<SweepReport>`
+  (`bip39seed` must be a 64-byte `Uint8Array`)
 - `decodeToken(tokenString: string, mintUrl?: string): Promise<Token>`
 - `encodeToken(token: Token, opts?: { removeDleq?: boolean }): string`
 - `encodePaymentRequest(paymentRequest: PaymentRequest, version?: 'creqA' | 'creqB'): string`
@@ -469,6 +474,12 @@ restart or deduplicate a later sweep against unresolved exchanges. See the [Swee
 - `prepare(request: ResolvedPaymentRequest, options: { mintUrl: string; amount?: UnitAmountLike }): Promise<PreparedPaymentRequest>`
 - `execute(transaction: PreparedPaymentRequest): Promise<PaymentRequestExecutionResult>`
 - `incoming.create(input: CreateIncomingPaymentRequestInput): Promise<PaymentRequestReceiveOperation>`
+
+`parse()` and `prepare()` reject a request locked only with `nutroot` with a `PaymentRequestError`,
+because Coco locks a payment only through the request's NUT-10 option. A request that carries both
+is paid through its NUT-10 lock. A request that specifies `supportedMethods` (`sm`) stays
+inspectable in `parse()` with `payableMints: []` and is rejected with `PaymentRequestError` by
+`prepare()`.
 
 ### QuoteApi
 
@@ -515,6 +526,14 @@ last subscription for a mint unsubscribes, its idle transport channel (socket an
 automatically.
 
 ## Core events
+
+**Listener migration** — Coco starts all listeners synchronously in registration order, including
+application and plugin listeners. Coco no longer waits for their promises. A listener can await
+a command on the same operation or mint.
+Application listeners can also await `manager.dispose()`. If a caller needs a listener's result,
+track and await it explicitly. Neither command completion nor disposal guarantees that listener
+work has finished. Plugin lifecycle hooks and returned cleanups remain awaited.
+See [Event delivery](../docs/starting/subscriptions.md#event-delivery).
 
 **Automatic-claiming migration:** batching is enabled by default. A quote waiter listening only
 for `mint-op:finalized` can hang even after the processor successfully claims the payment through

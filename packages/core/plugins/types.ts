@@ -26,14 +26,17 @@ export interface PluginContext {
   readonly ops: OpsApi;
   readonly quotes: QuoteApi;
   readonly paymentRequests: PaymentRequestsApi;
+  /** Coco invokes listeners in order without waiting for promises. Return the unsubscribe function for cleanup. */
   on<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void;
+  /** Like `on`, but delivers at most once, even across overlapping emissions. */
   once<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
   ): () => void;
+  /** Remove an `on` listener from future emissions using its original function. */
   off<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,

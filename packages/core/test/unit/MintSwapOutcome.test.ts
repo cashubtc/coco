@@ -174,7 +174,7 @@ describe('Mint Swap outcome observation', () => {
       expect((error as Error).message).toContain(
         mode === 'missing' ? 'not found' : mode === 'read-error' ? 'read failed' : mode,
       );
-      await events.emit('mint-swap:updated', {
+      events.emit('mint-swap:updated', {
         operationId: 'swap',
         revision: 9,
         state: 'completed',

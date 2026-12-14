@@ -503,6 +503,37 @@ describe('initializeCoco', () => {
       expect(oneShot).toEqual([first]);
     });
 
+    it('reports public listener failures by event name and continues delivery', async () => {
+      await seedOutputCreatorMint(false);
+      const logger = new NullLogger();
+      const reports: unknown[][] = [];
+      const reported = Promise.withResolvers<void>();
+      logger.error = (...args) => {
+        reports.push(args);
+        if (reports.length === 2) reported.resolve();
+      };
+      const manager = await createManager({ ...baseConfig, ...disabledRuntime, logger });
+      const release = Promise.withResolvers<void>();
+      manager.on('mint:trusted', () => {
+        throw new Error('private synchronous error');
+      });
+      manager.once('mint:trusted', async () => {
+        await release.promise;
+        throw new Error('private asynchronous error');
+      });
+      const delivered = mock(() => {});
+      manager.on('mint:trusted', delivered);
+
+      await manager.mint.trustMint(mintUrl);
+      expect(delivered).toHaveBeenCalledTimes(1);
+      release.resolve();
+      await reported.promise;
+      expect(reports).toEqual([
+        ['Event handler failed', { event: 'mint:trusted' }],
+        ['Event handler failed', { event: 'mint:trusted' }],
+      ]);
+    });
+
     it('delivers once across overlapping mint trust events', async () => {
       await seedOutputCreatorMint(false);
       const delivered = mock(() => {});
@@ -636,10 +667,12 @@ describe('initializeCoco', () => {
       const operation = makePendingMintOperation('mint-op-1', 'quote-1');
       await repositories.mintOperationRepository.create(operation);
 
-      const observedRepositoryEntries: Array<CoreEvents['history:updated']['entry'] | null> = [];
-      manager['eventBus'].on('history:updated', async ({ entry }) => {
+      const observedRepositoryEntries: Array<
+        Promise<CoreEvents['history:updated']['entry'] | null>
+      > = [];
+      manager.on('history:updated', ({ entry }) => {
         observedRepositoryEntries.push(
-          await repositories.historyRepository.getHistoryEntryById(entry.id),
+          repositories.historyRepository.getHistoryEntryById(entry.id),
         );
       });
 
@@ -655,7 +688,7 @@ describe('initializeCoco', () => {
         }),
       );
 
-      await manager['eventBus'].emit('mint-op:pending', {
+      manager['eventBus'].emit('mint-op:pending', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation: {
@@ -665,7 +698,7 @@ describe('initializeCoco', () => {
       });
 
       expect(observedRepositoryEntries).toHaveLength(1);
-      expect(observedRepositoryEntries[0]).toMatchObject({
+      expect(await observedRepositoryEntries[0]).toMatchObject({
         id: `mint:${operation.id}`,
         type: 'mint',
         operationId: operation.id,
@@ -687,12 +720,12 @@ describe('initializeCoco', () => {
       });
 
       const observedRepositoryEntries: Array<CoreEvents['history:updated']['entry']> = [];
-      manager['eventBus'].on('history:updated', ({ entry }) => {
+      manager.on('history:updated', ({ entry }) => {
         observedRepositoryEntries.push(entry);
       });
 
       const observedAt = 3_000;
-      await manager['eventBus'].emit('mint-quote:updated', {
+      manager['eventBus'].emit('mint-quote:updated', {
         mintUrl: 'https://mint.test',
         method: 'bolt11',
         quoteId: 'quote-only',
@@ -920,11 +953,6 @@ describe('initializeCoco', () => {
     });
   }
 
-  const flushDeferredInitialChecks = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await Promise.resolve();
-  };
-
   describe('melt watcher and settlement lifecycle', () => {
     it('starts melt quote watching and settlement processing by default', async () => {
       const manager = await createManager(baseConfig);
@@ -957,7 +985,9 @@ describe('initializeCoco', () => {
         makeMeltQuote(operation.quoteId, 'PENDING'),
       );
 
-      await manager['eventBus'].emit('melt-op:pending', {
+      const settled = Promise.withResolvers<void>();
+      manager.once('melt-op:finalized', () => settled.resolve());
+      manager['eventBus'].emit('melt-op:pending', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation,
@@ -965,13 +995,13 @@ describe('initializeCoco', () => {
 
       const paidQuote = makeMeltQuote(operation.quoteId, 'PAID', { change: [] });
       await repositories.meltQuoteRepository.upsertMeltQuote(paidQuote);
-      await manager['eventBus'].emit('melt-quote:updated', {
+      manager['eventBus'].emit('melt-quote:updated', {
         mintUrl: paidQuote.mintUrl,
         method: paidQuote.method,
         quoteId: paidQuote.quoteId,
         quote: paidQuote,
       });
-      await flushDeferredInitialChecks();
+      await settled.promise;
 
       await expect(
         repositories.meltOperationRepository.getById(operation.id),
@@ -1200,7 +1230,7 @@ describe('initializeCoco', () => {
       expect(manager.subscriptions).toBeDefined();
     });
 
-    it('exposes typed event subscription helpers and manager-owned event side effects', async () => {
+    it('exposes typed event subscription helpers', async () => {
       const manager = await createManager({
         ...baseConfig,
         watchers: {
@@ -1219,13 +1249,13 @@ describe('initializeCoco', () => {
         observedCounters.push(counter);
       };
       manager.on('counter:updated', onCounter);
-      await manager['eventBus'].emit('counter:updated', {
+      manager['eventBus'].emit('counter:updated', {
         counter: 1,
         keysetId: 'keyset-1',
         mintUrl: 'https://mint.test',
       });
       manager.off('counter:updated', onCounter);
-      await manager['eventBus'].emit('counter:updated', {
+      manager['eventBus'].emit('counter:updated', {
         counter: 2,
         keysetId: 'keyset-1',
         mintUrl: 'https://mint.test',
@@ -1235,31 +1265,19 @@ describe('initializeCoco', () => {
       manager.once('counter:updated', ({ counter }) => {
         onceCounters.push(counter);
       });
-      await manager['eventBus'].emit('counter:updated', {
+      manager['eventBus'].emit('counter:updated', {
         counter: 3,
         keysetId: 'keyset-1',
         mintUrl: 'https://mint.test',
       });
-      await manager['eventBus'].emit('counter:updated', {
+      manager['eventBus'].emit('counter:updated', {
         counter: 4,
         keysetId: 'keyset-1',
         mintUrl: 'https://mint.test',
       });
 
-      const closeMint = mock(() => undefined);
-      manager.subscriptions.closeMint = closeMint;
-      const clearCache = mock(() => undefined);
-      manager['walletService'].clearCache = clearCache;
-
-      await manager['eventBus'].emit('mint:untrusted', { mintUrl: 'https://mint.test' });
-      await manager['eventBus'].emit('auth-session:updated', { mintUrl: 'https://mint.test' });
-      await manager['eventBus'].emit('auth-session:deleted', { mintUrl: 'https://mint.test' });
-
       expect(observedCounters).toEqual([1]);
       expect(onceCounters).toEqual([3]);
-      expect(closeMint).toHaveBeenCalledWith('https://mint.test');
-      expect(clearCache).toHaveBeenCalledTimes(2);
-      expect(clearCache).toHaveBeenCalledWith('https://mint.test');
     });
   });
 });

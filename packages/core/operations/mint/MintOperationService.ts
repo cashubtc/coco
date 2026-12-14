@@ -194,8 +194,8 @@ export class MintOperationService {
       releaseMintLock();
     }
     if (result.changed) {
-      if (result.counter) await this.publishCommittedEvent('counter:updated', result.counter);
-      await this.publishCommittedEvent('mint-op:pending', {
+      if (result.counter) this.dependencies.eventBus.emit('counter:updated', result.counter);
+      this.dependencies.eventBus.emit('mint-op:pending', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
         operation: result.operation,
@@ -284,7 +284,7 @@ export class MintOperationService {
         return authorization.operation;
       const executing = authorization.operation;
 
-      await this.publishCommittedEvent('mint-op:executing', {
+      this.dependencies.eventBus.emit('mint-op:executing', {
         mintUrl: executing.mintUrl,
         operationId: executing.id,
         operation: executing,
@@ -857,13 +857,13 @@ export class MintOperationService {
     );
     if (result.changed) {
       for (const keysetId of new Set(result.proofs.map((proof) => proof.id))) {
-        await this.publishCommittedEvent('proofs:saved', {
+        this.dependencies.eventBus.emit('proofs:saved', {
           mintUrl: op.mintUrl,
           keysetId,
           proofs: result.proofs.filter((proof) => proof.id === keysetId),
         });
       }
-      await this.publishCommittedEvent('mint-op:finalized', {
+      this.dependencies.eventBus.emit('mint-op:finalized', {
         mintUrl: op.mintUrl,
         operationId: op.id,
         operation: result.operation,
@@ -883,7 +883,7 @@ export class MintOperationService {
       }),
     );
     if (result.changed && result.operation.state === 'failed')
-      await this.publishCommittedEvent('mint-op:failed', {
+      this.dependencies.eventBus.emit('mint-op:failed', {
         mintUrl: op.mintUrl,
         operationId: op.id,
         operation: result.operation,
@@ -999,7 +999,7 @@ export class MintOperationService {
       }),
     );
     if (result.changed && result.operation.state === 'failed')
-      await this.publishCommittedEvent('mint-op:failed', {
+      this.dependencies.eventBus.emit('mint-op:failed', {
         mintUrl: op.mintUrl,
         operationId: op.id,
         operation: result.operation,
@@ -1025,15 +1025,5 @@ export class MintOperationService {
     }
 
     return true;
-  }
-  private async publishCommittedEvent<E extends keyof CoreEvents>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.dependencies.eventBus.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.dependencies.logger?.warn('Mint event listener failed after commit', { event, error });
-    }
   }
 }

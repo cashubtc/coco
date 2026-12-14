@@ -171,9 +171,9 @@ export class BatchMintOperationService {
     const releaseOperation = await this.operationIdLock.acquire(operationId);
     try {
       const admitted = await this.admit(operationId, mintUrl, input);
-      // Publish after releasing the mint lock so listeners may claim quotes without deadlock.
-      if (admitted.counter) await this.publish('counter:updated', admitted.counter);
-      await this.publish('batch-mint-op:executing', {
+      // Listeners can start another claim as soon as they see this admission.
+      if (admitted.counter) this.dependencies.eventBus.emit('counter:updated', admitted.counter);
+      this.dependencies.eventBus.emit('batch-mint-op:executing', {
         mintUrl,
         operationId,
         operation: admitted.operation,
@@ -336,7 +336,14 @@ export class BatchMintOperationService {
         operation.method,
         operation.members.map((member) => ({
           amount: member.amount,
-          quote: { quote: member.quoteId, ...(member.pubkey ? { pubkey: member.pubkey } : {}) },
+          // Zero accounting: cashu-ts uses the quote as given and sends no quote check first.
+          quote: {
+            quote: member.quoteId,
+            unit: operation.unit,
+            amount_paid: Amount.zero(),
+            amount_issued: Amount.zero(),
+            ...(member.pubkey ? { pubkey: member.pubkey } : {}),
+          },
         })),
         {
           keysetId: outputs[0]!.blindedMessage.id,
@@ -346,8 +353,10 @@ export class BatchMintOperationService {
       );
       const persistedOutputs = operation.outputData.keep.map((output) => output.blindedMessage.B_);
       if (
-        preview.payload.outputs.length !== persistedOutputs.length ||
-        preview.payload.outputs.some((output, index) => output.B_ !== persistedOutputs[index])
+        preview.outputData.length !== persistedOutputs.length ||
+        preview.outputData.some(
+          (output, index) => output.blindedMessage.B_ !== persistedOutputs[index],
+        )
       )
         throw new Error('Prepared Batch Mint outputs differ from the persisted request');
       submitted = true;
@@ -393,13 +402,13 @@ export class BatchMintOperationService {
     }
     if (result.changed) {
       for (const keysetId of new Set(result.proofs.map((proof) => proof.id))) {
-        await this.publish('proofs:saved', {
+        this.dependencies.eventBus.emit('proofs:saved', {
           mintUrl: operation.mintUrl,
           keysetId,
           proofs: result.proofs.filter((proof) => proof.id === keysetId),
         });
       }
-      await this.publish('batch-mint-op:finalized', {
+      this.dependencies.eventBus.emit('batch-mint-op:finalized', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation: result.operation,
@@ -422,7 +431,7 @@ export class BatchMintOperationService {
       }),
     );
     if (result.changed && result.operation.state === 'failed')
-      await this.publish('batch-mint-op:failed', {
+      this.dependencies.eventBus.emit('batch-mint-op:failed', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation: result.operation,
@@ -483,20 +492,6 @@ export class BatchMintOperationService {
         return false;
     }
     return true;
-  }
-
-  private async publish<E extends keyof CoreEvents>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.dependencies.eventBus.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.dependencies.logger?.warn('Batch Mint event listener failed after commit', {
-        event,
-        error,
-      });
-    }
   }
 }
 

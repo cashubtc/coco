@@ -201,13 +201,14 @@ describe('SendOperationService executing recovery', () => {
       };
       await persistExecuting(operation);
       await repositories.proofRepository.setProofState(mintUrl, operation.inputProofSecrets, state);
-      let rolledBackEvents = 0;
-      eventBus.on('send:rolled-back', async () => {
-        expect((await repositories.sendOperationRepository.getById(operation.id))?.state).toBe(
-          'rolled_back',
+      const rolledBackEvents: Promise<unknown>[] = [];
+      eventBus.on('send:rolled-back', () => {
+        rolledBackEvents.push(
+          Promise.all([
+            repositories.sendOperationRepository.getById(operation.id),
+            repositories.proofRepository.getAvailableProofs(mintUrl),
+          ]).then(([op, proofs]) => ({ state: op?.state, available: proofs.length })),
         );
-        expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(1);
-        rolledBackEvents++;
         throw new Error('Legacy recovery listener failed');
       });
 
@@ -223,11 +224,7 @@ describe('SendOperationService executing recovery', () => {
       );
       expect(input?.state).toBe('ready');
       expect(input?.usedByOperationId).toBeUndefined();
-      expect(rolledBackEvents).toBe(1);
-      expect(logger.error).toHaveBeenCalledWith(
-        'Failed to publish committed Send event',
-        expect.objectContaining({ event: 'send:rolled-back' }),
-      );
+      expect(await Promise.all(rolledBackEvents)).toEqual([{ state: 'rolled_back', available: 1 }]);
       expect(remote.swap).not.toHaveBeenCalled();
       expect(remote.checkProofStates).not.toHaveBeenCalled();
     },
@@ -306,10 +303,10 @@ describe('SendOperationService executing recovery', () => {
       })),
     );
     const events: string[] = [];
-    eventBus.on('send:pending', async () => {
-      expect(repositories.transactionOpen).toBe(false);
-      expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toEqual([]);
-      events.push('pending');
+    const available = Promise.withResolvers<unknown>();
+    eventBus.on('send:pending', () => {
+      events.push(repositories.transactionOpen ? 'uncommitted' : 'pending');
+      available.resolve(repositories.proofRepository.getAvailableProofs(mintUrl));
     });
     eventBus.on('proofs:state-changed', ({ secrets, state }) => {
       if (state === 'inflight' && secrets.includes(sendProof.secret)) events.push('inflight');
@@ -328,6 +325,7 @@ describe('SendOperationService executing recovery', () => {
       state: 'inflight',
     });
     expect(events).toEqual(['pending', 'inflight']);
+    expect(await available.promise).toEqual([]);
     expect(remote.swap).not.toHaveBeenCalled();
     expect(remote.restoreOutputs).not.toHaveBeenCalled();
 
@@ -563,10 +561,6 @@ describe('SendOperationService executing recovery', () => {
         ?.usedByOperationId,
     ).toBeUndefined();
     expect(new Set(releasedSecrets)).toEqual(new Set(['terminal-owner-proof']));
-    expect(logger.error).toHaveBeenCalledWith(
-      'Failed to publish committed Send event',
-      expect.objectContaining({ event: 'proofs:released', error: expect.any(Error) }),
-    );
   });
 
   it('handles an empty repository and continues after one executing recovery fails', async () => {

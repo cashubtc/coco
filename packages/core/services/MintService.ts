@@ -11,6 +11,7 @@ import {
   type MintQueries,
 } from '@core/mints/MintMetadata.ts';
 import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
+import { MintScopedLock } from '../operations/MintScopedLock.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import {
   KeysetSyncError,
@@ -144,6 +145,8 @@ export interface MintMetadataRefreshDependencies {
 }
 
 export class MintService {
+  private readonly trustChanges = new MintScopedLock();
+  private readonly revocations = new Map<string, Promise<void>>();
   private readonly mintRepo: MintRepository;
   private readonly keysetRepo: KeysetRepository;
   private readonly mintAdapter: MintAdapter;
@@ -157,6 +160,7 @@ export class MintService {
     private readonly metadata: MintMetadataRefreshDependencies,
     logger?: Logger,
     eventBus?: EventBus<CoreEvents>,
+    private readonly onTrustRevoked?: (mintUrl: string) => Promise<void>,
   ) {
     this.mintRepo = mintRepo;
     this.keysetRepo = keysetRepo;
@@ -202,7 +206,7 @@ export class MintService {
     };
     // Do not persist before successful sync; updateMint will persist on success
     const added = await this.updateMint(newMint);
-    await this.eventBus?.emit('mint:added', added);
+    this.eventBus?.emit('mint:added', added);
     this.logger?.info('Mint added', { mintUrl, trusted });
     return added;
   }
@@ -232,8 +236,8 @@ export class MintService {
 
   /**
    * May fetch remotely and independently commit metadata, even if the caller later fails.
-   * Fresh metadata needs no transaction. Returns after commit and attempted event publication;
-   * listener failures are logged and cannot turn an already committed refresh into a failure.
+   * Fresh metadata needs no transaction. Publish applied changes after commit, deferring
+   * to the caller when listeners must see an unlocked operation.
    * Older or equal-timestamp observations return the committed snapshot without publishing events.
    * Call only outside a Wallet transaction; runtime nesting rejection is not yet universal.
    */
@@ -247,23 +251,12 @@ export class MintService {
       tx.mintMetadata.applyObservation(observation),
     );
     if (result.applied) {
-      await publishOrDefer(async () => {
-        await this.publishCommittedEvent('mint:metadata-refreshed', { mintUrl });
-        await this.publishCommittedEvent('mint:updated', result.metadata);
+      publishOrDefer(() => {
+        this.eventBus?.emit('mint:metadata-refreshed', { mintUrl });
+        this.eventBus?.emit('mint:updated', result.metadata);
       }, defer);
     }
     return result.metadata;
-  }
-
-  private async publishCommittedEvent<E extends 'mint:metadata-refreshed' | 'mint:updated'>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.eventBus?.emit(event, payload, { throwOnError: true });
-    } catch {
-      this.logger?.error('Failed to publish committed mint metadata event', { event });
-    }
   }
 
   /** Compatibility wrapper; new internal callers use the explicitly committing action. */
@@ -553,7 +546,39 @@ export class MintService {
   }
 
   /**
-   * Commits a trust decision, then refreshes stale metadata on a best-effort basis.
+   * Keep a later trust grant behind revocation publication, without delaying another
+   * revocation's invalidation of late subscriptions. Manager joins overlapping cleanups.
+   */
+  private async commitTrust(mintUrl: string, trusted: boolean): Promise<void> {
+    let publication: Promise<void>;
+    const unlock = await this.trustChanges.acquire(mintUrl);
+    try {
+      const previous = this.revocations.get(mintUrl);
+      if (trusted && previous) await previous;
+      await this.mintRepo.setMintTrusted(mintUrl, trusted);
+      if (trusted) {
+        this.eventBus?.emit('mint:trusted', { mintUrl });
+        return;
+      }
+
+      const cleanup = this.onTrustRevoked?.(mintUrl);
+      publication = Promise.all([previous, cleanup]).then(() => {
+        this.eventBus?.emit('mint:untrusted', { mintUrl });
+      });
+      this.revocations.set(mintUrl, publication);
+    } finally {
+      unlock();
+    }
+    try {
+      await publication;
+    } finally {
+      if (this.revocations.get(mintUrl) === publication) this.revocations.delete(mintUrl);
+    }
+  }
+
+  /**
+   * Commits a trust decision and completes session cleanup before announcing a revocation.
+   * Metadata refresh follows on a best-effort basis.
    *
    * Once the trust decision is stored, a failed metadata refresh is logged and the stored
    * metadata is returned, so a committed change is never reported as a failed command. Without
@@ -564,8 +589,7 @@ export class MintService {
     trusted: boolean,
   ): Promise<{ mint: Mint; keysets: Keyset[] }> {
     this.logger?.info(trusted ? 'Trusting mint' : 'Untrusting mint', { mintUrl });
-    await this.mintRepo.setMintTrusted(mintUrl, trusted);
-    await this.eventBus?.emit(trusted ? 'mint:trusted' : 'mint:untrusted', { mintUrl });
+    await this.commitTrust(mintUrl, trusted);
     let metadata: { mint: Mint; keysets: Keyset[] };
     try {
       metadata = await this.ensureUpdatedMint(mintUrl);
@@ -575,7 +599,7 @@ export class MintService {
       this.logger?.warn('Mint metadata refresh failed after a trust change', { mintUrl, error });
       metadata = stored;
     }
-    await this.eventBus?.emit('mint:updated', metadata);
+    this.eventBus?.emit('mint:updated', metadata);
     return metadata;
   }
 
@@ -700,7 +724,7 @@ export class MintService {
     mint.mintInfo = mintInfo;
     mint.updatedAt = Math.floor(Date.now() / 1000);
     await this.mintRepo.addOrUpdateMint(mint);
-    await this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
+    this.eventBus?.emit('mint:metadata-refreshed', { mintUrl: mint.mintUrl });
 
     const repoKeysets = excludeBlsKeysets(await this.keysetRepo.getKeysetsByMintUrl(mint.mintUrl));
     this.logger?.info('Mint updated', { mintUrl: mint.mintUrl, keysets: repoKeysets.length });

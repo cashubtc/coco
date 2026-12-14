@@ -55,6 +55,10 @@ export class MintApi {
     return this.mintService.trustMint(mintUrl);
   }
 
+  /**
+   * Revoke trust and retire this mint's subscriptions and collected automatic claims.
+   * Waits for local Mint Swap recovery watch setup without waiting for remote acknowledgement.
+   */
   async untrustMint(mintUrl: string): Promise<void> {
     return this.mintService.untrustMint(mintUrl);
   }

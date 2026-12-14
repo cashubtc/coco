@@ -335,4 +335,33 @@ describe('MintAdapter', () => {
       prefer_async: true,
     });
   });
+
+  it('normalizes wire mint info responses that omit optional method fields', async () => {
+    const wire = {
+      ...mintInfo,
+      nuts: {
+        '4': { methods: [{ method: 'bolt11', unit: 'sat' }], disabled: false },
+        '5': { methods: [{ method: 'bolt11', unit: 'sat', min_amount: 1 }], disabled: false },
+      },
+    };
+    const requests: string[] = [];
+    const wireAdapter = new MintAdapter({
+      getRequestFn:
+        () =>
+        async ({ endpoint }: { endpoint: string }) => {
+          requests.push(endpoint);
+          return structuredClone(wire);
+        },
+    } as unknown as MintRequestProvider);
+
+    const info = await wireAdapter.fetchMintInfo(mintUrl);
+
+    expect(requests).toEqual([`${mintUrl}/v1/info`]);
+    expect(info.nuts['4'].methods).toEqual([
+      { method: 'bolt11', unit: 'sat', method_name: 'Bolt11', min_amount: null, max_amount: null },
+    ]);
+    expect(info.nuts['5'].methods).toEqual([
+      { method: 'bolt11', unit: 'sat', method_name: 'Bolt11', min_amount: 1, max_amount: null },
+    ]);
+  });
 });

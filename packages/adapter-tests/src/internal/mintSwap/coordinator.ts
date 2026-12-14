@@ -517,25 +517,25 @@ export function runMintSwapCoordinatorContract(
     it('publishes committed snapshots after releasing parent and child locks, allowing reentrant recovery', async () => {
       await fixture.create();
       const service = fixture.service();
-      const observed: Array<{
-        state?: string;
-        active: boolean;
-        locked: boolean;
-        reentered?: string;
-      }> = [];
-      fixture.events.on('mint-op:pending', async () => {
-        const snapshot = {
-          state: (await fixture.repositories.mintSwap.operationRepository.getById('swap'))?.state,
-          active: fixture.transactionActive,
-          locked:
-            fixture.dependencies.sourceOperationLock.isLocked('source-child') ||
-            fixture.dependencies.destinationOperationLock.isLocked('destination-child'),
-          reentered: (await service.reconcile('swap')).state,
-        };
-        observed.push(snapshot);
+      const observed: Array<Promise<unknown>> = [];
+      fixture.events.on('mint-op:pending', () => {
+        const active = fixture.transactionActive;
+        const locked =
+          fixture.dependencies.sourceOperationLock.isLocked('source-child') ||
+          fixture.dependencies.destinationOperationLock.isLocked('destination-child');
+        const committed = fixture.repositories.mintSwap.operationRepository.getById('swap');
+        const recovery = service.reconcile('swap');
+        observed.push(
+          Promise.all([committed, recovery]).then(([parent, reentered]) => ({
+            state: parent?.state,
+            active,
+            locked,
+            reentered: reentered.state,
+          })),
+        );
       });
       await service.prepare(fixture.parent);
-      expect(observed).toEqual([
+      expect(await Promise.all(observed)).toEqual([
         { state: 'prepared', active: false, locked: false, reentered: 'prepared' },
       ]);
       expect(fixture.requests).toEqual([]);
@@ -1489,11 +1489,13 @@ export function runMintSwapCoordinatorContract(
           return {
             ...original,
             wallet: {
-              mintProofsBolt11: async (
-                ...[amount, quoteId, signingOptions, outputData]: Parameters<
-                  Wallet['mintProofsBolt11']
+              mintProofs: async (
+                ...[method, amount, quote, signingOptions, outputData]: Parameters<
+                  Wallet['mintProofs']
                 >
               ) => {
+                expect(method).toBe('bolt11');
+                const quoteId = quote.quote;
                 expect(fixture.transactionActive).toBe(false);
                 expect(Amount.from(amount).equals(destination.amount)).toBe(true);
                 expect(quoteId).toBe(destination.quoteId);

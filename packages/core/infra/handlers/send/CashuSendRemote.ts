@@ -1,10 +1,10 @@
 import {
   Mint,
-  Wallet,
   normalizeProofAmounts,
   type OutputDataCreator,
   type OutputDataLike,
 } from '@cashu/cashu-ts';
+import { createStrictWallet } from '@core/infra/StrictWallet.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { SendRemote, SendRemoteSession } from '@core/operations/send/SendRemote.ts';
@@ -24,7 +24,7 @@ export class CashuSendRemote implements SendRemote {
 
   open(metadata: MintMetadata, unit: string): SendRemoteSession {
     const mintUrl = metadata.mint.mintUrl;
-    const wallet = new Wallet(
+    const wallet = createStrictWallet(
       new Mint(mintUrl, {
         customRequest: this.requests.getRequestFn(mintUrl),
         authProvider: this.mint.getAuthProvider(mintUrl),

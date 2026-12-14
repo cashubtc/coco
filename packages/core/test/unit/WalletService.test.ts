@@ -131,13 +131,14 @@ describe('WalletService unit scoping', () => {
           unit,
           amount: Amount.from(1),
           state: 'PAID',
+          amount_paid: Amount.zero(),
+          amount_issued: Amount.zero(),
           expiry: null,
         },
         undefined,
         { type: 'random' },
       );
       expect(preview.outputData).toEqual([outputs.at(-1)!]);
-      expect(preview.payload.outputs).toEqual([outputs.at(-1)!.blindedMessage]);
     }
     expect(outputs.map((output) => output.blindedMessage.id)).toEqual([
       makeKeyset('sat').id,
@@ -179,9 +180,10 @@ describe('WalletService unit scoping', () => {
       expect.objectContaining({ id: keyset.id }),
       [0],
     );
-    expect(wallet.mint.restore).toHaveBeenCalledWith({
-      outputs: [output.blindedMessage],
-    });
+    expect(wallet.mint.restore).toHaveBeenCalledWith(
+      { outputs: [output.blindedMessage] },
+      expect.anything(),
+    );
   });
 
   it('spends every input it is given, in order, across keysets of one unit', async () => {

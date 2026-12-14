@@ -98,17 +98,24 @@ scans also retain their declaration paths. No automatic registration retry timer
 network failure is different from local registration failure: subscription setup does not wait for
 remote acceptance.
 
-Removing operation interest withdraws it immediately and waits for any cleanup it requires. Canonical
-and other operation interests keep shared watches active. Stopping or untrusting the watcher
-invalidates affected records before waiting for acquisition and unsubscribe cleanup, including records
-already being retired. Old acquisitions and callbacks cannot take ownership of replacement watches.
+The processor withdraws operation interest immediately. The watcher finishes cleanup asynchronously
+and keeps shared watches active for canonical quotes and other interested operations. Stopping the
+watcher or revoking trust in a mint invalidates affected records before waiting for acquisition and
+unsubscribe cleanup, including records already being retired. Old acquisitions and callbacks cannot
+take ownership of replacement watches.
 
 ## MeltSettlementProcessor
 
-This module reacts to canonical melt quote update events for interested pending melt operations and
-advances them through the existing melt operation saga. It starts with existing pending melt
-operations by default, suppresses concurrent checks for the same operation, and relies on later
-quote notifications or manual refresh after transient failures.
+The processor tracks a Melt Operation as soon as it enters pending and discovers existing pending
+operations at startup by default. It checks settlement when interest starts, the canonical quote
+changes, or a coordinating Mint Swap stops. Overlapping notifications for one operation request a
+single follow-up check. If another command holds the operation lock, the check waits for release
+and reads the latest stored operation and quote. Other failures need a later notification or an
+explicit refresh.
+
+Quote refresh can return while settlement is running. Use [operation refresh](./melt-operations.md#handling-pending-operations)
+to wait for a check and its local changes. Session disposal stops admitting new checks and waits
+for admitted checks, including those waiting for the operation lock.
 
 The processor uses cached canonical settlement evidence without fetching fresh quote state to decide
 eligibility. Waiting quotes and incomplete cached PAID change leave operations pending. Complete
@@ -144,20 +151,25 @@ unowned ready and pending proofs are unaffected; other operation types retain th
 `watchExistingInflightOnStart: false` skips startup subscription discovery, but does not disable
 Operation Recovery. Live proof events and newly pending Sends remain observed while the watcher runs.
 
-`await coco.dispose()` stops proof observation and discovery, cancels pending discovery timers,
-and releases subscriptions, including those acquired during shutdown. Proof watcher shutdown waits
-for subscription acquisition and cleanup, but does not drain already-started notification processing
-or operation checks. Those calls may finish Wallet updates and publish events afterward. A proof or
-Send completion listener can await disposal without waiting on its own completion (ADR-0014).
+Send execution and proof updates can return while the watcher is still setting up subscriptions or
+reconciling proofs. Even if the mint immediately reports SPENT, `send:pending` precedes
+`send:finalized`. Subscribe before executing the Send to observe both events, or check its current
+state with `coco.ops.send.get(operationId)`.
+
+`await coco.dispose()` stops proof observation and discovery and waits for subscription acquisition
+and cleanup, including subscriptions acquired during shutdown. The proof watcher lets already-started
+notification processing and operation checks finish independently. Those calls may still update the
+Wallet and publish events after disposal. A proof or Send completion listener can await disposal
+without waiting on its own completion (ADR-0014).
 
 Disposal is not a completion barrier for started proof updates or Send completion. Keep caller-owned
 storage available while that work finishes. Other owners retain their own drain guarantees. Disposal
 is neither process death nor a universal barrier against explicit commands.
 
 The Mint and Melt quote watchers instead drain the work they own, including publishing quote events
-from their notifications. Do not await `coco.dispose()` from an awaited
-`mint-quote:updated` or `melt-quote:updated` listener: shutdown would wait on the listener that is
-waiting on shutdown.
+from their notifications. Application listeners for `mint-quote:updated` and `melt-quote:updated`
+can await `coco.dispose()`. [Event delivery](../starting/subscriptions.md#event-delivery) continues
+without waiting for listener promises.
 
 ## Repairing foreground networking
 

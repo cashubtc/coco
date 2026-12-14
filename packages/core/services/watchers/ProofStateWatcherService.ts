@@ -16,6 +16,13 @@ function toKey(mintUrl: string, secret: string): ProofKey {
 
 type ProofStateNotification = { Y: string; state: ProofState['state'] };
 
+// Object identity distinguishes a revoked watch from a replacement for the same proof.
+interface ProofWatch extends SendProofObservationTarget {
+  processing?: boolean;
+  repeated?: boolean;
+  release?: UnsubscribeHandler;
+}
+
 export interface ProofStateWatcherOptions {
   /** Discover subscriptions for pending Sends on start (default: true); recovery runs separately. */
   watchExistingInflightOnStart?: boolean;
@@ -25,18 +32,12 @@ export class ProofStateWatcherService {
   private running = false;
   private started = false;
   private stopping?: Promise<void>;
-  private unsubscribeByKey = new Map<ProofKey, UnsubscribeHandler>();
-  private inflightByKey = new Set<ProofKey>();
-  // Each key maps to the acquisition that owns it, so a stale acquisition never releases a newer one.
-  private readonly acquiringKeys = new Map<ProofKey, symbol>();
+  private readonly watches = new Map<ProofKey, ProofWatch>();
   private offProofsStateChanged?: () => void;
   private offProofsSaved?: () => void;
-  private offUntrusted?: () => void;
   private offSendPending?: () => void;
   private offSendFinalized?: () => void;
-  private readonly acquisitionTasks = new Set<Promise<void>>();
-  private readonly pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-  private readonly targetsByProofKey = new Map<ProofKey, SendProofObservationTarget>();
+  private readonly subscriptionTasks = new Map<Promise<void>, string>();
   private readonly options: ProofStateWatcherOptions;
 
   constructor(
@@ -66,79 +67,34 @@ export class ProofStateWatcherService {
     this.running = true;
     this.offProofsStateChanged = this.bus.on(
       'proofs:state-changed',
-      ({ mintUrl, secrets, state }) =>
-        this.runIfActive(async () => {
-          try {
-            if (state === 'inflight') await this.watchProof(mintUrl, secrets);
-            else if (state === 'spent') {
-              const targets = await this.sendOperationService.getProofObservationTargets({
-                mintUrl,
-                secrets,
-              });
-              if (!this.running) return;
-              const operationIds = new Set(targets.map((target) => target.operationId));
-              for (const secret of secrets) {
-                if (!this.running) return;
-                const key = toKey(mintUrl, secret);
-                const target = this.targetsByProofKey.get(key);
-                if (target) operationIds.add(target.operationId);
-                await this.stopWatching(key);
-              }
-              for (const id of operationIds) {
-                if (!this.running) return;
-                await this.sendOperationService.advancePendingOperation(id);
-              }
-            }
-          } catch (err) {
-            this.logger?.warn('Failed to handle proof observation targets', { mintUrl, err });
-          }
-        }),
+      ({ mintUrl, secrets, state }) => {
+        if (state === 'inflight' || state === 'spent')
+          this.runIfActive(() => this.watchProof(mintUrl, secrets));
+      },
     );
     this.offProofsSaved = this.bus.on('proofs:saved', ({ mintUrl, proofs }) =>
-      this.runIfActive(async () => {
-        try {
-          await this.watchProof(
-            mintUrl,
-            proofs.filter((proof) => proof.state === 'inflight').map((proof) => proof.secret),
-          );
-        } catch (err) {
-          this.logger?.warn('Failed to observe saved Send proofs', { mintUrl, err });
-        }
-      }),
+      this.runIfActive(() =>
+        this.watchProof(
+          mintUrl,
+          proofs.filter((proof) => proof.state === 'inflight').map((proof) => proof.secret),
+        ),
+      ),
     );
-    this.offUntrusted = this.bus.on('mint:untrusted', ({ mintUrl }) =>
-      this.runIfActive(() => this.stopWatchingMint(mintUrl)),
+    this.offSendPending = this.bus.on('send:pending', ({ operationId }) =>
+      this.runIfActive(() => this.discoverPendingSend(operationId)),
     );
-    this.offSendPending = this.bus.on('send:pending', ({ operation }) => {
-      // Send publishes while holding its operation lock. Discovery runs after publication returns.
-      if (!this.running) return;
-      const timer = setTimeout(() => {
-        this.pendingTimers.delete(timer);
-        void this.runIfActive(() => this.discoverPendingSend(operation.id));
-      }, 0);
-      this.pendingTimers.add(timer);
-    });
     this.offSendFinalized = this.bus.on('send:finalized', ({ operationId }) =>
-      this.runIfActive(async () => {
-        for (const [key, target] of this.targetsByProofKey) {
-          if (!this.running) return;
-          if (target.operationId !== operationId) continue;
-          this.targetsByProofKey.delete(key);
-          await this.stopWatching(key);
-        }
-      }),
+      this.runIfActive(() => this.retireWatches((watch) => watch.operationId === operationId)),
     );
     if (this.options.watchExistingInflightOnStart ?? true) {
-      void this.runIfActive(() => this.bootstrapInflightProofs()).catch((err) => {
-        this.logger?.warn('Failed to discover pending Send observations', { err });
-      });
+      this.runIfActive(() => this.bootstrapInflightProofs());
     }
   }
 
   /**
    * Stop accepting work and release subscriptions, including acquisitions already in progress.
-   * Started operation checks and notification processing may finish and publish events afterward;
-   * awaiting them here would deadlock an event listener that awaits stop().
+   * Started operation checks and notification processing may still finish and publish
+   * events afterward under ADR-0014.
    */
   stop(): Promise<void> {
     if (this.stopping) return this.stopping;
@@ -169,161 +125,160 @@ export class ProofStateWatcherService {
       }
     }
 
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } catch {
-        // ignore
-      } finally {
-        this.offUntrusted = undefined;
-      }
-    }
-
     this.offSendPending?.();
     this.offSendPending = undefined;
     this.offSendFinalized?.();
     this.offSendFinalized = undefined;
-    for (const timer of this.pendingTimers) clearTimeout(timer);
-    this.pendingTimers.clear();
-    while (this.acquisitionTasks.size > 0) {
-      await Promise.allSettled(Array.from(this.acquisitionTasks));
-    }
-    this.targetsByProofKey.clear();
-
-    const entries = Array.from(this.unsubscribeByKey.entries());
-    this.unsubscribeByKey.clear();
-    for (const [key, unsub] of entries) {
-      try {
-        await unsub();
-        this.logger?.debug('Stopped watching proof', { key });
-      } catch (err) {
-        this.logger?.warn('Failed to unsubscribe proof watcher', { key, err });
-      }
-    }
-    this.inflightByKey.clear();
+    await this.retireWatches(() => true);
+    await Promise.allSettled(this.subscriptionTasks.keys());
     this.logger?.info('ProofStateWatcherService stopped');
   }
 
-  private runIfActive(work: () => Promise<void>): Promise<void> {
-    return this.running ? work() : Promise.resolve();
+  private runIfActive(work: () => Promise<void>): void {
+    if (!this.running) return;
+    void work().catch((err) => {
+      this.logger?.warn('Proof watcher processing failed', { err });
+    });
   }
 
+  /** Proof events are hints. Reconcile only the watches that existed before this read. */
   async watchProof(mintUrl: string, secrets: string[]): Promise<void> {
     if (!this.running || secrets.length === 0) return;
+    const previous = secrets.map((secret) => this.watches.get(toKey(mintUrl, secret)));
     const targets = await this.sendOperationService.getProofObservationTargets({
       mintUrl,
       secrets,
     });
-    if (this.running) await this.watchTargets(targets);
-  }
+    if (!this.running) return;
 
-  private watchTargets(targets: SendProofObservationTarget[]): Promise<void> {
-    if (!this.running || targets.length === 0) return Promise.resolve();
-    const task = this.acquireProofWatch(targets);
-    this.acquisitionTasks.add(task);
-    void task.then(
-      () => this.acquisitionTasks.delete(task),
-      () => this.acquisitionTasks.delete(task),
-    );
-    return task;
-  }
-
-  private async acquireProofWatch(targets: SendProofObservationTarget[]): Promise<void> {
-    const mintUrl = targets[0]!.mintUrl;
-    if (!(await this.mintService.isTrustedMint(mintUrl)) || !this.running) return;
-    const watchable = targets.filter(
-      (target) =>
-        target.state === 'inflight' &&
-        !this.unsubscribeByKey.has(toKey(mintUrl, target.secret)) &&
-        !this.acquiringKeys.has(toKey(mintUrl, target.secret)),
-    );
-    if (watchable.length === 0) return;
-    const acquisition = Symbol('proof-watch-acquisition');
-    for (const target of watchable) {
-      const key = toKey(mintUrl, target.secret);
-      this.acquiringKeys.set(key, acquisition);
-      this.targetsByProofKey.set(key, target);
+    const inflight = new Map<string, string>();
+    const owners = new Set<string>();
+    for (const target of targets) {
+      if (target.state === 'inflight') inflight.set(target.secret, target.operationId);
+      else owners.add(target.operationId);
     }
+    const releases: Promise<void>[] = [];
+    for (const watch of previous) {
+      if (!watch || !this.isCurrent(watch) || inflight.get(watch.secret) === watch.operationId)
+        continue;
+      owners.add(watch.operationId);
+      releases.push(this.retire(watch));
+    }
+    await Promise.all([
+      ...releases,
+      this.watchTargets(targets),
+      ...Array.from(owners, (id) => this.sendOperationService.advancePendingOperation(id)),
+    ]);
+  }
+
+  private isCurrent(watch: ProofWatch): boolean {
+    return this.watches.get(toKey(watch.mintUrl, watch.secret)) === watch;
+  }
+
+  private async trackSubscription(mintUrl: string, task: Promise<void>): Promise<void> {
+    this.subscriptionTasks.set(task, mintUrl);
     try {
-      const { secretByYHex, yHexBySecret } = buildYHexMapsForSecrets(
-        watchable.map((target) => target.secret),
-      );
-      const filters = [...secretByYHex.keys()];
-      const subscription = await this.subs.subscribeBatch<ProofStateNotification>(
-        mintUrl,
-        'proof_state',
-        filters,
-        (payload) =>
-          this.runIfActive(async () => {
-            if (payload.state !== 'SPENT') return;
-            const secret = secretByYHex.get(payload.Y);
-            if (!secret) return;
-            const key = toKey(mintUrl, secret);
-            const target = this.targetsByProofKey.get(key);
-            if (!target || this.inflightByKey.has(key)) return;
-            this.inflightByKey.add(key);
-            try {
-              await this.sendOperationService.applyProofStateObservation(target.operationId, [
-                secret,
-              ]);
-              if (this.running && this.targetsByProofKey.get(key) === target) {
-                await this.stopWatching(key);
-              }
-            } catch (err) {
-              this.logger?.warn('Failed to apply Send proof observation', {
-                operationId: target.operationId,
-                mintUrl,
-                err,
-              });
-            } finally {
-              this.inflightByKey.delete(key);
-            }
-          }),
-      );
-      const active = watchable.filter(
-        (target) => this.targetsByProofKey.get(toKey(mintUrl, target.secret)) === target,
-      );
-      if (!this.running || active.length === 0) {
-        await subscription.unsubscribe();
-        return;
-      }
-      // Install cleanup handles synchronously before yielding to stale-filter removal so
-      // concurrent finalization/untrust calls during those awaits find and release them.
-      const activeYs = new Set<string>();
-      const installedHandles = new Map<ProofKey, UnsubscribeHandler>();
-      for (const target of active) {
-        const key = toKey(mintUrl, target.secret);
-        const y = yHexBySecret.get(target.secret)!;
-        activeYs.add(y);
-        const handle: UnsubscribeHandler = () => subscription.removeFilter(y);
-        installedHandles.set(key, handle);
-        this.unsubscribeByKey.set(key, handle);
-      }
-      for (const y of filters) {
-        if (!activeYs.has(y)) await subscription.removeFilter(y);
-      }
-      for (const target of active) {
-        const key = toKey(mintUrl, target.secret);
-        if (!this.running || this.targetsByProofKey.get(key) !== target) {
-          if (this.targetsByProofKey.get(key) === target) {
-            this.targetsByProofKey.delete(key);
-          }
-          const ownedHandle = installedHandles.get(key)!;
-          if (this.unsubscribeByKey.get(key) === ownedHandle) {
-            this.unsubscribeByKey.delete(key);
-          }
-          try {
-            await ownedHandle();
-          } catch (err) {
-            this.logger?.warn('Unsubscribe proof watcher failed', { key, err });
-          }
-        }
-      }
+      await task;
     } finally {
-      for (const target of watchable) {
-        const key = toKey(mintUrl, target.secret);
-        if (this.acquiringKeys.get(key) === acquisition) this.acquiringKeys.delete(key);
+      this.subscriptionTasks.delete(task);
+    }
+  }
+
+  private async watchTargets(targets: SendProofObservationTarget[]): Promise<void> {
+    if (!this.running) return;
+    const claimed: ProofWatch[] = [];
+    for (const target of targets) {
+      const key = toKey(target.mintUrl, target.secret);
+      if (target.state !== 'inflight' || this.watches.has(key)) continue;
+      const watch = { ...target };
+      this.watches.set(key, watch);
+      claimed.push(watch);
+    }
+    if (!claimed.length) return;
+    try {
+      await this.trackSubscription(claimed[0]!.mintUrl, this.acquireProofWatch(claimed));
+    } finally {
+      // A failed or obsolete acquisition must not prevent a later request.
+      for (const watch of claimed) {
+        if (!watch.release && this.isCurrent(watch))
+          this.watches.delete(toKey(watch.mintUrl, watch.secret));
       }
+    }
+  }
+
+  private async acquireProofWatch(claimed: ProofWatch[]): Promise<void> {
+    const mintUrl = claimed[0]!.mintUrl;
+    if (!(await this.mintService.isTrustedMint(mintUrl)) || !this.running) return;
+
+    // A spend can commit during discovery, before these watches can be invalidated.
+    // Recheck each Send by id, which also handles legacy outputs with no local row.
+    const bySecret = new Map(claimed.map((watch) => [watch.secret, watch]));
+    const eligible = new Set<ProofWatch>();
+    for (const id of new Set(claimed.map((watch) => watch.operationId))) {
+      if (!this.running) return;
+      const targets = await this.sendOperationService.getProofObservationTargets(id);
+      for (const target of targets) {
+        const watch = bySecret.get(target.secret);
+        if (watch?.operationId === id && target.state === 'inflight') eligible.add(watch);
+      }
+    }
+    const active = [...eligible].filter((watch) => this.isCurrent(watch));
+    if (!this.running || !active.length) return;
+
+    const { yHexBySecret } = buildYHexMapsForSecrets(active.map((watch) => watch.secret));
+    const byY = new Map(active.map((watch) => [yHexBySecret.get(watch.secret)!, watch]));
+    const subscription = await this.subs.subscribeBatch<ProofStateNotification>(
+      mintUrl,
+      'proof_state',
+      [...byY.keys()],
+      ({ Y, state }) => {
+        const watch = byY.get(Y);
+        if (state === 'SPENT' && watch) this.runIfActive(() => this.observeSpent(watch));
+      },
+    );
+
+    // A watch can retire during acquisition. Install every live release before awaiting
+    // stale filter cleanup so a concurrent retirement can release its own filter.
+    const stale: string[] = [];
+    for (const [y, watch] of byY) {
+      if (this.isCurrent(watch)) watch.release = () => subscription.removeFilter(y);
+      else stale.push(y);
+    }
+    if (stale.length === byY.size) return subscription.unsubscribe();
+    await Promise.all(stale.map((y) => subscription.removeFilter(y)));
+  }
+
+  private async observeSpent(watch: ProofWatch): Promise<void> {
+    if (!this.isCurrent(watch)) return;
+    if (watch.processing) {
+      watch.repeated = true;
+      return;
+    }
+    watch.processing = true;
+    try {
+      // Coalesce overlapping SPENT notifications. If application fails, the duplicate
+      // is still evidence for a new attempt as long as this Send owns the proof.
+      do {
+        watch.repeated = false;
+        await this.applySpent(watch);
+      } while (watch.repeated && this.running && this.isCurrent(watch));
+    } finally {
+      watch.processing = false;
+    }
+  }
+
+  private async applySpent(watch: ProofWatch): Promise<void> {
+    const { operationId, mintUrl, secret } = watch;
+    try {
+      await this.sendOperationService.applyProofStateObservation(operationId, [secret]);
+      await this.retire(watch);
+    } catch (err) {
+      this.logger?.warn('Failed to apply Send proof observation', { operationId, mintUrl, err });
+      if (!this.running || !this.isCurrent(watch)) return;
+      // Preserve a valid watch on transient failure, but drop stale ownership.
+      const current = await this.sendOperationService.getProofObservationTargets(operationId);
+      if (!current.some((proof) => proof.secret === secret && proof.state === 'inflight'))
+        await this.retire(watch);
     }
   }
 
@@ -349,51 +304,31 @@ export class ProofStateWatcherService {
     }
   }
 
-  private async stopWatching(key: ProofKey): Promise<void> {
-    this.targetsByProofKey.delete(key);
-    const unsubscribe = this.unsubscribeByKey.get(key);
-    if (!unsubscribe) return;
+  private async retire(watch: ProofWatch): Promise<void> {
+    if (!this.isCurrent(watch)) return;
+    this.watches.delete(toKey(watch.mintUrl, watch.secret));
+    if (!watch.release) return;
     try {
-      await unsubscribe();
+      await this.trackSubscription(watch.mintUrl, watch.release());
     } catch (err) {
-      this.logger?.warn('Unsubscribe proof watcher failed', { key, err });
-    } finally {
-      if (this.unsubscribeByKey.get(key) === unsubscribe) this.unsubscribeByKey.delete(key);
+      this.logger?.warn('Failed to unsubscribe proof watcher', { mintUrl: watch.mintUrl, err });
     }
+  }
+
+  private async retireWatches(matches: (watch: ProofWatch) => boolean): Promise<void> {
+    const watches = [...this.watches.values()].filter(matches);
+    await Promise.all(watches.map((watch) => this.retire(watch)));
   }
 
   async stopWatchingMint(mintUrl: string): Promise<void> {
     this.logger?.info('Stopping all proof watchers for mint', { mintUrl });
-    const prefix = `${mintUrl}::`;
-    const keysToStop: ProofKey[] = [];
-
-    // Revoke targets before waiting for cleanup, including targets whose acquisition is pending.
-    for (const [key, target] of this.targetsByProofKey) {
-      if (target.mintUrl === mintUrl) this.targetsByProofKey.delete(key);
+    // Drain only the revoked subscriptions. A replacement can start during cleanup.
+    const pending: Promise<void>[] = [];
+    for (const [task, mint] of this.subscriptionTasks) {
+      if (mint === mintUrl) pending.push(task);
     }
-    // A revoked acquisition no longer owns its keys: a later request may acquire them again, and the
-    // revoked one releases its late subscription because its targets are gone.
-    for (const key of this.acquiringKeys.keys()) {
-      if (key.startsWith(prefix)) this.acquiringKeys.delete(key);
-    }
-
-    for (const key of this.unsubscribeByKey.keys()) {
-      if (key.startsWith(prefix)) {
-        keysToStop.push(key);
-      }
-    }
-
-    // Also clear inflight tracking for this mint
-    for (const key of this.inflightByKey) {
-      if (key.startsWith(prefix)) {
-        this.inflightByKey.delete(key);
-      }
-    }
-
-    for (const key of keysToStop) {
-      await this.stopWatching(key);
-    }
-
-    this.logger?.info('Stopped proof watchers for mint', { mintUrl, count: keysToStop.length });
+    await this.retireWatches((watch) => watch.mintUrl === mintUrl);
+    await Promise.allSettled(pending);
+    this.logger?.info('Stopped proof watchers for mint', { mintUrl });
   }
 }
