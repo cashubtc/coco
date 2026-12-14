@@ -10,7 +10,8 @@ import {
   loadClientCredential,
   type ClientCapability,
 } from '../../src/credentials.js';
-import { buildRoutes, createRouteHandlers } from '../../src/routes.js';
+import type { AppLogger } from '../../src/utils/logger.js';
+import { buildFallbackHandler, buildRoutes, createRouteHandlers } from '../../src/routes.js';
 import { CocodRuntime } from '../../src/runtime.js';
 import { registerConfiguredMint } from '../../src/utils/wallet.js';
 import { mnemonicToSeedSync } from '@scure/bip39';
@@ -43,7 +44,7 @@ export interface WalletHarness {
   call(
     method: 'GET' | 'POST',
     path: string,
-    options?: { body?: unknown; headers?: Record<string, string>; credential?: string },
+    options?: { body?: unknown; headers?: Record<string, string>; credential?: string | null },
   ): Promise<Response>;
   readOnlyCredential(): Promise<string>;
   setCapabilities(capabilities: ClientCapability[]): Promise<void>;
@@ -66,6 +67,9 @@ export async function startWalletHarness(
     passphrase?: string;
     npcBaseUrl?: string;
     eventKeepAliveIntervalMs?: number;
+    uninitialized?: boolean;
+    logger?: AppLogger;
+    isAcceptingWork?: () => boolean;
   } = {},
 ): Promise<WalletHarness> {
   const directory = await mkdtemp(join(tmpdir(), 'cocod-v1-wallet-'));
@@ -124,8 +128,10 @@ export async function startWalletHarness(
   });
   cleanups.push(async () => database?.close());
   cleanups.push(() => runtime.dispose());
-  await runtime.initializeWallet({ mintUrl: mint.url, passphrase: options.passphrase });
-  await runtime.startSession({ passphrase: options.passphrase }).completion;
+  if (!options.uninitialized) {
+    await runtime.initializeWallet({ mintUrl: mint.url, passphrase: options.passphrase });
+    await runtime.startSession({ passphrase: options.passphrase }).completion;
+  }
 
   const credentialDirectory = join(directory, '.cocod', 'credentials');
   const paths = {
@@ -136,17 +142,29 @@ export async function startWalletHarness(
   const credentials = await AdministrativeCredential.loadOrBootstrap(paths);
   const adminCredential = await loadClientCredential(paths.clientCredentialFile);
   const shutdown = { request: () => Promise.reject(new Error('unexpected')) };
+  const availability = { isAcceptingWork: options.isAcceptingWork };
   const server = startTcpTestServer({
     routes: {
-      ...buildRoutes(createRouteHandlers(runtime), runtime, credentials),
+      ...buildRoutes(
+        createRouteHandlers(runtime),
+        runtime,
+        credentials,
+        options.logger,
+        availability,
+      ),
       ...buildV1Routes(
-        createV1RouteDefinitions(runtime, '0.0.17', shutdown, undefined, {
+        createV1RouteDefinitions(runtime, '0.0.17', shutdown, options.logger, {
           eventKeepAliveIntervalMs: options.eventKeepAliveIntervalMs,
         }),
         credentials,
+        options.logger,
+        availability,
       ),
     },
-    fetch: buildV1FallbackHandler(credentials, async () => new Response('legacy', { status: 404 })),
+    fetch: buildV1FallbackHandler(
+      credentials,
+      buildFallbackHandler(runtime, credentials, options.logger, availability),
+    ),
   });
   cleanups.push(() => server.stop(true));
   const url = server.url.toString().replace(/\/$/, '');
@@ -180,7 +198,9 @@ export async function startWalletHarness(
       fetch(`${url}${path}`, {
         method,
         headers: {
-          Authorization: `Bearer ${callOptions.credential ?? adminCredential}`,
+          ...(callOptions.credential === null
+            ? {}
+            : { Authorization: `Bearer ${callOptions.credential ?? adminCredential}` }),
           ...(callOptions.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...callOptions.headers,
         },
