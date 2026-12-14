@@ -349,6 +349,36 @@ describe.each(['memory', 'sqlite'] as const)('Manager reconciliation (%s)', (ada
     }
   });
 
+  it('rejects unknown modes before polling or issuing a paid intent', async () => {
+    const remote = await quote('paid');
+    const op = await prepare('paid');
+    remote.amountPaid = 8;
+    // @ts-expect-error JavaScript callers can supply an invalid mode.
+    await expect(h.coco.reconcile({ mode: 'repiar' })).rejects.toThrow(TypeError);
+    expect(paths()).toEqual([]);
+    expect((await h.coco.ops.mint.get(op.id))?.state).toBe('pending');
+  });
+
+  it('continues to paid Mint Operations when Send recovery cleans up the same init row', async () => {
+    const remote = await quote('paid');
+    const op = await prepare('paid');
+    remote.amountPaid = 8;
+    await h.repo.sendOperationRepository.create({
+      id: 'legacy',
+      state: 'init',
+      mintUrl,
+      amount: op.amount,
+      unit: 'sat',
+      method: 'default',
+      methodData: {},
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    await Promise.all([h.coco.reconcile(), h.coco.ops.send.recovery.run()]);
+    expect(await h.coco.ops.send.get('legacy')).toBeNull();
+    expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
+  });
+
   it('shares repair and lets full callers continue once while repair callers return', async () => {
     await interruptBatch();
     await quote('waiting');

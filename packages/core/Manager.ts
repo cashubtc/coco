@@ -683,10 +683,13 @@ export class Manager {
    * pending checks runs after them so it can discover newly interrupted operations.
    *
    * Does not restart subscriptions, rescan for new work or wait for automatic claims.
-   * Rejects on discovery failures or if disposal has already started.
+   * Rejects on an invalid mode, on discovery failures or if disposal has already started.
    */
   async reconcile({ mode = 'full' }: ReconcileOptions = {}): Promise<void> {
     if (this.disposed) throw new Error('Manager is disposed');
+    if (mode !== 'full' && mode !== 'repair') {
+      throw new TypeError("Reconciliation mode must be 'full' or 'repair'");
+    }
     while (this.fullPass) {
       if (mode === 'full') return this.fullPass;
       if (this.repairPass) return this.repairPass;
