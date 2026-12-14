@@ -16,9 +16,7 @@ export function installMintSwapProtocol(fixture: Awaited<ReturnType<typeof mintS
   spyOn(MintService.prototype, 'refreshAndCommitIfStale').mockImplementation(
     deps.mintService.refreshAndCommitIfStale,
   );
-  spyOn(WalletService.prototype, 'getWalletWithActiveKeysetId').mockImplementation(
-    deps.walletService.getWalletWithActiveKeysetId,
-  );
+  spyOn(WalletService.prototype, 'getWallet').mockImplementation(deps.walletService.getWallet);
   spyOn(KeyRingService.prototype, 'allocateAndCommitMintQuoteKeyPair').mockImplementation(
     deps.keyRingService.allocateAndCommitMintQuoteKeyPair,
   );

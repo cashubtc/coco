@@ -75,6 +75,10 @@ export class MeltOpsApi<TSupported extends MeltMethod = DefaultSupportedMeltMeth
    *
    * Accepts either a prepared operation object or its ID. The latest operation
    * state is always reloaded before execution.
+   *
+   * A prepared Melt whose saved change or pre-swap outputs use a keyset that stored mint metadata
+   * marks inactive is refused before swap or payment submission with `OutputKeysetInactiveError`,
+   * leaving the operation `prepared` and cancellable.
    */
   async execute(
     operationOrId: MeltOperation | string,

@@ -81,7 +81,7 @@ export interface MintSwapOperationServiceDependencies {
   destinationQueries: Pick<MintOperationRepository, 'getById'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   keyRingService: Pick<KeyRingService, 'allocateAndCommitMintQuoteKeyPair'>;
   quoteLifecycle: Pick<
     QuoteLifecycle,
@@ -433,7 +433,7 @@ export class MintSwapOperationService {
     };
     let inputs: Proof[] = inputProofs;
     if (source.needsSwap) {
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         source.mintUrl,
         source.unit,
         this.deferPublication(parent.id),
@@ -584,7 +584,7 @@ export class MintSwapOperationService {
     );
     if (stored.length === secrets.length) return false;
     if (stored.length) throw new Error('Pre-swap restoration is incomplete');
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
       this.deferPublication(parent.id),
@@ -688,7 +688,7 @@ export class MintSwapOperationService {
     try {
       // Paid source value must remain redeemable through this persisted quote and output plan.
       // The scoped authorization below validates funding and ownership without restoring trust.
-      const observedQuote = await this.observeDestination(parent, observation);
+      let observedQuote = await this.observeDestination(parent, observation);
       if (!observedQuote) return parent;
       let now = this.now();
       parent = await this.commit(parent.id, (tx) =>
@@ -697,12 +697,18 @@ export class MintSwapOperationService {
       if (parent.state === 'completed' || parent.state === 'needs_attention') return parent;
       let newlyAuthorized = false;
       if (parent.state === 'destination_funded') {
+        await this.dependencies.mintService.refreshAndCommitIfStale(
+          parent.destinationMintUrl,
+          this.deferPublication(parent.id),
+        );
         now = this.now();
         const result = await this.commit(parent.id, (tx) =>
           tx.perform(beginMintSwapDestination, { id: parent.id, now }),
         );
         parent = result.operation;
-        newlyAuthorized = result.changed;
+        // Authorization may see completed accounting that arrived after preflight.
+        if (result.completedQuote) observedQuote = result.completedQuote;
+        newlyAuthorized = result.changed && !result.completedQuote;
       }
       const child = await this.dependencies.destinationQueries.getById(
         parent.destinationOperationId,
@@ -710,7 +716,7 @@ export class MintSwapOperationService {
       if (parent.state !== 'destination_pending' || child?.state !== 'executing') return parent;
       const operation = child as ExecutingMintOperation<'bolt11'>;
       const handler = this.dependencies.mintHandlerProvider.get('bolt11');
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,
         operation.unit,
         this.deferPublication(parent.id),
@@ -779,7 +785,7 @@ export class MintSwapOperationService {
       operation.mintUrl,
       this.deferPublication(parent.id),
     );
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
       this.deferPublication(parent.id),

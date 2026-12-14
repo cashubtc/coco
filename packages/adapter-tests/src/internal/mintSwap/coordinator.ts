@@ -1147,10 +1147,10 @@ export function runMintSwapCoordinatorContract(
       expect((await fixture.service().execute('swap')).state).toBe('source_pending');
       expect(fixture.requests).toEqual(['swap']);
       let complete = false;
-      const getWallet = fixture.dependencies.walletService.getWalletWithActiveKeysetId;
-      fixture.dependencies.walletService.getWalletWithActiveKeysetId = async (...args) => {
-        const original = await getWallet(...args);
-        const wallet = {
+      const getWallet = fixture.dependencies.walletService.getWallet;
+      fixture.dependencies.walletService.getWallet = async (...args) => {
+        await getWallet(...args);
+        return {
           checkProofsStates: async (proofs: Array<{ secret: string }>) =>
             proofs.map((proof) => ({
               state: proof.secret === 'generated-original' ? 'SPENT' : 'UNSPENT',
@@ -1180,7 +1180,6 @@ export function runMintSwapCoordinatorContract(
             },
           },
         } as unknown as Wallet;
-        return { ...original, wallet };
       };
       fixture.setSourceState('UNPAID');
       await fixture.repositories.mintRepository.setMintTrusted(sourceUrl, false);
@@ -1225,6 +1224,46 @@ export function runMintSwapCoordinatorContract(
       expect(parent.retry.attemptCount).toBe(1);
       expect((await fixture.service().cancel('swap')).state).toBe('destination_funded');
     });
+
+    for (const timing of ['before preflight', 'after preflight'] as const) {
+      it(`keeps a funded destination pending when its outputs rotate ${timing}`, async () => {
+        await fixture.create();
+        await fixture.prepare();
+        fixture.setDestinationState('UNPAID');
+        expect((await fixture.service().execute('swap')).state).toBe('destination_funded');
+        const retire = async () => {
+          const original = await fixture.repositories.keysetRepository.getKeysetById(
+            destinationUrl,
+            keys.id,
+          );
+          await fixture.repositories.keysetRepository.updateKeyset({ ...original!, active: false });
+          const next = createNewMintKeys(5, new Uint8Array(32).fill(8));
+          await fixture.repositories.keysetRepository.addKeyset({
+            ...original!,
+            id: next.keysetId,
+            keypairs: serializeMintKeys(next.pubKeys),
+            active: true,
+          });
+        };
+        if (timing === 'before preflight') await retire();
+        else {
+          const refresh = fixture.dependencies.mintService.refreshAndCommitIfStale;
+          fixture.dependencies.mintService.refreshAndCommitIfStale = async (...args) => {
+            const snapshot = await refresh(...args);
+            if (args[0] === destinationUrl) await retire();
+            return snapshot;
+          };
+        }
+        fixture.setDestinationState('PAID');
+
+        expect((await fixture.service().reconcile('swap')).state).toBe('destination_funded');
+        expect(
+          (await fixture.repositories.mintOperationRepository.getById('destination-child'))?.state,
+        ).toBe('pending');
+        expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
+        expect(fixture.requests).not.toContain('mint');
+      });
+    }
 
     it('recovers a lost issuance response through the child handler without replacing outputs', async () => {
       await fixture.create();
@@ -1412,7 +1451,11 @@ export function runMintSwapCoordinatorContract(
       expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
     });
 
-    for (const interrupted of ['before issuance', 'after a lost issuance response'] as const) {
+    for (const interrupted of [
+      'before issuance',
+      'after a lost issuance response',
+      'with a complete quote',
+    ] as const) {
       it(`recovers paid destination value ${interrupted} after trust revocation`, async () => {
         const { repositories, dependencies } = fixture;
         const generated = createNewMintKeys(5, new Uint8Array(32).fill(7));
@@ -1453,7 +1496,7 @@ export function runMintSwapCoordinatorContract(
           output.toProof(signatures[i]!, destinationKeys),
         );
         let remoteState: 'UNPAID' | 'PAID' | 'ISSUED' =
-          interrupted === 'before issuance' ? 'UNPAID' : 'PAID';
+          interrupted === 'after a lost issuance response' ? 'PAID' : 'UNPAID';
         // Exercise the real destination handler, quote observations, key lookup and restoration
         // against simulated mint responses, including issuance succeeding before a lost reply.
         const keyRing = new KeyRingService(
@@ -1483,49 +1526,46 @@ export function runMintSwapCoordinatorContract(
             state: remoteState,
           });
         }) as MintAdapter['checkMintQuote'];
-        const getWallet = dependencies.walletService.getWalletWithActiveKeysetId;
-        dependencies.walletService.getWalletWithActiveKeysetId = async (...args) => {
-          const original = await getWallet(...args);
+        const getWallet = dependencies.walletService.getWallet;
+        dependencies.walletService.getWallet = async (...args) => {
+          await getWallet(...args);
           return {
-            ...original,
-            wallet: {
-              mintProofs: async (
-                ...[method, amount, quote, signingOptions, outputData]: Parameters<
-                  Wallet['mintProofs']
-                >
-              ) => {
-                expect(method).toBe('bolt11');
-                const quoteId = quote.quote;
+            mintProofs: async (
+              ...[method, amount, quote, signingOptions, outputData]: Parameters<
+                Wallet['mintProofs']
+              >
+            ) => {
+              expect(method).toBe('bolt11');
+              const quoteId = quote.quote;
+              expect(fixture.transactionActive).toBe(false);
+              expect(Amount.from(amount).equals(destination.amount)).toBe(true);
+              expect(quoteId).toBe(destination.quoteId);
+              expect(signingOptions).toEqual({
+                privkey: '01'.repeat(32),
+                keysetId: destinationKeys.id,
+              });
+              expect(outputData).toEqual({ type: 'custom', data: outputs });
+              remoteState = 'ISSUED';
+              fixture.requests.push('mint');
+              if (interrupted === 'after a lost issuance response')
+                throw new Error('Lost issuance response');
+              return issuedProofs;
+            },
+            mint: {
+              restore: async ({ outputs: requested }: { outputs: typeof blindedMessages }) => {
                 expect(fixture.transactionActive).toBe(false);
-                expect(Amount.from(amount).equals(destination.amount)).toBe(true);
-                expect(quoteId).toBe(destination.quoteId);
-                expect(signingOptions).toEqual({
-                  privkey: '01'.repeat(32),
-                  keysetId: destinationKeys.id,
-                });
-                expect(outputData).toEqual({ type: 'custom', data: outputs });
-                remoteState = 'ISSUED';
-                fixture.requests.push('mint');
-                if (interrupted === 'after a lost issuance response')
-                  throw new Error('Lost issuance response');
-                return issuedProofs;
+                expect(requested).toEqual(blindedMessages);
+                expect(remoteState).toBe('ISSUED');
+                fixture.requests.push('restore-mint');
+                return { outputs: blindedMessages, signatures };
               },
-              mint: {
-                restore: async ({ outputs: requested }: { outputs: typeof blindedMessages }) => {
-                  expect(fixture.transactionActive).toBe(false);
-                  expect(requested).toEqual(blindedMessages);
-                  expect(remoteState).toBe('ISSUED');
-                  fixture.requests.push('restore-mint');
-                  return { outputs: blindedMessages, signatures };
-                },
-              },
-              checkProofsStates: async (proofs: Proof[]) => {
-                expect(fixture.transactionActive).toBe(false);
-                expect(proofs).toEqual(issuedProofs);
-                return proofs.map(() => ({ state: 'UNSPENT' }));
-              },
-            } as unknown as Wallet,
-          };
+            },
+            checkProofsStates: async (proofs: Proof[]) => {
+              expect(fixture.transactionActive).toBe(false);
+              expect(proofs).toEqual(issuedProofs);
+              return proofs.map(() => ({ state: 'UNSPENT' }));
+            },
+          } as unknown as Wallet;
         };
         const lifecycle = new QuoteLifecycle({
           ...dependencies,
@@ -1542,11 +1582,14 @@ export function runMintSwapCoordinatorContract(
           recordMintQuoteSnapshot: lifecycle.recordMintQuoteSnapshot.bind(lifecycle),
         };
         expect((await fixture.service().execute('swap')).state).toBe(
-          interrupted === 'before issuance' ? 'destination_funded' : 'destination_pending',
+          interrupted === 'after a lost issuance response'
+            ? 'destination_pending'
+            : 'destination_funded',
         );
         const mint = await repositories.mintRepository.getMintByUrl(destinationUrl);
         await repositories.mintRepository.addOrUpdateMint({ ...mint, trusted: false });
         if (interrupted === 'before issuance') remoteState = 'PAID';
+        if (interrupted === 'with a complete quote') remoteState = 'ISSUED';
         fixture.setTime(20_000);
         await fixture.service().recoverDue();
         fixture.setTime(40_000);
@@ -1572,10 +1615,12 @@ export function runMintSwapCoordinatorContract(
         expect(proofs.every((proof) => proof.createdByOperationId === destination.id)).toBe(true);
         expect(proofs.map((proof) => proof.C)).toEqual(issuedProofs.map((proof) => proof.C));
         expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
-        expect(fixture.requests.filter((request) => request === 'mint')).toHaveLength(1);
+        expect(fixture.requests.filter((request) => request === 'mint')).toHaveLength(
+          interrupted === 'with a complete quote' ? 0 : 1,
+        );
         expect(fixture.requests).not.toContain('destination-quote');
         expect(fixture.requests).not.toContain('allocate-key');
-        if (interrupted === 'after a lost issuance response')
+        if (interrupted !== 'before issuance')
           expect(fixture.requests.filter((request) => request === 'restore-mint')).toHaveLength(1);
       });
     }

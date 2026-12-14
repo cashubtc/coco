@@ -7,7 +7,7 @@ import {
 } from '@cashu/cashu-ts';
 import type { MintService } from '@core/services/MintService.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import { assertSubmittableOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import { feeCoveredSendAmount } from '@core/proofs/ProofSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
@@ -68,6 +68,7 @@ import {
 import {
   MintOperationError,
   UnknownMintError,
+  OutputKeysetInactiveError,
   ProofValidationError,
   OperationInProgressError,
   SendOperationConflictError,
@@ -393,10 +394,16 @@ export class SendOperationService {
     if (!operation.outputData) {
       throw new Error('Missing output data for swap operation');
     }
-    const remote = this.remote.open(
-      await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl),
+    const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    assertSubmittableOutputKeysets(
+      'send',
+      operation.id,
+      operation.mintUrl,
+      metadata.keysets,
       operation.unit,
+      operation.outputData,
     );
+    const remote = this.remote.open(metadata, operation.unit);
     const updatedAt = Date.now();
     const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
     const begun = await this.transactionRunner.run((tx) =>
@@ -511,8 +518,15 @@ export class SendOperationService {
   async send(mintUrl: string, amount: UnitAmount): Promise<Token> {
     const initOp = await this.init(mintUrl, amount);
     const preparedOp = await this.prepare(initOp);
-    const { token } = await this.execute(preparedOp);
-    return token;
+    try {
+      const { token } = await this.execute(preparedOp);
+      return token;
+    } catch (error) {
+      if (error instanceof OutputKeysetInactiveError) {
+        await this.rollback(preparedOp.id, error.message).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   /**

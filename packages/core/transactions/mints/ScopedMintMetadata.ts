@@ -1,6 +1,7 @@
 import { Amount, isBlsKeyset } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, UnknownMintError } from '@core/models/Error.ts';
+import { checkOutputKeysets } from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadataApplyResult, MintMetadataObservation } from '@core/mints/MintMetadata.ts';
 import type { MintRepository, KeysetRepository } from '@core/repositories';
 
@@ -10,7 +11,19 @@ export interface ScopedMintMetadata {
   assertCanMelt(mintUrl: string, method: string, unit: string): Promise<void>;
   assertTrusted(mintUrl: string): Promise<void>;
   assertSupports(mintUrl: string, nuts: readonly (7 | 9 | 20)[]): Promise<void>;
-  applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult>;
+  applyObservation(
+    observation: MintMetadataObservation,
+    options?: { force?: boolean; trustNewMint?: boolean },
+  ): Promise<MintMetadataApplyResult>;
+  /**
+   * Return inactive keysets, including those omitted by the mint. Missing or unverifiable
+   * stored keys block authorization without permitting a replacement.
+   */
+  findInactiveKeysets(
+    mintUrl: string,
+    unit: string,
+    keysetIds: readonly string[],
+  ): Promise<string[]>;
 }
 
 /** Cache persistence shared by owning transactions; remote metadata cannot change mint trust. */
@@ -66,10 +79,32 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
     }
   }
 
-  async applyObservation(observation: MintMetadataObservation): Promise<MintMetadataApplyResult> {
+  async findInactiveKeysets(
+    mintUrl: string,
+    unit: string,
+    keysetIds: readonly string[],
+  ): Promise<string[]> {
+    const stored = [];
+    for (const id of keysetIds) {
+      const keyset = await this.keysets.getKeysetById(mintUrl, id);
+      if (keyset) stored.push(keyset);
+    }
+    return checkOutputKeysets(mintUrl, stored, unit, keysetIds);
+  }
+
+  async applyObservation(
+    observation: MintMetadataObservation,
+    options?: { force?: boolean; trustNewMint?: boolean },
+  ): Promise<MintMetadataApplyResult> {
     const current = await this.mints.findMintByUrl(observation.mintUrl);
-    // Request timestamps have second precision, so keep the first commit on ties.
-    if (current && current.updatedAt >= observation.observedAt) {
+    // Request timestamps have second precision, so keep the first commit on ties unless the
+    // caller forced a refresh (for example, after a keyset rejection invalidated the cache).
+    if (
+      current &&
+      (options?.force
+        ? current.updatedAt > observation.observedAt
+        : current.updatedAt >= observation.observedAt)
+    ) {
       return {
         applied: false,
         metadata: {
@@ -80,6 +115,16 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
         },
       };
     }
+    // Omission retires a keyset but retains its keys for Restore. A failed verification
+    // leaves the last verified entry unchanged, including its activity status.
+    const advertised = new Set(
+      observation.advertisedKeysetIds ?? observation.keysets.map(({ id }) => id),
+    );
+    for (const stored of await this.keysets.getKeysetsByMintUrl(observation.mintUrl)) {
+      if (stored.active && !isBlsKeyset(stored.id) && !advertised.has(stored.id)) {
+        await this.keysets.updateKeyset({ ...stored, active: false });
+      }
+    }
     for (const keyset of observation.keysets) {
       await this.keysets.addKeyset(keyset);
     }
@@ -87,7 +132,7 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
       ...(current ?? {
         mintUrl: observation.mintUrl,
         name: observation.mintUrl,
-        trusted: false,
+        trusted: options?.trustNewMint ?? false,
         createdAt: observation.observedAt,
       }),
       mintInfo: observation.mintInfo,

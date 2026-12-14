@@ -94,7 +94,7 @@ export interface BatchMintOperationServiceDependencies {
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
   >;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   keyRingService: Pick<KeyRingService, 'getMintQuoteKeyPair'>;
   loadSeed: () => Promise<Uint8Array>;
   eventBus: EventBus<CoreEvents>;
@@ -324,7 +324,7 @@ export class BatchMintOperationService {
     let proofs: Proof[];
     let submitted = false;
     try {
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,
         operation.unit,
       );
@@ -475,7 +475,7 @@ export class BatchMintOperationService {
 
   private async restoreOutputs(operation: BatchMintOperation): Promise<Proof[]> {
     const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
     );
