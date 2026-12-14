@@ -6,6 +6,7 @@ on:
       - master
     paths:
       - 'packages/cocod/**'
+      - 'scripts/test-integration.sh'
       - 'packages/core/**'
       - 'packages/sql-storage/**'
       - 'packages/sqlite-bun/**'
@@ -15,6 +16,7 @@ on:
   pull_request:
     paths:
       - 'packages/cocod/**'
+      - 'scripts/test-integration.sh'
       - 'packages/core/**'
       - 'packages/sql-storage/**'
       - 'packages/sqlite-bun/**'
@@ -40,5 +42,13 @@ jobs:
       - name: Build workspace packages
         run: bun run build
 
+      - name: Check cocod types and OpenAPI
+        run: |
+          bun run --filter='cocod' typecheck
+          bun run --filter='cocod' check:interface
+
       - name: Run cocod tests
         run: bun run --filter='cocod' test
+
+      - name: Exercise funded cocod workflows with a disposable sat Mint
+        run: bun run test:integration cocod

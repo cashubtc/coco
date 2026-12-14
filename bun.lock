@@ -45,6 +45,7 @@
       },
       "devDependencies": {
         "@cashu/cashu-ts": "5.0.0-rc.13",
+        "fake-bolt11": "0.1.1",
       },
       "peerDependencies": {
         "@cashu/coco-core": "workspace:*",

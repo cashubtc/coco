@@ -27,3 +27,4 @@ export const openApiDocumentSchema = namedSchema(
 );
 
 export * from './resources/wallet-schemas.js';
+export * from './resources/quote-operation-schemas.js';

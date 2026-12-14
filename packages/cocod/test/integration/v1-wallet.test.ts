@@ -1,13 +1,17 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { Amount, type CoreProof, type SendOperation } from '@cashu/coco-core';
 
 import type { BalancesDocument, HistoryDocument, PageDocument } from '../../src/v1/http.js';
 import { startFakeNpc } from '../helpers/fake-npc.js';
-import { addWalletCleanup, startWalletHarness, UNREACHABLE_MINT } from '../helpers/v1-wallet.js';
+import {
+  addWalletCleanup,
+  cleanupWalletHarnesses,
+  errorOf,
+  startWalletHarness,
+  UNREACHABLE_MINT,
+} from '../helpers/v1-wallet.js';
 
-async function errorOf(response: Response) {
-  return ((await response.json()) as { error: Record<string, unknown> }).error;
-}
+afterEach(cleanupWalletHarnesses);
 
 describe('v1 balances, Known Mints, and history over a real Coco Session', () => {
   test('all Wallet resources require a running Session', async () => {
