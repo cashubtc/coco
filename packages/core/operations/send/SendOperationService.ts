@@ -1053,6 +1053,7 @@ export class SendOperationService {
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(cleanupLegacySendInit, op.id),
     );
+    if (!result) return;
     if (result.releasedProofSecrets.length > 0) {
       this.eventBus.emit('proofs:released', {
         mintUrl: result.mintUrl,

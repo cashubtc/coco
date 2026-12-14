@@ -48,6 +48,37 @@ describe.each(['memory', 'sqlite'] as const)('Send and Batch Mint recovery (%s)'
     return h.coco.ops.send.prepare({ mintUrl, amount: 8, forceSwap });
   }
 
+  it('ignores a stale init snapshot after another sweep released its reservation', async () => {
+    const sends = h.repo.sendOperationRepository;
+    const input = { ...proof('reserved', 8), usedByOperationId: 'legacy' };
+    await sends.create({
+      id: 'legacy',
+      state: 'init',
+      mintUrl,
+      amount: input.amount,
+      unit: 'sat',
+      method: 'default',
+      methodData: {},
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    await h.repo.proofRepository.saveProofs(mintUrl, [input]);
+    const snapshot = await sends.getByState('init');
+    const released: string[] = [];
+    h.coco.on('proofs:released', ({ secrets }) => {
+      released.push(...secrets);
+    });
+    await h.coco.ops.send.recovery.run();
+
+    // The overlapping sweep enumerated before the first transaction committed.
+    const read = sends.getByState.bind(sends);
+    sends.getByState = async (state) => (state === 'init' ? snapshot : read(state));
+    await h.coco.ops.send.recovery.run();
+    expect(await h.coco.ops.send.get('legacy')).toBeNull();
+    expect(released).toEqual(['reserved']);
+    expect(paths()).toEqual([]);
+  });
+
   it('checks just the requested pending Send and sweeps only the remaining recipient', async () => {
     const { send } = h.coco.ops;
     const first = await prepare('first');

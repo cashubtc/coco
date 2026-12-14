@@ -981,12 +981,11 @@ export const recoverLegacyExactSend = defineTransition<
   };
 });
 
-export const cleanupLegacySendInit = defineTransition<string, CleanupLegacySendInitResult>(
+export const cleanupLegacySendInit = defineTransition<string, CleanupLegacySendInitResult | null>(
   async (tx, operationId) => {
     const current = await tx.sendOperations.getById(operationId);
-    if (!current || current.state !== 'init') {
-      throw new SendOperationConflictError(operationId, 'Legacy Send init operation not found');
-    }
+    // Another recovery pass can finish cleanup between enumeration and this transaction.
+    if (current?.state !== 'init') return null;
     const operationProofs = await tx.proofs.getProofsByOperationId(current.mintUrl, current.id);
     const ownedSecrets = operationProofs
       .filter((proof) => proof.usedByOperationId === current.id)
