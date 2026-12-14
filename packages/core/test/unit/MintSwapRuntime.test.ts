@@ -6,8 +6,6 @@ import { MemoryMintSwapOperationRepository } from '../../repositories/memory/Mem
 import { MintSwapIntentConflictError } from '../../operations/mintSwap/MintSwapErrors.ts';
 import { MeltBolt11Handler } from '../../infra/handlers/melt/MeltBolt11Handler.ts';
 import { MintBolt11Handler } from '../../infra/handlers/mint/MintBolt11Handler.ts';
-import type { MeltOperationService } from '../../operations/melt/MeltOperationService.ts';
-import type { MintOperationService } from '../../operations/mint/MintOperationService.ts';
 import { MintService } from '../../services/MintService.ts';
 import { beginMintSwapSource } from '../../operations/mintSwap/MintSwapTransitions.ts';
 import { mintSwapFixture } from '../../../adapter-tests/src/internal/mintSwap/fixture.ts';
@@ -31,7 +29,6 @@ describe('Mint Swap Manager runtime', () => {
     options: {
       automatic?: boolean;
       prepare?: boolean;
-      plugins?: CocoConfig['plugins'];
       logger?: CocoConfig['logger'];
     } = {},
   ) {
@@ -46,7 +43,6 @@ describe('Mint Swap Manager runtime', () => {
       repo,
       seedGetter: fixture.dependencies.loadSeed,
       ...mintSwapRuntimeConfig,
-      plugins: options.plugins,
       logger: options.logger,
       processors: {
         ...mintSwapRuntimeConfig.processors,
@@ -80,12 +76,12 @@ describe('Mint Swap Manager runtime', () => {
   for (const automatic of [undefined, false]) {
     it(`prepares and executes with ${automatic === false ? 'background processing disabled' : 'default configuration'}`, async () => {
       const { manager, fixture } = await setup({ automatic });
-      const hints: Array<{ revision: number; state: string }> = [];
-      manager.on('mint-swap:updated', async (hint) => {
-        expect((await manager.ops.mintSwap.get(hint.operationId))!.revision).toBeGreaterThanOrEqual(
-          hint.revision,
-        );
-        hints.push(hint);
+      const hints: Array<{ revision: number; stored: Promise<number> }> = [];
+      manager.on('mint-swap:updated', ({ operationId, revision }) => {
+        hints.push({
+          revision,
+          stored: manager.ops.mintSwap.get(operationId).then((op) => op!.revision),
+        });
       });
       const prepared = await manager.ops.mintSwap.prepare({
         ...fixture.parent,
@@ -107,8 +103,25 @@ describe('Mint Swap Manager runtime', () => {
       expect((await manager.ops.mintSwap.execute('swap')).state).toBe('completed');
       expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
       expect((await manager.ops.mintSwap.waitForOutcome('swap')).status).toBe('completed');
+      for (const { revision, stored } of hints) {
+        expect(await stored).toBeGreaterThanOrEqual(revision);
+      }
     });
   }
+
+  it('prepares on keysets that older releases stored without a unit', async () => {
+    const { repo, manager, fixture } = await setup({ automatic: false });
+    for (const mintUrl of [fixture.parent.sourceMintUrl, fixture.parent.destinationMintUrl])
+      for (const keyset of await repo.keysetRepository.getKeysetsByMintUrl(mintUrl))
+        await repo.keysetRepository.updateKeyset({ ...keyset, unit: '' });
+
+    const prepared = await manager.ops.mintSwap.prepare({
+      ...fixture.parent,
+      destinationAmount: { amount: '8', unit: 'sat' },
+    });
+
+    expect(prepared.state).toBe('prepared');
+  });
 
   for (const paid of [true, false]) {
     it(`recovers PENDING to ${paid ? 'PAID' : 'UNPAID'} on restart with default processing`, async () => {
@@ -160,19 +173,9 @@ describe('Mint Swap Manager runtime', () => {
   });
 
   it('rejects ordinary Melt execution while the parent holds the source lock', async () => {
-    let meltService!: MeltOperationService;
     const { manager, fixture } = await setup({
       automatic: false,
       prepare: true,
-      plugins: [
-        {
-          name: 'capture-child',
-          required: ['meltOperationService'],
-          onInit: ({ services }) => {
-            meltService = services.meltOperationService;
-          },
-        },
-      ],
     });
     const entered = deferred();
     const release = deferred();
@@ -184,39 +187,22 @@ describe('Mint Swap Manager runtime', () => {
     });
     const execution = manager.ops.mintSwap.execute('swap');
     await entered.promise;
-    for (const command of [
-      () => meltService.execute('source-child'),
-      () => meltService.finalize('source-child'),
-      () => meltService.rollback('source-child'),
-      () => meltService.checkPendingOperation('source-child'),
-      () => manager.ops.melt.finalize('source-child'),
-    ]) {
-      await expect(command()).rejects.toMatchObject({
-        name: 'MintSwapChildOperationError',
-        parentOperationId: 'swap',
-      });
-    }
+    expect(manager.ops.melt.diagnostics.isLocked('source-child')).toBe(true);
+    await expect(manager.ops.melt.finalize('source-child')).rejects.toMatchObject({
+      name: 'MintSwapChildOperationError',
+      parentOperationId: 'swap',
+    });
     release.resolve();
     await execution;
     expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
   });
 
   it('rejects an ordinary Mint command while parent issuance holds the destination lock', async () => {
-    let mintService!: MintOperationService;
     const { manager, fixture } = await setup({
       automatic: false,
       prepare: true,
-      plugins: [
-        {
-          name: 'capture-destination',
-          required: ['mintOperationService'],
-          onInit: ({ services }) => {
-            mintService = services.mintOperationService;
-          },
-        },
-      ],
     });
-    fixture.setDestinationState('ISSUED');
+    fixture.setDestinationState('PAID');
     const entered = deferred();
     const release = deferred();
     const issue = fixture.dependencies.mintHandlerProvider.get('bolt11').execute;
@@ -229,13 +215,14 @@ describe('Mint Swap Manager runtime', () => {
     );
     const execution = manager.ops.mintSwap.execute('swap');
     await entered.promise;
-    await expect(mintService.execute('destination-child')).rejects.toBeInstanceOf(
+    await expect(manager.ops.mint.execute('destination-child')).rejects.toBeInstanceOf(
       MintSwapChildOperationError,
     );
     release.resolve();
-    const parent = await execution;
-    expect(parent.state).toBe('completed');
+    expect((await execution).state).toBe('destination_pending');
     expect((await manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
+    fixture.setDestinationState('ISSUED');
+    expect((await manager.ops.mintSwap.refresh('swap')).state).toBe('completed');
     expect(issuance).toHaveBeenCalledTimes(1);
   });
 
@@ -349,14 +336,16 @@ describe('Mint Swap Manager runtime', () => {
       },
     );
     fixture.setSourceState('PENDING');
-    manager.once('mint-swap:updated', async () => {
-      await manager.ops.mintSwap.refresh('swap');
+    const refreshed = deferred<string>();
+    manager.once('mint-swap:updated', () => {
+      refreshed.resolve(manager.ops.mintSwap.refresh('swap').then((op) => op.state));
     });
     manager.on('mint-swap:updated', () => {
       throw new Error(secret);
     });
     expect((await manager.ops.mintSwap.execute('swap')).state).toBe('source_pending');
     expect(fixture.requests.filter((request) => request === 'melt')).toHaveLength(1);
+    expect(await refreshed.promise).toBe('source_pending');
     expect(JSON.stringify(logs)).not.toContain(secret);
   });
 

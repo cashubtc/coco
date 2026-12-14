@@ -76,6 +76,11 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Executes or resumes a mint operation and returns its latest persisted state.
    *
+   * A complete BOLT11 quote uses Restore with the saved outputs. For a claimable standalone
+   * quote, an inactive output keyset before submission or an initial NUT-00 12001–12003
+   * rejection lets a new Mint Operation replace the failed one. Omitted keysets become
+   * inactive and retain their keys for Restore. Verification failure alone leaves their
+   * status unchanged. Ambiguous submissions and funded Mint Swaps keep their exact outputs.
    * Concurrent calls join active local execution, while terminal outcomes are returned as-is.
    */
   async execute(operationOrId: MintOperation | string): Promise<MintOperation> {

@@ -6,6 +6,7 @@ import {
   mintQuoteFromBolt12Response,
   mintQuoteFromOnchainResponse,
 } from '../../models/MintQuote.ts';
+import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { FakeBatchMint, quoteKey, type FakeMintQuote } from './BatchMintMint.ts';
 
@@ -18,18 +19,20 @@ type QuoteSpec = Omit<FakeMintQuote, 'request' | 'expiry' | 'amountIssued' | 'un
 };
 
 /**
- * A real Manager over Memory repositories, talking HTTP to an in-process fake mint. Watchers and
+ * A real Manager over real repositories, talking HTTP to an in-process fake mint. Watchers and
  * processors are disabled so tests drive every effect explicitly.
  */
 export async function createBatchMintHarness(
   options: {
-    repo?: MemoryRepositories;
+    repo?: Repositories;
     watchers?: CocoConfig['watchers'];
     plugins?: CocoConfig['plugins'];
     processors?: CocoConfig['processors'];
     mint?: FakeBatchMint;
     /** NUT-29 settings the mint advertises when it is added. */
     nut29?: FakeBatchMint['nut29'];
+    /** The Wallet Seed. Harnesses that share a mint need distinct seeds to keep their outputs apart. */
+    seed?: Uint8Array;
   } = {},
 ) {
   const mint = options.mint ?? new FakeBatchMint();
@@ -39,7 +42,7 @@ export async function createBatchMintHarness(
   const coco = await initializeCoco({
     repo,
     plugins: options.plugins,
-    seedGetter: async () => new Uint8Array(64).fill(5),
+    seedGetter: async () => options.seed ?? new Uint8Array(64).fill(5),
     requestRateLimit: { disabled: true },
     subscriptions: { slowPollingIntervalMs: 10, fastPollingIntervalMs: 10 },
     watchers: {
@@ -55,7 +58,7 @@ export async function createBatchMintHarness(
       ...options.processors,
     },
   });
-  if (!options.repo) {
+  if (!(await repo.mintRepository.findMintByUrl(mint.mintUrl))) {
     await coco.mint.addMint(mint.mintUrl, { trusted: true });
     await repo.keyRingRepository.setPersistedKeyPair({
       ...ownedKey,

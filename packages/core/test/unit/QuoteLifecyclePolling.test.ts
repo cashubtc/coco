@@ -250,10 +250,10 @@ describe('QuoteLifecycle mint quote polling', () => {
       bolt11PollingSnapshot('quote-b'),
       bolt11PollingSnapshot('quote-a'),
     ]);
-    const persistedDuringEvents: Array<MintQuote | null> = [];
-    eventBus.on('mint-quote:updated', async ({ quote }) => {
+    const persistedDuringEvents: Array<Promise<MintQuote | null>> = [];
+    eventBus.on('mint-quote:updated', ({ quote }) => {
       persistedDuringEvents.push(
-        await mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
+        mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
       );
     });
 
@@ -267,9 +267,11 @@ describe('QuoteLifecycle mint quote polling', () => {
       ['quote-b', 'updated'],
     ]);
     expect(result.responseFailures).toEqual([]);
-    expect(persistedDuringEvents.map((quote) => quote?.method === 'bolt11' && quote.state)).toEqual(
-      ['PAID', 'PAID'],
-    );
+    expect(
+      (await Promise.all(persistedDuringEvents)).map(
+        (quote) => quote?.method === 'bolt11' && quote.state,
+      ),
+    ).toEqual(['PAID', 'PAID']);
   });
 
   it('retains attributable observations while reporting missing, duplicate, and extra identities', async () => {
@@ -476,10 +478,10 @@ describe('QuoteLifecycle mint quote polling', () => {
       const snapshot = bolt11PollingSnapshot('quote-a', { pubkey: remote });
       (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockResolvedValue([snapshot]);
       (mintAdapter.checkMintQuote as ReturnType<typeof mock>).mockResolvedValue(snapshot);
-      const persistedDuringEvents: Array<MintQuote | null> = [];
-      eventBus.on('mint-quote:updated', async ({ quote }) => {
+      const persistedDuringEvents: Array<Promise<MintQuote | null>> = [];
+      eventBus.on('mint-quote:updated', ({ quote }) => {
         persistedDuringEvents.push(
-          await mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
+          mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
         );
       });
       const notifications: Array<{ params?: { payload?: { quote?: string } } }> = [];
@@ -506,7 +508,7 @@ describe('QuoteLifecycle mint quote polling', () => {
         );
 
         expect(persistedDuringEvents).toHaveLength(1);
-        expect(persistedDuringEvents[0]).toMatchObject({
+        expect(await persistedDuringEvents[0]).toMatchObject({
           state: 'PAID',
           amountPaid: Amount.from(10),
           amountIssued: Amount.zero(),
@@ -736,7 +738,7 @@ describe('QuoteLifecycle mint quote polling', () => {
         expect(outcome.failure.error).toBe(error);
       }
       expect(result.responseFailures).toEqual([]);
-      await eventBus.emit('mint:metadata-refreshed', { mintUrl });
+      eventBus.emit('mint:metadata-refreshed', { mintUrl });
     }
   });
 
@@ -920,6 +922,29 @@ describe('QuoteLifecycle mint quote polling', () => {
       expect(await mintRepository.getMintByUrl(mintUrl)).toEqual(committed.mint);
     },
   );
+
+  it('clears polling downgrade on a committed forced refresh within the same second', async () => {
+    await persistBolt11Quote('quote-a');
+    await persistBolt11Quote('quote-b');
+    (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockRejectedValueOnce(
+      new HttpResponseError('not implemented', 405),
+    );
+    await quoteLifecycle.checkMintQuotesForPolling('bolt11', [
+      { mintUrl, quoteId: 'quote-a' },
+      { mintUrl, quoteId: 'quote-b' },
+    ]);
+    expect(await quoteLifecycle.getMintQuotePollingLimit(mintUrl, 'bolt11')).toBe(1);
+    const mint = await mintRepository.getMintByUrl(mintUrl);
+    mintAdapter.fetchMintMetadata = mock(async () => ({
+      mintUrl,
+      mintInfo: mint.mintInfo,
+      keysets: [],
+      observedAt: mint.updatedAt,
+    }));
+    mintService.markMetadataStale(mintUrl);
+    await mintService.refreshAndCommitIfStale(mintUrl);
+    expect(await quoteLifecycle.getMintQuotePollingLimit(mintUrl, 'bolt11')).toBe(100);
+  });
 
   it('does not carry downgrade state into a new Coco Session', async () => {
     await persistBolt11Quote('quote-a');

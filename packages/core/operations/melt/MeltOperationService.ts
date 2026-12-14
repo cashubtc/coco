@@ -98,7 +98,7 @@ export interface MeltOperationServiceDependencies {
   loadSeed: () => Promise<Uint8Array>;
   quoteLifecycle: MeltQuoteLifecycle;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   mintAdapter: MintAdapter;
   eventBus: EventBus<CoreEvents>;
   logger?: Logger;
@@ -234,14 +234,14 @@ export class MeltOperationService {
         'effect',
       );
       if (result.changed) {
-        if (result.counter) await this.publishCommittedEvent('counter:updated', result.counter);
-        await this.publishCommittedEvent('proofs:reserved', {
+        if (result.counter) this.dependencies.eventBus.emit('counter:updated', result.counter);
+        this.dependencies.eventBus.emit('proofs:reserved', {
           mintUrl: result.operation.mintUrl,
           operationId: result.operation.id,
           secrets: result.operation.inputProofSecrets,
           amount: { amount: result.operation.inputAmount, unit: result.operation.unit },
         });
-        await this.publishCommittedEvent('melt-op:prepared', {
+        this.dependencies.eventBus.emit('melt-op:prepared', {
           mintUrl: result.operation.mintUrl,
           operationId: result.operation.id,
           operation: result.operation,
@@ -288,6 +288,7 @@ export class MeltOperationService {
           `Cannot execute operation ${operationId}: expected state 'prepared' but found '${current.state}'`,
         );
       }
+      await this.dependencies.mintService.refreshAndCommitIfStale(current.mintUrl);
       const authorizationNow = Date.now();
       const authorization = await this.runChecked(
         operationId,
@@ -310,7 +311,7 @@ export class MeltOperationService {
         );
       }
       const executing = authorization.operation;
-      await this.publishProofState(
+      this.publishProofState(
         executing.mintUrl,
         authorization.inputProofs.map((proof) => proof.secret),
         'inflight',
@@ -318,11 +319,11 @@ export class MeltOperationService {
       let meltInputs = authorization.inputProofs;
       try {
         const handler = this.dependencies.handlerProvider.get(executing.method);
-        const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
-          executing.mintUrl,
-          executing.unit,
-        );
         if (executing.needsSwap) {
+          const wallet = await this.dependencies.walletService.getWallet(
+            executing.mintUrl,
+            executing.unit,
+          );
           const swapped = await handler.swap({
             operation: executing as any,
             wallet,
@@ -338,7 +339,7 @@ export class MeltOperationService {
               now: swapAppliedAt,
             }),
           );
-          await this.publishAppliedSwap(applied);
+          this.publishAppliedSwap(applied);
           meltInputs = applied.sendProofs;
         }
         const remote = await handler.melt({
@@ -423,7 +424,7 @@ export class MeltOperationService {
         const result = await this.runChecked(operationId, (tx) =>
           tx.perform(cancelPreparedMelt, { operationId, reason, now }),
         );
-        if (result.changed) await this.publishRolledBack(result);
+        if (result.changed) this.publishRolledBack(result);
         return;
       }
       if (operation.state !== 'pending') {
@@ -456,11 +457,21 @@ export class MeltOperationService {
     }
   }
 
-  async checkPendingOperation(operationId: string): Promise<PendingCheckResult> {
+  /** Settlement can race a command or another check. Re-read state only after acquiring the lock. */
+  private async acquireSettlementLock(operationId: string): Promise<() => void> {
     await this.assertCanResolve(operationId);
-    const releaseLock = await this.operationIdLock.acquire(operationId);
+    while (this.operationIdLock.isLocked(operationId)) {
+      await this.operationIdLock.waitForUnlock(operationId);
+    }
+    return this.operationIdLock.acquire(operationId);
+  }
+
+  async checkPendingOperation(operationId: string): Promise<PendingCheckResult> {
+    const releaseLock = await this.acquireSettlementLock(operationId);
     try {
       const operation = await this.requireOperation(operationId);
+      if (operation.state === 'finalized') return 'finalize';
+      if (operation.state === 'rolled_back') return 'rollback';
       if (operation.state !== 'pending') {
         throw new OperationStateError(
           {
@@ -504,8 +515,7 @@ export class MeltOperationService {
    * nonpayment confirmation under the operation lock; explicit payment checks retain their refresh.
    */
   async advancePendingOperation(operationId: string): Promise<PendingCheckResult> {
-    await this.assertCanResolve(operationId);
-    const releaseLock = await this.operationIdLock.acquire(operationId);
+    const releaseLock = await this.acquireSettlementLock(operationId);
     try {
       const operation = await this.requireOperation(operationId);
       if (operation.state !== 'pending') return 'stay_pending';
@@ -728,7 +738,7 @@ export class MeltOperationService {
     );
     if (result.operation.state !== 'pending') throw new Error('Melt did not enter pending state');
     if (result.changed) {
-      await this.publishCommittedEvent('melt-op:pending', {
+      this.dependencies.eventBus.emit('melt-op:pending', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation: result.operation,
@@ -765,9 +775,9 @@ export class MeltOperationService {
       }),
     );
     if (result.changed) {
-      await this.publishProofState(operation.mintUrl, result.spentInputSecrets, 'spent');
-      await this.publishSavedProofs(operation.mintUrl, result.changeProofs);
-      await this.publishCommittedEvent('melt-op:finalized', {
+      this.publishProofState(operation.mintUrl, result.spentInputSecrets, 'spent');
+      this.publishSavedProofs(operation.mintUrl, result.changeProofs);
+      this.dependencies.eventBus.emit('melt-op:finalized', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
         operation: result.operation,
@@ -810,7 +820,7 @@ export class MeltOperationService {
         now,
       }),
     );
-    if (result.changed) await this.publishRolledBack(result);
+    if (result.changed) this.publishRolledBack(result);
   }
 
   private async recoverPreSwap(operation: ExecutingMeltOperation, quote: MeltQuote): Promise<void> {
@@ -832,7 +842,7 @@ export class MeltOperationService {
       operation.mintUrl,
       operation.inputProofSecrets,
     );
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
     );
@@ -880,7 +890,7 @@ export class MeltOperationService {
         now: swapAppliedAt,
       }),
     );
-    await this.publishAppliedSwap(applied);
+    this.publishAppliedSwap(applied);
     await this.applyRecoveryObservation(operation, quote);
   }
 
@@ -904,7 +914,7 @@ export class MeltOperationService {
       tx.perform(cleanupMeltInit, operation.id),
     );
     if (result.changed && result.releasedSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:released', {
+      this.dependencies.eventBus.emit('proofs:released', {
         mintUrl: operation.mintUrl,
         secrets: result.releasedSecrets,
       });
@@ -943,64 +953,50 @@ export class MeltOperationService {
     };
   }
 
-  private async publishRolledBack(result: {
+  private publishRolledBack(result: {
     operation: MeltOperation;
     restoredSecrets: string[];
     releasedSecrets: string[];
-  }): Promise<void> {
-    await this.publishProofState(result.operation.mintUrl, result.restoredSecrets, 'ready');
+  }): void {
+    this.publishProofState(result.operation.mintUrl, result.restoredSecrets, 'ready');
     if (result.releasedSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:released', {
+      this.dependencies.eventBus.emit('proofs:released', {
         mintUrl: result.operation.mintUrl,
         secrets: result.releasedSecrets,
       });
     }
-    await this.publishCommittedEvent('melt-op:rolled-back', {
+    this.dependencies.eventBus.emit('melt-op:rolled-back', {
       mintUrl: result.operation.mintUrl,
       operationId: result.operation.id,
       operation: result.operation,
     });
   }
 
-  private async publishAppliedSwap(result: {
+  private publishAppliedSwap(result: {
     operation: ExecutingMeltOperation;
     savedProofs: import('@core/types.ts').CoreProof[];
     spentInputSecrets: string[];
     changed: boolean;
-  }): Promise<void> {
+  }): void {
     if (!result.changed) return;
-    await this.publishProofState(result.operation.mintUrl, result.spentInputSecrets, 'spent');
-    await this.publishSavedProofs(result.operation.mintUrl, result.savedProofs);
+    this.publishProofState(result.operation.mintUrl, result.spentInputSecrets, 'spent');
+    this.publishSavedProofs(result.operation.mintUrl, result.savedProofs);
   }
 
-  private async publishSavedProofs(
-    mintUrl: string,
-    proofs: import('@core/types.ts').CoreProof[],
-  ): Promise<void> {
+  private publishSavedProofs(mintUrl: string, proofs: import('@core/types.ts').CoreProof[]): void {
     const grouped = new Map<string, typeof proofs>();
     for (const proof of proofs) grouped.set(proof.id, [...(grouped.get(proof.id) ?? []), proof]);
     for (const [keysetId, group] of grouped) {
-      await this.publishCommittedEvent('proofs:saved', { mintUrl, keysetId, proofs: group });
+      this.dependencies.eventBus.emit('proofs:saved', { mintUrl, keysetId, proofs: group });
     }
   }
 
-  private async publishProofState(
+  private publishProofState(
     mintUrl: string,
     secrets: string[],
     state: 'inflight' | 'ready' | 'spent',
-  ): Promise<void> {
+  ): void {
     if (secrets.length === 0) return;
-    await this.publishCommittedEvent('proofs:state-changed', { mintUrl, secrets, state });
-  }
-
-  private async publishCommittedEvent<E extends keyof CoreEvents>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.dependencies.eventBus.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.dependencies.logger?.warn('Melt event listener failed after commit', { event, error });
-    }
+    this.dependencies.eventBus.emit('proofs:state-changed', { mintUrl, secrets, state });
   }
 }

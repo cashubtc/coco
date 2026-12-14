@@ -15,10 +15,6 @@ legitimately dispose the Coco Session. If shutdown drained that work, a listener
 would wait on the processing that is waiting on that listener. Withholding the drain lets such a
 listener await shutdown safely.
 
-Shutdown is therefore not a completion barrier for proof updates or Send completion. Callers keep
-storage available until that work finishes. Other Background Watchers and processors keep their own
-documented drain guarantees; this decision does not extend to them or to the Mint Swap parent.
-
 ## Considered options
 
 - **Drain started work on shutdown.** Rejected because it deadlocks a listener that awaits shutdown,
@@ -31,6 +27,7 @@ documented drain guarantees; this decision does not extend to them or to the Min
 
 ## Consequences
 
-Applications that need a completion barrier observe the resulting Send or proof event instead of
-shutdown. Tests and hosts that close storage immediately after disposing the Coco Session can race the
-remaining work.
+A Send or proof event confirms the update it names. Other notifications and operation checks can
+still be using storage after that event and after disposal resolves. Hosts must keep storage
+available until all started proof-watcher work finishes. Other Background Watchers, processors
+and the Mint Swap parent retain their own shutdown guarantees.

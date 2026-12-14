@@ -157,7 +157,9 @@ describe('keyring allocation process boundary', () => {
     const filename = join(directory, 'wallet.sqlite');
     const database = new Database(filename);
     const repositories = new Repositories({ database });
-    await repositories.init();
+    // Provision the fixture mint before the processes contend over key allocation.
+    const setup = await openKeypairAllocatorForTest(repositories);
+    await setup.dispose();
     database.close();
 
     try {

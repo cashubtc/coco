@@ -1,79 +1,62 @@
 export type EventHandler<Payload> = (payload: Payload) => void | Promise<void>;
 
 export type EventBusOptions<Events extends { [K in keyof Events]: unknown }> = {
-  onError?: (args: {
-    event: keyof Events;
-    payload: Events[keyof Events];
-    error: unknown;
-  }) => void | Promise<void>;
-  throwOnError?: boolean;
-};
-
-export type EmitOptions = {
-  throwOnError?: boolean;
-  failFast?: boolean; // stops on the first listener error when throwOnError is enabled
+  onError?: (args: { event: keyof Events }) => void | Promise<void>;
 };
 
 export class EventBus<Events extends { [K in keyof Events]: unknown }> {
-  private listeners: Map<keyof Events, Set<(payload: unknown) => void | Promise<void>>> = new Map();
+  private readonly listeners = new Map<keyof Events, Set<EventHandler<unknown>>>();
   constructor(private readonly options: EventBusOptions<Events> = {}) {}
 
   on<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): () => void {
-    let set = this.listeners.get(event);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(event, set);
+    let listeners = this.listeners.get(event);
+    if (!listeners) {
+      listeners = new Set();
+      this.listeners.set(event, listeners);
     }
-    set.add(handler as (payload: unknown) => void | Promise<void>);
+    listeners.add(handler as EventHandler<unknown>);
     return () => this.off(event, handler);
   }
 
   once<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): () => void {
-    const wrapped: EventHandler<Events[E]> = async (payload) => {
+    let delivered = false;
+    const wrapped: EventHandler<Events[E]> = (payload) => {
+      // Overlapping emissions can both have snapshotted this wrapper.
+      if (delivered) return;
+      delivered = true;
       this.off(event, wrapped);
-      await handler(payload);
+      return handler(payload);
     };
     return this.on(event, wrapped);
   }
 
   off<E extends keyof Events>(event: E, handler: EventHandler<Events[E]>): void {
-    const set = this.listeners.get(event);
-    if (!set) return;
-    set.delete(handler as (payload: unknown) => void | Promise<void>);
-    if (set.size === 0) this.listeners.delete(event);
+    const listeners = this.listeners.get(event);
+    if (!listeners) return;
+    listeners.delete(handler as EventHandler<unknown>);
+    if (listeners.size === 0) this.listeners.delete(event);
   }
 
-  /** Await each snapshotted listener in registration order. */
-  async emit<E extends keyof Events>(
-    event: E,
-    payload: Events[E],
-    options?: EmitOptions,
-  ): Promise<void> {
-    const set = this.listeners.get(event);
-    if (!set || set.size === 0) return;
-
-    const handlers = Array.from(set) as Array<(payload: Events[E]) => void | Promise<void>>;
-    const effectiveThrow = options?.throwOnError ?? this.options.throwOnError ?? false;
-
-    const collectedErrors: unknown[] = [];
-    for (const handler of handlers) {
+  /** Start the snapshot inline in registration order. Each listener owns its work. */
+  emit<E extends keyof Events>(event: E, payload: Events[E]): void {
+    const listeners = this.listeners.get(event);
+    if (!listeners) return;
+    for (const handler of Array.from(listeners)) {
       try {
-        await handler(payload);
-      } catch (error) {
-        if (this.options.onError) await this.options.onError({ event, payload, error });
-        if (effectiveThrow && options?.failFast) {
-          throw error;
-        }
-        if (effectiveThrow) {
-          collectedErrors.push(error);
-        }
+        const work = handler(payload);
+        if (work) void Promise.resolve(work).catch(() => this.reportFailure(event));
+      } catch {
+        void this.reportFailure(event);
       }
     }
-    if (collectedErrors.length && effectiveThrow) {
-      throw new AggregateError(
-        collectedErrors,
-        `Event "${String(event)}" had ${collectedErrors.length} handler error(s)`,
-      );
+  }
+
+  private async reportFailure(event: keyof Events): Promise<void> {
+    try {
+      // Neither the payload nor an arbitrary listener error is safe to log.
+      await this.options.onError?.({ event });
+    } catch {
+      // A failing reporter must not interrupt delivery or cause an unhandled rejection.
     }
   }
 }

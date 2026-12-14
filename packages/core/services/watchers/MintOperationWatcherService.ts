@@ -30,7 +30,7 @@ function toKey(mintUrl: string, method: string, quoteId: string): QuoteKey {
 }
 
 interface MintQuoteWatchPolicy<M extends MintMethod = MintMethod> {
-  subscriptionKind: SubscriptionKind;
+  subscriptionKind: Extract<SubscriptionKind, `${string}_mint_quote`>;
   getPayloadQuoteId(payload: MintMethodQuoteSnapshot<M>): string | undefined;
 }
 
@@ -67,13 +67,12 @@ interface QuoteWatchRecord {
   mintUrl: string;
   method: MintMethod;
   quoteId: string;
-  subscriptionKind: SubscriptionKind;
+  subscriptionKind: Extract<SubscriptionKind, `${string}_mint_quote`>;
   start?: Promise<void>;
   stop?: UnsubscribeHandler;
 }
 
 export class MintOperationWatcherService {
-  private readonly subs: SubscriptionManager;
   private readonly mintService: MintService;
   private readonly mintOperations: MintOperationService;
   private readonly quoteLifecycle: QuoteLifecycle;
@@ -90,10 +89,9 @@ export class MintOperationWatcherService {
   private offQuoteUpdated?: () => void;
   private offPending?: () => void;
   private offEnded: Array<() => void> = [];
-  private offUntrusted?: () => void;
 
   constructor(
-    subs: SubscriptionManager,
+    private readonly subscribe: ReturnType<typeof SubscriptionManager.forMintQuoteWatcher>,
     mintService: MintService,
     mintOperations: MintOperationService,
     quoteLifecycle: QuoteLifecycle,
@@ -101,7 +99,6 @@ export class MintOperationWatcherService {
     logger?: Logger,
     options?: MintOperationWatcherOptions,
   ) {
-    this.subs = subs;
     this.mintService = mintService;
     this.mintOperations = mintOperations;
     this.quoteLifecycle = quoteLifecycle;
@@ -147,7 +144,7 @@ export class MintOperationWatcherService {
   /** Run activation that no caller awaits: the watcher drains it on stop and reports its failures. */
   private watchInBackground(
     quotes: WatchableMintQuote[],
-    owner: QuoteWatchOwner | null,
+    owner: QuoteWatchOwner,
     message: string,
   ): void {
     this.own(this.watchMintQuotes(quotes, owner)).catch((err) => {
@@ -180,46 +177,30 @@ export class MintOperationWatcherService {
       });
     });
 
-    this.offQuoteUpdated = this.bus.on('mint-quote:updated', async ({ quote }) => {
+    this.offQuoteUpdated = this.bus.on('mint-quote:updated', ({ quote }) => {
       if (!this.running) return;
-      const policy = this.getPolicy(quote.method);
-      if (!policy) return;
-
-      const key = toKey(quote.mintUrl, quote.method, quote.quoteId);
-      if (assessMintQuoteClaimability(quote).status === 'complete') {
-        this.interests.remove(key, canonicalQuoteOwner);
-        await this.own(this.stopWatching(key));
-        return;
-      }
-
-      try {
-        await this.own(this.watchMintQuotes([quote]));
-      } catch (err) {
-        this.logger?.error('Failed to start watching canonical mint quote', {
+      this.own(this.handleCanonicalQuoteUpdate(quote)).catch((err) => {
+        this.logger?.error('Failed to handle canonical mint quote update', {
           mintUrl: quote.mintUrl,
           quoteId: quote.quoteId,
           err,
         });
-      }
+      });
     });
 
     for (const event of ['mint-op:finalized', 'mint-op:failed'] as const) {
       this.offEnded.push(
         this.bus.on(event, ({ operationId }) => {
           if (!this.running) return;
-          return this.own(this.removeInterest({ kind: 'operation', id: operationId }));
+          this.removeInterest({ kind: 'operation', id: operationId }).catch((err) => {
+            this.logger?.error('Failed to remove mint operation watch interest', {
+              operationId,
+              err,
+            });
+          });
         }),
       );
     }
-
-    // Stop watching operations when mint is untrusted
-    this.offUntrusted = this.bus.on('mint:untrusted', async ({ mintUrl }) => {
-      try {
-        if (this.running) await this.own(this.handleMintUntrusted(mintUrl));
-      } catch (err) {
-        this.logger?.error('Failed to stop watching mint operations on untrust', { mintUrl, err });
-      }
-    });
 
     if (this.options.watchExistingPendingOnStart) {
       // Also watch any pending mint operations on startup (only for trusted mints)
@@ -304,22 +285,23 @@ export class MintOperationWatcherService {
       }
     }
 
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } catch {
-        // ignore
-      } finally {
-        this.offUntrusted = undefined;
-      }
-    }
-
     for (const off of this.offEnded) off();
     this.offEnded = [];
     await this.records.stopAll();
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.interests.clear();
     this.logger?.info('MintOperationWatcherService stopped');
+  }
+
+  private async handleCanonicalQuoteUpdate(quote: MintQuote): Promise<void> {
+    if (!this.getPolicy(quote.method)) return;
+    if (assessMintQuoteClaimability(quote).status === 'complete') {
+      const key = quoteWatchKey(quote);
+      this.interests.remove(key, canonicalQuoteOwner);
+      await this.stopWatching(key);
+      return;
+    }
+    await this.watchMintQuotes([quote]);
   }
 
   private async watchOperations(operations: PendingMintOperation[]): Promise<void> {
@@ -335,7 +317,7 @@ export class MintOperationWatcherService {
 
   private async watchMintQuotes(
     quotes: WatchableMintQuote[],
-    owner: QuoteWatchOwner | null = canonicalQuoteOwner,
+    owner: QuoteWatchOwner = canonicalQuoteOwner,
   ): Promise<void> {
     if (!this.running) return;
     const groups = new Map<string, QuoteWatchRecord[]>();
@@ -347,10 +329,10 @@ export class MintOperationWatcherService {
       const policy = this.getPolicy(quote.method);
       if (!policy) continue;
       const key = toKey(quote.mintUrl, quote.method, quote.quoteId);
-      if (owner) this.interests.add(key, owner);
+      this.interests.add(key, owner);
       const existing = this.records.get(key);
       if (existing?.start) {
-        if (owner?.kind !== 'canonical') starts.add(existing.start);
+        if (owner.kind !== 'canonical') starts.add(existing.start);
         continue;
       }
       if (existing?.stop || !this.interests.hasAny(key)) continue;
@@ -382,7 +364,6 @@ export class MintOperationWatcherService {
   }
 
   private async startBatch(batch: QuoteWatchRecord[]): Promise<void> {
-    let unsubscribe: UnsubscribeHandler | undefined;
     const active: QuoteWatchRecord[] = [];
     try {
       for (const record of batch) {
@@ -411,10 +392,11 @@ export class MintOperationWatcherService {
       const records = active.filter((record) => this.current(record));
       if (!records.length) return;
       const first = records[0]!;
-      const subscription = await this.subs.subscribe<MintMethodQuoteSnapshot>(
+      const remaining = new Set(records.map((record) => record.quoteId));
+      const subscription = await this.subscribe<MintMethodQuoteSnapshot>(
         first.mintUrl,
         first.subscriptionKind,
-        records.map((record) => record.quoteId),
+        remaining,
         async (payload) => {
           const record = records.find(
             (candidate) =>
@@ -425,27 +407,20 @@ export class MintOperationWatcherService {
           if (record) await this.own(this.handleSubscriptionPayload(record, payload));
         },
       );
-      unsubscribe = subscription.unsubscribe;
-      const remaining = new Set(records);
-      let stopping: Promise<void> | undefined;
+      // Retirement waits for this acquisition, including records retired while subscribing.
       for (const record of records) {
         record.stop = async () => {
-          remaining.delete(record);
-          if (!remaining.size) {
-            stopping ??= Promise.resolve().then(() => unsubscribe?.());
-            await stopping;
-          }
+          remaining.delete(record.quoteId);
+          if (!remaining.size) await subscription.unsubscribe();
         };
       }
-      for (const record of records) if (!this.current(record)) await record.stop?.();
     } catch (error) {
       for (const record of batch) {
-        if (!this.current(record)) continue;
         this.logger?.warn('Failed to start mint quote watch', {
           mintUrl: record.mintUrl,
           method: record.method,
           quoteId: record.quoteId,
-          owners: this.interests.owners(quoteWatchKey(record)),
+          owners: this.records.owners(record),
           errorName: error instanceof Error ? error.name : typeof error,
         });
       }
@@ -476,7 +451,7 @@ export class MintOperationWatcherService {
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
-      const quote = await this.quoteLifecycle.recordMintQuoteSnapshot(
+      const quote = await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
         record.mintUrl,
         record.method,
         payload,
@@ -498,25 +473,12 @@ export class MintOperationWatcherService {
     return this.records.stopWatching(key);
   }
 
-  private async handleMintUntrusted(mintUrl: string): Promise<void> {
-    const normalized = normalizeMintUrl(mintUrl);
-    const recovery = this.records
-      .values()
-      .filter(
-        (record) =>
-          record.mintUrl === normalized && this.interests.hasRecovery(quoteWatchKey(record)),
-      );
-    // Manager closes the mint transport. Keep logical authorization, retire stale handles,
-    // and rebuild only the interests still authorized when cleanup completes.
-    await this.stopWatchingMint(normalized);
-    if (!this.running) return;
-    await this.watchMintQuotes(
-      recovery.filter((record) => this.interests.hasRecovery(quoteWatchKey(record))),
-      null,
-    );
+  handleMintUntrusted(mintUrl: string): Promise<void> {
+    if (!this.running) return Promise.resolve();
+    return this.own(this.records.handleMintUntrusted(mintUrl));
   }
 
-  stopWatchingMint(mintUrl: string): Promise<void> {
-    return this.records.stopWatchingMint(mintUrl);
+  waitForRecoverySetup(mintUrl: string): Promise<void> {
+    return this.records.waitForRecoverySetup(mintUrl);
   }
 }

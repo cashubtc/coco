@@ -24,6 +24,11 @@ import {
   QuoteIdentityConflictError,
   RepositoryTransactionConflictError,
 } from '@cashu/coco-core/adapter';
+import {
+  allocateLockedQuoteKey,
+  lockedQuoteMintUrl,
+  withLockedQuoteMint,
+} from './lockedQuoteMint.ts';
 
 /** Creates one initialized, isolated repository root for a contract test. */
 export type TransactionFactory<TRepositories extends Repositories = Repositories> = () => Promise<{
@@ -98,22 +103,17 @@ export interface KeypairAllocatorForTest {
 export async function openKeypairAllocatorForTest(
   repositories: Repositories,
 ): Promise<KeypairAllocatorForTest> {
-  let allocate: KeypairAllocatorForTest['allocate'] | undefined;
+  return openKeypairAllocator(repositories, true);
+}
+
+async function openKeypairAllocator(
+  repositories: Repositories,
+  prepareQuoteMint: boolean,
+): Promise<KeypairAllocatorForTest> {
   const manager = await initializeCoco({
     repo: repositories,
+    requestRateLimit: { disabled: true },
     seedGetter: async () => new Uint8Array(64),
-    plugins: [
-      {
-        name: 'keypair-allocation-contract',
-        required: ['keyRingService'],
-        onInit: ({ services: { keyRingService } }) => {
-          allocate = (purpose) =>
-            purpose === 'p2pk'
-              ? keyRingService.generateNewKeyPair({ dumpSecretKey: true })
-              : keyRingService.generateMintQuoteKeyPair();
-        },
-      },
-    ],
     watchers: {
       mintOperationWatcher: { disabled: true },
       meltQuoteWatcher: { disabled: true },
@@ -125,11 +125,20 @@ export async function openKeypairAllocatorForTest(
       mintSwapOperationProcessor: { disabled: true },
     },
   });
-  if (!allocate) {
+  try {
+    if (prepareQuoteMint)
+      await withLockedQuoteMint(() => manager.mint.addMint(lockedQuoteMintUrl, { trusted: true }));
+  } catch (error) {
     await manager.dispose();
-    throw new Error('Keypair allocation contract was not initialized');
+    throw error;
   }
-  return { allocate, dispose: () => manager.dispose() };
+  return {
+    allocate: (purpose) =>
+      purpose === 'p2pk'
+        ? manager.keyring.generateKeyPair(true)
+        : allocateLockedQuoteKey(manager, repositories),
+    dispose: () => manager.dispose(),
+  };
 }
 
 /** Allocate one keypair through a short-lived {@link openKeypairAllocatorForTest} session. */
@@ -137,7 +146,7 @@ export async function allocateKeypairForTest(
   repositories: Repositories,
   purpose: KeypairPurpose,
 ): Promise<Keypair> {
-  const allocator = await openKeypairAllocatorForTest(repositories);
+  const allocator = await openKeypairAllocator(repositories, purpose === 'nut20_mint_quote');
   try {
     return await allocator.allocate(purpose);
   } finally {

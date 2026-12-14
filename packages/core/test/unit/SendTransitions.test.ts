@@ -23,7 +23,7 @@ import type {
 } from '../../operations/send/SendTransitionTypes.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { preparedSend, pendingSend } from '../fixtures/SendOperation.ts';
-import { testMintInfo } from '../fixtures/MintMetadata.ts';
+import { testMintInfo, testMintKeysetId, testMintKeypairs } from '../fixtures/MintMetadata.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
 import {
   createSendOperation,
@@ -42,8 +42,8 @@ import { getSecretsFromSerializedOutputData } from '../../utils.ts';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
 const mintUrl = 'https://mint.test';
-const keysetId = 'keyset-1';
-const keys = { id: keysetId, unit: 'sat', keys: { 1: 'unused' } } as MintKeys;
+const keysetId = testMintKeysetId();
+const keys = { id: keysetId, unit: 'sat', keys: testMintKeypairs } as MintKeys;
 
 function proof(secret: string, amount = 10): CoreProof {
   return {
@@ -97,7 +97,7 @@ async function setup(repositories: Repositories = new MemoryRepositories()) {
     mintUrl,
     id: keysetId,
     unit: 'sat',
-    keypairs: { 1: 'unused' },
+    keypairs: testMintKeypairs,
     active: true,
     feePpk: 0,
   });

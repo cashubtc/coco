@@ -82,8 +82,9 @@ preflight -> authorize in run() -> remote I/O -> apply in run() -> publish
 - Publish events only after `run()` returns. Transitions and capabilities return results and never
   emit. Delivery is best effort, and a listener failure neither undoes the commit nor replays a
   remote effect.
-- In-memory locks reduce contention. Correctness comes from durable revisions or conditional
-  transitions checked inside the transaction.
+- Use durable revisions or conditional transitions to guard local commits. In-memory locks coordinate
+  work within one Coco Session. For Mint Swap, the host must ensure that only one Coco Session per
+  Wallet store drives network effects. See [ADR-0020](packages/core/docs/adr/0020-mint-swap-exclusively-coordinates-its-children.md#consequences).
 - A capability exists to hold a rule. Do not expose raw counters so that a workflow can rebuild
   allocation, and do not wrap a scoped repository in a class that only forwards.
 - `CoreTransaction`, `Transition` and the runner stay out of package entry points.
@@ -142,8 +143,8 @@ justified.
 Expose public APIs through the entry points declared in the package's `package.json`.
 Review compatibility across the package's supported entry points, reachable public types, events and
 persisted records. Core's [documented exports](packages/core/README.md#exports) include root, adapter and
-plugin audiences; [ServiceMap](packages/core/plugins/types.ts) makes reachable plugin service contracts
-compatibility-sensitive. An internal refactor can affect those contracts without changing root exports.
+plugin audiences. The consumer APIs and registration hooks exposed on [PluginContext](packages/core/plugins/types.ts)
+are public compatibility commitments under [ADR-0021](packages/core/docs/adr/0021-plugins-use-consumer-apis-and-registration-hooks.md). An internal refactor can affect those contracts without changing root exports.
 
 Apply the [repository compatibility policy](packages/core/README.md#repository-compatibility)
 when reviewing changes to storage adapter contracts.
@@ -169,6 +170,12 @@ and timers active. Account for resources acquired during shutdown and release la
 results. Define and document whether already-started processing is drained or allowed to finish;
 already-submitted remote requests may complete. Keep stopped runs from installing resources or
 continuing discovery after a restart.
+
+Invoke each snapshot of core event listeners synchronously in registration order. Never await
+listener promises. Keep required coordination in the owning workflow, and give each Background
+Watcher or Background Processor responsibility for the work it accepts and its shutdown. Await
+plugin lifecycle hooks and their cleanup functions. See
+[ADR-0022](packages/core/docs/adr/0022-do-not-await-public-event-listeners.md).
 
 The proof-state watcher is the one documented exception to draining started work on shutdown; see
 [ADR-0014](packages/core/docs/adr/0014-let-proof-watcher-shutdown-finish-started-work.md). It does

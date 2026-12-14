@@ -62,7 +62,7 @@ Native via `@cashu/coco-expo-sqlite`.
 
 ## Plugins
 
-The core exposes a minimal plugin API to hook into lifecycle events with access to specific services.
+The core exposes a minimal plugin API to hook into lifecycle events with access to consumer APIs and registration hooks.
 
 - See `packages/core/README.md` → Plugins for details and examples.
 - Register through `initializeCoco({ plugins })` or via `manager.use(plugin)`; dispose with `manager.dispose()`.

@@ -12,7 +12,10 @@ Later polling turns check one quote at the configured cadence, preserving normal
 requeueing behavior.
 
 Network failures, authentication interruptions, rate limits, and server failures do not set the
-marker. An applied and committed mint metadata refresh clears the affected mint's markers;
-ignored older observations and timestamp ties do not publish a refresh event or clear the markers.
+marker. An applied and committed mint metadata refresh clears the affected mint's markers.
+An older observation or an ordinary timestamp tie is ignored and publishes no refresh event.
+An explicit refresh or a keyset rejection can force a new observation within the same protocol
+second. The accepted observation replaces the snapshot, publishes the refresh event and clears
+the markers. A superseded response cannot force a tie.
 A new Coco Session starts without downgrade state. The policy has no recursive splitting,
 adaptive learned limit, internal retry loop, or persisted compatibility state.

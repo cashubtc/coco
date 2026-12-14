@@ -386,17 +386,18 @@ describe('MintOperationService', () => {
     } as unknown as MintService;
 
     walletService = {
-      getWalletWithActiveKeysetId: mock(async (_mintUrl: string, unit: string) => ({
-        wallet: {
-          createMintQuoteBolt11: mock(async (amount: Amount) => ({
-            quote: quoteId,
-            request: 'lnbc1test',
-            amount,
-            unit,
-            expiry: Math.floor(Date.now() / 1000) + 3600,
-            state: 'UNPAID',
-          })),
-        },
+      getWalletWithActiveKeysetId: async (url: string, unit: string) => ({
+        wallet: await walletService.getWallet(url, unit),
+      }),
+      getWallet: mock(async (_mintUrl: string, unit: string) => ({
+        createMintQuote: mock(async (_method: string, payload: { amount: bigint }) => ({
+          quote: quoteId,
+          request: 'lnbc1test',
+          amount: Amount.from(payload.amount),
+          unit,
+          expiry: Math.floor(Date.now() / 1000) + 3600,
+          state: 'UNPAID',
+        })),
       })),
     } as unknown as WalletService;
 
@@ -730,10 +731,13 @@ describe('MintOperationService', () => {
       }),
     );
 
-    const persistedDuringEvent: Array<string | undefined> = [];
-    eventBus.on('mint-quote:updated', async ({ quote }) => {
-      const storedQuote = await quoteRepo.getMintQuote(quote.mintUrl, quote.method, quote.quoteId);
-      persistedDuringEvent.push(storedQuote?.state);
+    const persistedDuringEvent: Array<Promise<string | undefined>> = [];
+    eventBus.on('mint-quote:updated', ({ quote }) => {
+      persistedDuringEvent.push(
+        quoteRepo
+          .getMintQuote(quote.mintUrl, quote.method, quote.quoteId)
+          .then((stored) => stored?.state),
+      );
     });
 
     const refreshed = await quoteLifecycle.refreshMintQuoteById({ mintUrl, quoteId });
@@ -744,7 +748,7 @@ describe('MintOperationService', () => {
     expect(refreshed.amountIssued.equals(Amount.zero())).toBe(true);
     expect(refreshed.remoteUpdatedAt).toBe(1_721_234_569);
     expect(refreshed.request).toBe('lnbc1paid');
-    expect(persistedDuringEvent).toEqual(['PAID']);
+    expect(await Promise.all(persistedDuringEvent)).toEqual(['PAID']);
   });
 
   it('persists an accounting increase first observed after expiry and makes it claimable', async () => {
@@ -812,12 +816,15 @@ describe('MintOperationService', () => {
     } as unknown as MintMethodHandler<'onchain'>;
     (handlerProvider.get as Mock<any>).mockImplementationOnce(() => onchainHandler);
 
-    const persistedDuringEvent: Array<string> = [];
-    eventBus.on('mint-quote:updated', async ({ quote }) => {
-      const storedQuote = await quoteRepo.getMintQuote(quote.mintUrl, quote.method, quote.quoteId);
-      if (storedQuote?.method === 'onchain') {
-        persistedDuringEvent.push(storedQuote.amountPaid.toString());
-      }
+    const persistedDuringEvent: Array<Promise<string | undefined>> = [];
+    eventBus.on('mint-quote:updated', ({ quote }) => {
+      persistedDuringEvent.push(
+        quoteRepo
+          .getMintQuote(quote.mintUrl, quote.method, quote.quoteId)
+          .then((stored) =>
+            stored?.method === 'onchain' ? stored.amountPaid.toString() : undefined,
+          ),
+      );
     });
 
     const refreshed = await quoteLifecycle.refreshMintQuoteById({
@@ -832,7 +839,7 @@ describe('MintOperationService', () => {
     expect(refreshed.amountPaid.equals(Amount.from(21))).toBe(true);
     expect(refreshed.amountIssued.equals(Amount.from(8))).toBe(true);
     expect(getMintQuoteAvailableAmount(refreshed).equals(Amount.from(13))).toBe(true);
-    expect(persistedDuringEvent).toEqual(['21']);
+    expect(await Promise.all(persistedDuringEvent)).toEqual(['21']);
   });
 
   it('refreshMintQuote ignores a stale direct BOLT11 observation', async () => {
@@ -2584,12 +2591,12 @@ describe('MintOperationService', () => {
     const pendingOp = makePendingOp('pending-2');
     await operationRepo.create(pendingOp);
     (handler.execute as Mock<any>).mockResolvedValueOnce({ status: 'ALREADY_ISSUED' });
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValueOnce({
-      wallet: { mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) } },
+    (walletService.getWallet as Mock<any>).mockResolvedValueOnce({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
     });
     // The execution wallet is opened first, then restore opens its own remote context.
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValueOnce({
-      wallet: { mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) } },
+    (walletService.getWallet as Mock<any>).mockResolvedValueOnce({
+      mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
     });
     await expect(service.execute(pendingOp.id)).rejects.toThrow('allocated outputs');
     expect((await operationRepo.getById(pendingOp.id))?.state).toBe('executing');
@@ -2628,16 +2635,16 @@ describe('MintOperationService', () => {
 
   it('observes pending operations without resolving a wallet instance', async () => {
     const pendingOp = makePendingOp('pending-without-wallet-instance');
-    const getWalletWithActiveKeysetId = mock(async () => {
+    const getWallet = mock(async () => {
       throw new Error('Wallet instance is unavailable');
     });
-    walletService.getWalletWithActiveKeysetId = getWalletWithActiveKeysetId;
+    walletService.getWallet = getWallet;
     await operationRepo.create(pendingOp);
 
     const result = await service.observePendingOperation(pendingOp.id);
 
     expect(result.category).toBe('waiting');
-    expect(getWalletWithActiveKeysetId).not.toHaveBeenCalled();
+    expect(getWallet).not.toHaveBeenCalled();
   });
 
   it('checkPendingOperation leaves unpaid operations pending', async () => {
@@ -2675,11 +2682,8 @@ describe('MintOperationService', () => {
         pubkey: '',
       }),
     );
-    (walletService.getWalletWithActiveKeysetId as Mock<any>).mockResolvedValue({
-      wallet: {
-        mintProofsBolt11: mock(async () => outputProofs(pendingOp)),
-      } as unknown as Wallet,
-      keysetId,
+    (walletService.getWallet as Mock<any>).mockResolvedValue({
+      mintProofs: mock(async () => outputProofs(pendingOp)),
     });
     const failed = mock(() => {});
     eventBus.on('mint-op:failed', failed);
@@ -2716,6 +2720,7 @@ describe('MintOperationService', () => {
       }),
     });
 
+    await proofRepo.saveProofs(mintUrl, [toCoreProof('out-1', pendingOp.id)]);
     const result = await service.checkPendingOperation(pendingOp.id);
     const stored = await operationRepo.getById(pendingOp.id);
 
@@ -2805,6 +2810,8 @@ describe('MintOperationService', () => {
     expect(storedOperation?.state).toBe('failed');
     expect(storedOperation?.terminalFailure?.code).toBe('invalid_quote');
     expect(storedQuote?.request).toBe('lnbc1test');
+    expect(await service.claimMintQuote(mintUrl, 'bolt11', quoteId)).toEqual([]);
+    expect(handler.execute).not.toHaveBeenCalled();
   });
 
   it('classifies pending work from the resolved quote after ignoring invalid accounting', async () => {
@@ -2814,10 +2821,13 @@ describe('MintOperationService', () => {
       Amount.from(10),
     );
     const observedAt = Date.now();
-    const paidAmountsDuringFinalization: string[] = [];
-    eventBus.on('mint-op:finalized', async () => {
-      const quote = await quoteRepo.getMintQuote(mintUrl, 'bolt11', quoteId);
-      paidAmountsDuringFinalization.push(quote?.amountPaid.toString() ?? 'missing');
+    const paidAmountsDuringFinalization: Promise<string | undefined>[] = [];
+    eventBus.on('mint-op:finalized', () => {
+      paidAmountsDuringFinalization.push(
+        quoteRepo
+          .getMintQuote(mintUrl, 'bolt11', quoteId)
+          .then((quote) => quote?.amountPaid.toString()),
+      );
     });
     (handler.checkPending as Mock<any>).mockResolvedValueOnce({
       observedAt,
@@ -2843,7 +2853,7 @@ describe('MintOperationService', () => {
     expect(storedOperation?.state).toBe('finalized');
     expect(storedQuote?.amountPaid.equals(Amount.from(10))).toBe(true);
     expect(storedQuote?.request).not.toBe('lnbc1contradictory');
-    expect(paidAmountsDuringFinalization).toEqual(['10']);
+    expect(await Promise.all(paidAmountsDuringFinalization)).toEqual(['10']);
   });
 
   it('checkPendingOperation records onchain quote snapshots without protocol state', async () => {
@@ -3049,16 +3059,19 @@ describe('MintOperationService', () => {
     await operationRepo.create(pendingOp);
 
     const observedAt = Date.now();
-    const persistedDuringEvent: Array<string | undefined> = [];
-    eventBus.on('mint-quote:updated', async ({ quote }) => {
-      const storedQuote = await quoteRepo.getMintQuote(quote.mintUrl, quote.method, quote.quoteId);
-      persistedDuringEvent.push(storedQuote?.state);
+    const persistedDuringEvent: Array<Promise<string | undefined>> = [];
+    eventBus.on('mint-quote:updated', ({ quote }) => {
+      persistedDuringEvent.push(
+        quoteRepo
+          .getMintQuote(quote.mintUrl, quote.method, quote.quoteId)
+          .then((stored) => stored?.state),
+      );
     });
 
     const quote = await quoteLifecycle.recordMintQuoteObservation(pendingOp, 'PAID', observedAt);
 
     expect(quote.state).toBe('PAID');
-    expect(persistedDuringEvent).toEqual(['PAID']);
+    expect(await Promise.all(persistedDuringEvent)).toEqual(['PAID']);
   });
 
   it('recordQuoteObservation rejects legacy state for reusable quotes with a domain error', async () => {
@@ -3173,7 +3186,7 @@ describe('MintOperationService', () => {
     await operationRepo.create(pendingOp);
 
     const observedAt = Date.now();
-    await eventBus.emit('mint-quote:updated', {
+    eventBus.emit('mint-quote:updated', {
       mintUrl,
       method: pendingOp.method,
       quoteId: pendingOp.quoteId,
@@ -3211,13 +3224,7 @@ describe('MintOperationService', () => {
   it('runs protocol effects and events outside transactions and publishes complete committed state', async () => {
     await persistQuote();
     let active = false;
-    const published: Array<{
-      event: string;
-      active: boolean;
-      state?: string;
-      proofCount?: number;
-      counter?: number;
-    }> = [];
+    const published: Promise<unknown>[] = [];
     const transaction = repositories.withTransaction.bind(repositories);
     repositories.withTransaction = (work) =>
       transaction(async (scope) => {
@@ -3228,21 +3235,23 @@ describe('MintOperationService', () => {
           active = false;
         }
       });
-    eventBus.on('mint-op:pending', async ({ operation }) => {
-      published.push({
-        event: 'pending',
-        active,
-        state: (await operationRepo.getById(operation.id))?.state,
-        counter: (await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter,
-      });
+    eventBus.on('mint-op:pending', ({ operation }) => {
+      const event = { event: 'pending', active };
+      published.push(
+        Promise.all([
+          operationRepo.getById(operation.id),
+          repositories.counterRepository.getCounter(mintUrl, keysetId),
+        ]).then(([op, counter]) => ({ ...event, state: op?.state, counter: counter?.counter })),
+      );
     });
-    eventBus.on('mint-op:finalized', async ({ operation }) => {
-      published.push({
-        event: 'finalized',
-        active,
-        state: (await operationRepo.getById(operation.id))?.state,
-        proofCount: (await proofRepo.getProofsByOperationId(mintUrl, operation.id)).length,
-      });
+    eventBus.on('mint-op:finalized', ({ operation }) => {
+      const event = { event: 'finalized', active };
+      published.push(
+        Promise.all([
+          operationRepo.getById(operation.id),
+          proofRepo.getProofsByOperationId(mintUrl, operation.id),
+        ]).then(([op, proofs]) => ({ ...event, state: op?.state, proofCount: proofs.length })),
+      );
       throw new Error('listener failed');
     });
     (handler.execute as Mock<typeof handler.execute>).mockImplementation(async ({ operation }) => {
@@ -3253,8 +3262,7 @@ describe('MintOperationService', () => {
     const pending = await service.prepare({ mintUrl, method: 'bolt11', quoteId }, Amount.from(10));
     expect((await service.execute(pending.id)).state).toBe('finalized');
     expect(handler.execute).toHaveBeenCalledTimes(1);
-    expect(logger.warn).toHaveBeenCalled();
-    expect(published).toEqual([
+    expect(await Promise.all(published)).toEqual([
       { event: 'pending', active: false, state: 'pending', counter: 1 },
       { event: 'finalized', active: false, state: 'finalized', proofCount: 1 },
     ]);

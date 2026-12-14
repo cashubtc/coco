@@ -1,3 +1,4 @@
+import { mintQuoteMethodForKind } from './SubscriptionProtocol.ts';
 import type { RealTimeTransport } from './RealTimeTransport.ts';
 import type {
   WsRequest,
@@ -9,7 +10,6 @@ import type {
 import type { Logger } from '../logging/Logger.ts';
 import type { MintAdapter } from './MintAdapter.ts';
 import { mintQuoteToMethodSnapshot } from '../models/MintQuote.ts';
-import type { MintMethod } from '../operations/mint/MintMethodHandler.ts';
 import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 import { normalizeMintUrl } from '../utils.ts';
 
@@ -17,8 +17,15 @@ type Task = {
   subId?: string; // undefined for proof batch sentinel
   kind: SubscribeParams['kind'];
   filter?: string; // single id per subscription (quotes); not used for proof batch
+  watchedQuoteIds?: ReadonlySet<string>;
   batch?: boolean; // true for proof_state batch sentinel
 };
+
+function isRetained(task: Task): boolean {
+  return (
+    !task.watchedQuoteIds || (task.filter !== undefined && task.watchedQuoteIds.has(task.filter))
+  );
+}
 
 type MintScheduler = {
   nextAllowedAt: number;
@@ -37,12 +44,6 @@ const SUPPORTED_POLLING_KINDS = new Set<SubscriptionKind>([
   'onchain_melt_quote',
   'proof_state',
 ]);
-
-const MINT_QUOTE_METHOD_BY_KIND: Partial<Record<SubscriptionKind, MintMethod>> = {
-  bolt11_mint_quote: 'bolt11',
-  bolt12_mint_quote: 'bolt12',
-  onchain_mint_quote: 'onchain',
-};
 
 export interface PollingOptions {
   intervalMs?: number; // minimum interval between requests per mint
@@ -103,7 +104,7 @@ export class PollingTransport implements RealTimeTransport {
     this.ensureScheduler(mintUrl);
   }
 
-  send(mintUrl: string, req: WsRequest): void {
+  send(mintUrl: string, req: WsRequest, watchedQuoteIds?: ReadonlySet<string>): void {
     mintUrl = normalizeMintUrl(mintUrl);
     if (req.method === 'subscribe') {
       const params = req.params as SubscribeParams;
@@ -200,7 +201,7 @@ export class PollingTransport implements RealTimeTransport {
           return;
         }
         for (const filter of filters) {
-          scheduler.queue.push({ subId, kind: params.kind, filter });
+          scheduler.queue.push({ subId, kind: params.kind, filter, watchedQuoteIds });
         }
       }
 
@@ -357,6 +358,7 @@ export class PollingTransport implements RealTimeTransport {
     const s = this.schedByMint.get(mintUrl);
     if (!s || s.running) return;
     this.clearTimer(s);
+    while (s.queue.length && !isRetained(s.queue[0]!)) s.queue.shift();
     if (s.queue.length === 0) return;
     if (Date.now() < s.nextAllowedAt) {
       // A timer can wake before the wall-clock deadline; keep the queued work scheduled.
@@ -370,13 +372,15 @@ export class PollingTransport implements RealTimeTransport {
 
     try {
       opportunity = await this.selectOpportunity(mintUrl, task, s);
-      await this.performOpportunity(mintUrl, opportunity);
+      // Batch-limit discovery can yield while a quote retires.
+      opportunity = opportunity.filter(isRetained);
+      if (opportunity.length) await this.performOpportunity(mintUrl, opportunity);
       this.requeueOpportunity(mintUrl, s, opportunity);
     } catch (err) {
       this.logger?.error('Polling task error', { mintUrl, err });
       if (
         task.batch ||
-        (this.getMintQuoteMethod(task.kind) && this.mintQuotePolling) ||
+        (mintQuoteMethodForKind(task.kind) && this.mintQuotePolling) ||
         task.kind.endsWith('_melt_quote')
       ) {
         this.requeueOpportunity(mintUrl, s, opportunity);
@@ -393,7 +397,7 @@ export class PollingTransport implements RealTimeTransport {
     first: Task,
     scheduler: MintScheduler,
   ): Promise<Task[]> {
-    const method = this.getMintQuoteMethod(first.kind);
+    const method = mintQuoteMethodForKind(first.kind);
     if (!method || !this.mintQuotePolling || !first.filter) return [first];
 
     const advertisedLimit = await this.mintQuotePolling.getMintQuotePollingLimit(mintUrl, method);
@@ -404,6 +408,7 @@ export class PollingTransport implements RealTimeTransport {
     const selectedQuoteIds = new Set([first.filter]);
     const remaining: Task[] = [];
     for (const candidate of scheduler.queue) {
+      if (!isRetained(candidate)) continue;
       const isCompatible = candidate.kind === first.kind && candidate.filter !== undefined;
       const isSelectedDuplicate = isCompatible && selectedQuoteIds.has(candidate.filter as string);
       if (isSelectedDuplicate || (isCompatible && selectedQuoteIds.size < limit)) {
@@ -428,20 +433,16 @@ export class PollingTransport implements RealTimeTransport {
       }
       if (task.subId && unsubscribed?.has(task.subId)) {
         removedSubIds.add(task.subId);
-      } else {
+      } else if (isRetained(task)) {
         scheduler.queue.push(task);
       }
     }
     for (const subId of removedSubIds) unsubscribed?.delete(subId);
   }
 
-  private getMintQuoteMethod(kind: Task['kind']): MintMethod | undefined {
-    return MINT_QUOTE_METHOD_BY_KIND[kind];
-  }
-
   private async performOpportunity(mintUrl: string, opportunity: Task[]): Promise<void> {
     const first = opportunity[0]!;
-    const method = this.getMintQuoteMethod(first.kind);
+    const method = mintQuoteMethodForKind(first.kind);
     if (!method || !this.mintQuotePolling) {
       await this.performTask(mintUrl, first);
       return;

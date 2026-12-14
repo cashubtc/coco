@@ -17,9 +17,10 @@ could save, reserve, release, delete or change the state of proofs held by an op
 outputs outside an Output Allocation, and grouped changes were not atomic (#320, #321). Core no
 longer used either service for any operation lifecycle.
 
-Restricting reads is not a security boundary. The plugin `seedService` already exposes the Wallet
-Seed, so a plugin can derive everything the removed services exposed. The removal enforces the
-transaction and ownership model; it does not sandbox plugins.
+Plugins remain trusted code. The plugin `seedService` exposes the Wallet Seed, which lets a
+plugin derive deterministic secrets. Proof reservations and the counter positions consumed by
+committed Output Allocations depend on the Wallet's local history. Removing the mutation services
+enforces transaction and ownership rules at the plugin API.
 
 ## Considered Options
 

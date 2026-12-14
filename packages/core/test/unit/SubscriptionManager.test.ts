@@ -136,7 +136,7 @@ describe('SubscriptionManager', () => {
     await subManager.unsubscribe(mintUrl, subId);
   });
 
-  it('normalizes raw BOLT11 quote notifications through cashu-ts before delivery', async () => {
+  it('normalizes raw BOLT11 quote notifications locally before delivery', async () => {
     const mintUrl = 'https://mint.example.com';
     const normalized = {
       method: 'bolt11' as const,
@@ -177,14 +177,15 @@ describe('SubscriptionManager', () => {
           request: 'lnbc1test',
           amount: 10,
           unit: 'sat',
+          expiry: null,
           amount_paid: 10,
           amount_issued: 0,
         },
       },
     });
 
-    await expect(receivedPayload).resolves.toBe(normalized);
-    expect(checkMintQuote).toHaveBeenCalledWith(mintUrl, 'bolt11', 'quote1');
+    await expect(receivedPayload).resolves.toEqual(normalized);
+    expect(checkMintQuote).not.toHaveBeenCalled();
 
     await subManager.unsubscribe(mintUrl, subId);
   });
@@ -230,51 +231,39 @@ describe('SubscriptionManager', () => {
     pollingTransport.closeAll();
   });
 
-  it('drops a raw BOLT11 quote notification when normalization finishes after unsubscribe', async () => {
+  it('drops incomplete frames before delivery and ignores messages after unsubscribe', async () => {
     const mintUrl = 'https://mint.example.com';
-    const normalized = {
-      method: 'bolt11' as const,
-      quote: 'quote1',
-      request: 'lnbc1test',
-      amount: Amount.from(10),
-      unit: 'sat',
-      expiry: null,
-      state: 'PAID' as const,
-      amount_paid: Amount.from(10),
-      amount_issued: Amount.zero(),
-      updated_at: null,
-    };
-    let resolveNormalization!: (quote: typeof normalized) => void;
-    const pendingNormalization = new Promise<typeof normalized>((resolve) => {
-      resolveNormalization = resolve;
-    });
-    const checkMintQuote = mock(() => pendingNormalization);
     const callback = mock(() => {});
-    subManager = new SubscriptionManager(
-      mockTransport,
-      { checkMintQuote } as unknown as MintAdapter,
-      new NullLogger(),
-    );
-
     const { subId, unsubscribe } = await subManager.subscribe(
       mintUrl,
       'bolt11_mint_quote',
-      ['quote1'],
+      ['q'],
       callback,
     );
-    mockTransport.triggerMessage(mintUrl, {
-      jsonrpc: '2.0',
-      method: 'subscribe',
-      params: { subId, payload: { quote: 'quote1' } },
-    });
-    expect(checkMintQuote).toHaveBeenCalledTimes(1);
-
-    await unsubscribe();
-    resolveNormalization(normalized);
-    await pendingNormalization;
-    await Promise.resolve();
-
+    const notify = (payload: unknown) =>
+      mockTransport.triggerMessage(mintUrl, {
+        jsonrpc: '2.0',
+        method: 'subscribe',
+        params: { subId, payload },
+      });
+    const full = {
+      quote: 'q',
+      request: 'invoice',
+      unit: 'sat',
+      expiry: null,
+      amount: 8,
+      state: 'PAID',
+    };
+    notify({ quote: 'q', state: 'PAID' });
+    notify({ ...full, amount_paid: 8 });
+    notify({ ...full, quote: 'other' });
+    notify({ ...full, method: 'onchain' });
     expect(callback).not.toHaveBeenCalled();
+    notify(full);
+    expect(callback).toHaveBeenCalledTimes(1);
+    await unsubscribe();
+    notify({ ...full, state: 'ISSUED' });
+    expect(callback).toHaveBeenCalledTimes(1);
   });
 
   it('logs a synchronous callback failure and delivers to sibling subscribers', async () => {
@@ -308,7 +297,18 @@ describe('SubscriptionManager', () => {
     mockTransport.triggerMessage(mintUrl, {
       jsonrpc: '2.0',
       method: 'subscribe',
-      params: { subId: first.subId, payload: { quote: 'quote1' } },
+      params: {
+        subId: first.subId,
+        payload: {
+          quote: 'quote1',
+          request: 'address',
+          unit: 'sat',
+          expiry: null,
+          pubkey: 'pubkey',
+          amount_paid: 10,
+          amount_issued: 0,
+        },
+      },
     });
     await Promise.resolve();
 

@@ -24,6 +24,8 @@ describe('MeltQuoteWatcherService', () => {
   let bus: EventBus<CoreEvents>;
   let subscribe: Mock<any>;
   let unsubscribe: Mock<any>;
+  let subscribed: ReturnType<typeof deferred<void>>;
+  let unsubscribed: ReturnType<typeof deferred<void>>;
   let callbacks: Array<(payload: unknown) => Promise<void>>;
 
   const futureExpiry = () => Math.floor(Date.now() / 1000) + 3600;
@@ -122,7 +124,9 @@ describe('MeltQuoteWatcherService', () => {
 
   beforeEach(() => {
     bus = new EventBus<CoreEvents>();
-    unsubscribe = mock(async () => {});
+    subscribed = deferred();
+    unsubscribed = deferred();
+    unsubscribe = mock(async () => unsubscribed.resolve());
     callbacks = [];
     subscribe = mock(
       async (
@@ -132,6 +136,7 @@ describe('MeltQuoteWatcherService', () => {
         next: (payload: MeltQuoteBolt11Response | MeltQuoteOnchainResponse) => Promise<void>,
       ) => {
         callbacks.push(next as (payload: unknown) => Promise<void>);
+        subscribed.resolve();
         return { subId: `sub-${callbacks.length}`, unsubscribe };
       },
     );
@@ -198,26 +203,43 @@ describe('MeltQuoteWatcherService', () => {
     expect(lateUnsubscribe).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps old removal from tearing down a replacement for the same quote', async () => {
-    const first = deferred<{ subId: string; unsubscribe: () => Promise<void> }>();
-    const firstUnsubscribe = mock(async () => {});
-    subscribe.mockImplementationOnce(() => first.promise);
-    const watcher = makeWatcher({ options: { watchExistingPendingQuotesOnStart: false } });
-    await watcher.start();
-    watcher.registerOperationInterest(operationInterest());
-    await waitForSubscribeCalls(1);
-    const removed = watcher.removeOperationInterest('melt-op-1');
-    watcher.registerOperationInterest(operationInterest('replacement'));
-    expect(subscribe).toHaveBeenCalledTimes(1);
-    first.resolve({ subId: 'first', unsubscribe: firstUnsubscribe });
-    await removed;
-    await waitForSubscribeCalls(2);
-    expect(firstUnsubscribe).toHaveBeenCalledTimes(1);
-    expect(unsubscribe).not.toHaveBeenCalled();
-    await watcher.removeOperationInterest('replacement');
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
-    await watcher.stop();
-  });
+  it.each(['acquired', 'failed'])(
+    'isolates a replacement from the retired acquisition (%s)',
+    async (outcome) => {
+      const first = deferred<{ subId: string; unsubscribe: () => Promise<void> }>();
+      const entered = deferred();
+      const firstUnsubscribe = mock(async () => {});
+      subscribe.mockImplementationOnce(() => {
+        entered.resolve();
+        return first.promise;
+      });
+      const logger = new NullLogger();
+      logger.warn = mock(() => {});
+      const watcher = makeWatcher({ logger });
+      await watcher.start();
+      watcher.registerOperationInterest(operationInterest());
+      await entered.promise;
+      const removed = watcher.removeOperationInterest('melt-op-1');
+      watcher.registerOperationInterest(operationInterest('replacement'));
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      if (outcome === 'acquired') first.resolve({ subId: 'first', unsubscribe: firstUnsubscribe });
+      else first.reject(new Error('Subscription failed'));
+      await removed;
+      await subscribed.promise;
+      expect(firstUnsubscribe).toHaveBeenCalledTimes(outcome === 'acquired' ? 1 : 0);
+      if (outcome === 'failed') {
+        expect(logger.warn).toHaveBeenCalledWith(
+          'Failed to start melt quote watch',
+          expect.objectContaining({ owners: [] }),
+        );
+      }
+      expect(unsubscribe).not.toHaveBeenCalled();
+      await watcher.removeOperationInterest('replacement');
+      await unsubscribed.promise;
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      await watcher.stop();
+    },
+  );
 
   it('invalidates every mint acquisition before waiting for any cleanup on untrust', async () => {
     const first = deferred<{ subId: string; unsubscribe: () => Promise<void> }>();
@@ -232,7 +254,7 @@ describe('MeltQuoteWatcherService', () => {
     watcher.registerOperationInterest(operationInterest('first', 'first'));
     watcher.registerOperationInterest(operationInterest('second', 'second'));
     await waitForSubscribeCalls(2);
-    const untrusted = bus.emit('mint:untrusted', { mintUrl });
+    const untrusted = watcher.handleMintUntrusted(mintUrl);
     second.resolve({ subId: 'second', unsubscribe: secondUnsubscribe });
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(secondUnsubscribe).toHaveBeenCalledTimes(1);
@@ -290,7 +312,9 @@ describe('MeltQuoteWatcherService', () => {
     await callbacks[0]!(payload);
     expect(recordMeltQuoteObservation).toHaveBeenCalledTimes(1);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+    unsubscribed = deferred();
     await watcher.removeOperationInterest('replacement');
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     await watcher.stop();
   });
@@ -477,6 +501,7 @@ describe('MeltQuoteWatcherService', () => {
     await watcher.removeInterest(owner);
     expect(unsubscribe).not.toHaveBeenCalled();
     await watcher.removeOperationInterest('same-id');
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     await watcher.stop();
   });
@@ -500,7 +525,12 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(2);
     trusted = false;
-    await bus.emit('mint:untrusted', { mintUrl });
+    const revocation = watcher.handleMintUntrusted(mintUrl);
+    expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(false);
+    await revocation;
+    watcher.registerInterest({ mintUrl, method: 'bolt11', quoteId, owner });
+    await watcher.waitForRecoverySetup(mintUrl);
+    expect(subscribe).toHaveBeenCalledTimes(3);
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(watcher.hasRecoveryInterest({ mintUrl, method: 'bolt11', quoteId })).toBe(true);
     await watcher.removeInterest(owner);
@@ -578,13 +608,14 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote: makeBolt11Quote(),
     });
 
+    await subscribed.promise;
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt11_melt_quote',
@@ -601,13 +632,14 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote: makeBolt11Quote({ state: 'UNPAID' }),
     });
 
+    await subscribed.promise;
     expect(subscribe).toHaveBeenCalledWith(
       mintUrl,
       'bolt11_melt_quote',
@@ -629,13 +661,14 @@ describe('MeltQuoteWatcherService', () => {
       });
 
       await watcher.start();
-      await bus.emit('melt-quote:updated', {
+      bus.emit('melt-quote:updated', {
         mintUrl,
         method: 'bolt11',
         quoteId,
         quote: makeBolt11Quote(),
       });
 
+      await subscribed.promise;
       await callbacks[0]?.({
         quote: quoteId,
         request: 'lnbc1test',
@@ -676,13 +709,14 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'onchain',
       quoteId,
       quote: makeOnchainQuote(),
     });
 
+    await subscribed.promise;
     await callbacks[0]?.({
       quote: quoteId,
       request: 'bc1ptest',
@@ -740,6 +774,41 @@ describe('MeltQuoteWatcherService', () => {
     }
   });
 
+  it('replaces an expired canonical watch only after retirement, sharing the new handle', async () => {
+    const retiring = deferred();
+    const cleanup = deferred();
+    const logger = new NullLogger();
+    logger.warn = mock(() => {});
+    const watcher = makeWatcher({ logger });
+    await watcher.start();
+    const identity = { mintUrl, method: 'bolt11' as const, quoteId };
+    bus.emit('melt-quote:updated', { ...identity, quote: makeBolt11Quote() });
+    await subscribed.promise;
+    unsubscribe.mockImplementationOnce(async () => {
+      retiring.resolve();
+      await cleanup.promise;
+      throw new Error('Unsubscribe failed');
+    });
+    bus.emit('melt-quote:updated', {
+      ...identity,
+      quote: makeBolt11Quote({ expiry: pastExpiry() }),
+    });
+    await retiring.promise;
+    const owner = { kind: 'mint-swap' as const, id: 'swap', recovery: true };
+    subscribed = deferred();
+    watcher.registerOperationInterest(operationInterest());
+    watcher.registerInterest({ ...identity, owner });
+    await watcher.removeOperationInterest('melt-op-1');
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    cleanup.resolve();
+    await subscribed.promise;
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await watcher.removeInterest(owner);
+    await watcher.stop();
+    expect(subscribe).toHaveBeenCalledTimes(2);
+    expect(unsubscribe).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a shared watch until canonical and operation interest are both removed', async () => {
     const quote = makeBolt11Quote();
     const watcher = makeWatcher({
@@ -747,7 +816,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -763,7 +832,7 @@ describe('MeltQuoteWatcherService', () => {
 
     expect(subscribe).toHaveBeenCalledTimes(1);
 
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -773,7 +842,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -811,7 +880,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -824,7 +893,7 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
@@ -855,7 +924,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(unsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-1');
-
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -944,7 +1013,7 @@ describe('MeltQuoteWatcherService', () => {
 
   it('coalesces overlapping watch requests while subscribe is pending', async () => {
     const resolveSubscribe: Array<() => void> = [];
-    const firstUnsubscribe = mock(async () => {});
+    const firstUnsubscribe = mock(async () => unsubscribed.resolve());
     subscribe = mock(
       (
         _mintUrl: string,
@@ -989,6 +1058,7 @@ describe('MeltQuoteWatcherService', () => {
     expect(firstUnsubscribe).not.toHaveBeenCalled();
 
     await watcher.removeOperationInterest('melt-op-2');
+    await unsubscribed.promise;
     expect(firstUnsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -1001,19 +1071,21 @@ describe('MeltQuoteWatcherService', () => {
     });
 
     await watcher.start();
-    await bus.emit('melt-quote:updated', {
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote,
     });
-    await bus.emit('melt-quote:updated', {
+    await subscribed.promise;
+    bus.emit('melt-quote:updated', {
       mintUrl,
       method: 'bolt11',
       quoteId,
       quote: { ...quote, state: 'PAID' },
     });
 
+    await unsubscribed.promise;
     expect(unsubscribe).toHaveBeenCalledTimes(1);
 
     await watcher.stop();
@@ -1050,7 +1122,7 @@ describe('MeltQuoteWatcherService', () => {
     await watcher.start();
     expect(subscribe).toHaveBeenCalledTimes(2);
 
-    await bus.emit('mint:untrusted', { mintUrl });
+    await watcher.handleMintUntrusted(mintUrl);
 
     expect(unsubscribe).toHaveBeenCalledTimes(2);
 
@@ -1070,10 +1142,16 @@ describe('MeltQuoteWatcherService', () => {
     });
     await waitForSubscribeCalls(1);
 
-    const untrusted = bus.emit('mint:untrusted', { mintUrl });
+    const untrusted = watcher.handleMintUntrusted(mintUrl);
     await flushPromises();
     // A declaration while the old subscription closes builds the replacement record.
     watcher.registerOperationInterest(operationInterest());
+    watcher.registerInterest({
+      mintUrl,
+      method: 'bolt11',
+      quoteId,
+      owner: { kind: 'mint-swap', id: 'swap-1', recovery: true },
+    });
     cleanup.resolve();
     await untrusted;
     await new Promise<void>((resolve) => setImmediate(resolve));

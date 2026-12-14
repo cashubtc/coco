@@ -1,14 +1,14 @@
 import {
   Amount,
   Mint,
-  Wallet,
   sumProofs,
   type Keys,
   type OutputDataLike,
   type SerializedBlindedSignature,
 } from '@cashu/cashu-ts';
+import { createStrictWallet } from '@core/infra/StrictWallet.ts';
 import { normalizeUnit } from '@core/amounts.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import { createKeyChain, normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type {
@@ -32,7 +32,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
       authProvider: this.auth.getAuthProvider(mintUrl),
       customRequest: this.requests.getRequestFn(mintUrl),
     });
-    const wallet = new Wallet(mint, { unit });
+    const wallet = createStrictWallet(mint, { unit });
     wallet.loadMintFromCache(
       metadata.mint.mintInfo,
       createKeyChain(mintUrl, unit, metadata.keysets).cache,
@@ -45,7 +45,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
         throw new ProofValidationError('Receive signature does not match allocated output');
       }
       const keyset = metadata.keysets.find((keyset) => keyset.id === signature.id);
-      if (!keyset || normalizeUnit(keyset.unit) !== normalizeUnit(unit)) {
+      if (!keyset || normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit)) {
         throw new ProofValidationError('Receive output keyset is missing or has a different unit');
       }
       return output.toProof(signature, { id: keyset.id, keys: keyset.keypairs as Keys });
@@ -66,7 +66,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
         const result = await wallet.completeSwap({
           inputs: request.inputProofs,
           keepOutputs: outputs,
-          keysetId,
+          sendTotal: Amount.zero(),
           amount,
           fees: sumProofs(request.inputProofs).subtract(amount),
         });

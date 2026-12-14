@@ -72,7 +72,7 @@ Plugins should import plugin lifecycle types and plugin-specific errors from the
 plugin subpath:
 
 ```ts
-import type { Plugin, PluginExtensions, ServiceKey } from '@cashu/coco-core/plugin';
+import type { Plugin, PluginContext, PluginExtensions } from '@cashu/coco-core/plugin';
 ```
 
 `MemoryRepositories` remains available from `@cashu/coco-core` for in-memory app
