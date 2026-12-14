@@ -252,12 +252,16 @@ describe('Mint Swap real runtime boundaries', () => {
   }
 
   it('rejects startup and the pending pass when active parents cannot be enumerated', async () => {
-    const { repo, manager, runtime } = await setup();
+    const { repo, manager } = await setup();
     const failure = new Error('Active swaps unavailable');
-    repo.mintSwap.operationRepository.listActive = async () => {
-      throw failure;
+    const parents = repo.mintSwap.operationRepository;
+    const listActive = parents.listActive.bind(parents);
+    let scans = 0;
+    parents.listActive = async () => {
+      if (++scans > 1) throw failure;
+      return listActive();
     };
-    await expect(runtime.mintSwapOperationService.reconcileDuePending()).rejects.toBe(failure);
+    await expect(manager.reconcile()).rejects.toBe(failure);
     await manager.dispose();
     await expect(setup({ repo, prepared: false, initialize: false })).rejects.toMatchObject({
       name: 'CocoInitializationError',
@@ -272,28 +276,28 @@ describe('Mint Swap real runtime boundaries', () => {
     await env.manager.ops.mintSwap.execute('swap');
     spyOn(Date, 'now').mockReturnValue(30_000);
     env.setSourceState('PENDING');
-    await env.runtime.mintSwapOperationService.repairDue();
+    await env.manager.reconcile({ mode: 'repair' });
     expect((await env.manager.ops.melt.get('source-child'))?.state).toBe('pending');
     expect(env.sourceCheck).toHaveBeenCalledTimes(1);
     expect(env.destinationCheck).not.toHaveBeenCalled();
     env.setSourceState('PAID');
-    await env.runtime.mintSwapOperationService.reconcileDuePending();
+    await env.manager.reconcile();
     expect(env.sourceCheck).toHaveBeenCalledTimes(2);
     expect(env.melt).toHaveBeenCalledTimes(1);
     expect(env.issuance).toHaveBeenCalledTimes(1);
   });
 
   it('backs off an ambiguous destination repair before the pending pass can retry it', async () => {
-    const { manager, runtime, issuance, destinationCheck } = await setup();
+    const { manager, issuance, destinationCheck } = await setup();
     issuance.mockRejectedValue(new Error('Issuance result lost'));
     const interrupted = await manager.ops.mintSwap.execute('swap');
     spyOn(Date, 'now').mockReturnValue(30_000);
-    await runtime.mintSwapOperationService.repairDue();
+    await manager.reconcile({ mode: 'repair' });
     const deferred = await manager.ops.mintSwap.get('swap');
     expect(deferred?.retry.attemptCount).toBe(interrupted.retry.attemptCount + 1);
     expect(deferred?.retry.nextAttemptAt).toBeGreaterThan(Date.now());
     expect(deferred?.retry.lastError?.category).toBe('ambiguous');
-    await runtime.mintSwapOperationService.reconcileDuePending();
+    await manager.reconcile();
     expect(await manager.ops.mintSwap.get('swap')).toEqual(deferred);
     expect((await manager.ops.mint.get('destination-child'))?.state).toBe('executing');
     expect(destinationCheck).toHaveBeenCalledTimes(2);
@@ -603,7 +607,7 @@ describe('Mint Swap real runtime boundaries', () => {
                 await before.manager.mint.untrustMint(before.fixture.parent.destinationMintUrl);
               }
             });
-            const { manager, original, runtime, sourceCheck, destinationCheck, issuance } = env;
+            const { manager, original, sourceCheck, destinationCheck, issuance } = env;
             expect(original?.state).toBe(waiting);
             expect(await manager.ops.mintSwap.get('swap')).toEqual(original);
             expect(sourceCheck).not.toHaveBeenCalled();
@@ -611,7 +615,7 @@ describe('Mint Swap real runtime boundaries', () => {
             expect(issuance).not.toHaveBeenCalled();
 
             if (waiting === 'destination_pending') env.setDestinationState('ISSUED');
-            await runtime.mintSwapOperationService.reconcileDuePending();
+            await manager.reconcile();
             expect(sourceCheck).toHaveBeenCalledTimes(waiting === 'source_pending' ? 1 : 0);
             expect(destinationCheck).toHaveBeenCalledTimes(1);
             expect(issuance).toHaveBeenCalledTimes(waiting === 'destination_pending' ? 0 : 1);
@@ -629,7 +633,7 @@ describe('Mint Swap real runtime boundaries', () => {
             await manager.ops.mintSwap.execute('swap');
           });
           expect(env.original?.retry.nextAttemptAt).toBeGreaterThan(Date.now());
-          await env.runtime.mintSwapOperationService.reconcileDuePending();
+          await env.manager.reconcile();
           expect(await env.manager.ops.mintSwap.get('swap')).toEqual(env.original);
           expect(env.sourceCheck).not.toHaveBeenCalled();
           expect(env.destinationCheck).not.toHaveBeenCalled();

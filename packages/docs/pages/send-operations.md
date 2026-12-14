@@ -251,9 +251,9 @@ Use `await coco.ops.send.refresh(operationId)` to recover one interrupted execut
 or to check whether the recipient has spent a pending token. If execution produces a pending
 token, this call stops there. Other states return without contacting the mint.
 
-A full sweep repairs interrupted operations and completes Sends with sufficient local proof
-evidence. It then checks remaining pending tokens with the mint. Coco runs this sweep on startup.
-You can also run it explicitly.
+Startup repairs interrupted operations and completes pending Sends with sufficient local spent
+evidence. To check remaining pending tokens with the mint, use `await coco.reconcile()` across
+the Wallet or run the Send sweep alone.
 
 ```ts
 await coco.ops.send.recovery.run();
@@ -331,9 +331,9 @@ immediately if its token has already been spent; finalized operations are availa
 
 Older P2PK recovery could leave a `pending` operation without a token or local output proofs after
 its outputs were spent. Recovery can finalize locally when the Wallet retains every allocated
-output as a matching, Send-owned spent proof. If any row is missing, Coco checks the entire
-allocation with the mint and requires every output to be spent. It never creates a replacement
-token or fabricates missing proofs.
+output as a matching, Send-owned spent proof. If any row is missing, full reconciliation or
+`ops.send.refresh(id)` checks the entire allocation with the mint and requires every output to be
+spent. Coco never creates a replacement token or fabricates missing proofs.
 
 ## Events
 

@@ -224,9 +224,13 @@ one additional mint operation for the remainder.
 
 ## Recovery
 
-`initializeCoco()` runs mint recovery automatically. Pending operations are
-rechecked for trusted mints, and executing operations are recovered by checking
-whether deterministic outputs were saved or can be restored.
+Startup repairs interrupted issuance, including executing batches. It checks for saved outputs
+and can replay or restore authorized requests. Repair skips payment polling and leaves pending
+Mint Operations and unowned paid quotes for explicit calls or enabled background owners.
+
+Use `await coco.reconcile()` for one catch-up pass across the Wallet. It records Mint Quote
+observations and advances existing pending Mint Operations even with the processor disabled.
+Automatic claiming of other paid quotes runs separately.
 
 Use `refresh(operationId)` when a screen is opened with an old operation id:
 
@@ -298,7 +302,7 @@ const waitForMintCompletion = (operationId: string) =>
 
 ### Awaiting automatically claimed payments
 
-When the startup sweep or Mint Operation Processor claims a quote, it may use either a standalone
+When the Mint Operation Processor claims a quote at startup or later, it may use either a standalone
 Mint Operation or a Batch Mint Operation. Listen to both `mint-op:finalized` and
 `batch-mint-op:finalized`, matching the mint URL and quote ID. Batch events contain `operation.members`;
 they do not contain a standalone operation for each quote, and their operation ID belongs to

@@ -19,3 +19,7 @@ second. The accepted observation replaces the snapshot, publishes the refresh ev
 the markers. A superseded response cannot force a tie.
 A new Coco Session starts without downgrade state. The policy has no recursive splitting,
 adaptive learned limit, internal retry loop, or persisted compatibility state.
+
+[ADR-0023](0023-separate-startup-repair-from-full-reconciliation.md) allows a one-shot full
+reconciliation to check outstanding quotes singly through the rate limiter after batch downgrade.
+The watcher policy above and target isolation of `quotes.mint.refresh()` are unchanged.

@@ -65,12 +65,11 @@ export interface CocoConfig {
 - watchers (optional): Can be used to disable or configure the available watchers. See [Watchers & Processors](./watchers-processors.md) for more information
 - processors (optional): Can be used to disable or configure the available processors. See [Watchers & Processors](./watchers-processors.md) for more information
 
-The Mint Swap API is always available. `processors.mintSwapOperationProcessor` controls automatic
-recovery and defaults to enabled, including on restart with unfinished swaps. Setting `disabled: true`
-skips automatic parent startup passes and timers; all explicit commands remain available,
-including preparation, execution, `ops.mintSwap.refresh(id)` and `ops.mintSwap.recovery.run()`. Generic Mint/Melt
-recovery, ordinary processors and automatic quote claiming leave children of active Mint Swaps to
-the parent, so disabling this processor also pauses them; see
+The Mint Swap API is always available. `processors.mintSwapOperationProcessor` defaults to enabled.
+Setting `disabled: true` omits its cached progression, watcher interests and timers. **Interrupted
+Mint Swaps still participate in startup repair**. Use `coco.reconcile()` for due swaps or
+`ops.mintSwap.refresh(id)` for one immediate check. Ordinary Mint and Melt recovery, processors and
+automatic claiming leave active children to their parent. See
 [ADR-0020](https://github.com/cashubtc/coco/blob/master/packages/core/docs/adr/0020-mint-swap-exclusively-coordinates-its-children.md). Scan defaults are `processIntervalMs: 1000`,
 `sweepIntervalMs: 30000`, and `batchSize: 25`; durable retry deadlines remain authoritative.
 
@@ -148,7 +147,9 @@ Watcher and processor selection and options are fixed at initialization. `disabl
 owner for the entire Coco Session; `ensureSubscriptions()` never activates it. Changing selection
 requires a new Session. The six runtime enable/disable pairs are removed.
 
-Disabling all owners still permits existing one-time startup Operation Recovery (Send, Melt,
-payment-request Receive, Mint and Batch Mint) and its mint interactions. Mint Swap automatic recovery
-retains its own selection. See the [fixed-owner migration](./watchers-processors.md#fixed-owner-migration)
+Startup repairs interrupted work even with all owners disabled. It can contact mints to do so,
+but skips routine polling of waiting operations. Manually driven apps should call
+`await coco.reconcile()` after opening for full catch-up. Use `coco.ensureSubscriptions()` for
+foreground networking and a targeted call such as `coco.ops.send.refresh(id)` for one operation.
+See the [fixed-owner migration](./watchers-processors.md#fixed-owner-migration)
 before adopting this breaking change. There is no persistence migration.

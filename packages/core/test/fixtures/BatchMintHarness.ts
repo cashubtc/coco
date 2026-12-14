@@ -26,6 +26,7 @@ export async function createBatchMintHarness(
   options: {
     repo?: Repositories;
     watchers?: CocoConfig['watchers'];
+    webSocketFactory?: CocoConfig['webSocketFactory'];
     plugins?: CocoConfig['plugins'];
     processors?: CocoConfig['processors'];
     mint?: FakeBatchMint;
@@ -42,6 +43,7 @@ export async function createBatchMintHarness(
   const coco = await initializeCoco({
     repo,
     plugins: options.plugins,
+    webSocketFactory: options.webSocketFactory,
     seedGetter: async () => options.seed ?? new Uint8Array(64).fill(5),
     requestRateLimit: { disabled: true },
     subscriptions: { slowPollingIntervalMs: 10, fastPollingIntervalMs: 10 },

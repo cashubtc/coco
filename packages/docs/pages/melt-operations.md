@@ -222,13 +222,17 @@ Rollbacks reclaim proofs when an operation is cancelled or fails:
 
 ## Crash Recovery
 
-On startup, the melt service recovers operations automatically:
+Startup repair handles interrupted Melts without sending a payment again.
 
 - `init` operations are cleaned up and deleted
 - `prepared` operations are left for user decision
 - `executing` operations are recovered based on mint status
-- `pending` operations are checked and finalized or kept pending
+- `pending` operations wait for enabled background owners or explicit reconciliation
 - Legacy `rolling_back` operations keep their inputs reserved until the mint confirms nonpayment
+
+Call `await coco.reconcile()` for full catch-up or `await coco.ops.melt.refresh(operationId)`
+for one payment. Pending Melts settle from complete stored `PAID` evidence when possible.
+Otherwise Coco refreshes the quote and confirms nonpayment under lock before releasing inputs.
 
 ## Events
 

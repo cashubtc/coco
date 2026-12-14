@@ -337,7 +337,7 @@ export class PaymentRequestReceiveService {
     return this.claimPayload(operation, payload, source);
   }
 
-  async recoverPendingAttempts(): Promise<void> {
+  async recoverPendingAttempts(options?: { activateTransports?: boolean }): Promise<void> {
     const interruptedBeforeReceive = [
       ...(await this.attemptRepository.getByState('received')),
       ...(await this.attemptRepository.getByState('validating')),
@@ -393,10 +393,11 @@ export class PaymentRequestReceiveService {
     await this.receiveOperationService.recoverPendingOperations();
     await this.recoverReceivingAttempts();
     await this.recoverFinalizedAttempts();
-    await this.recoverActiveTransports();
+    if (options?.activateTransports !== false) await this.activateActiveTransports();
   }
 
-  private async recoverActiveTransports(): Promise<void> {
+  /** Resume listening for active incoming requests once startup repair has settled. */
+  async activateActiveTransports(): Promise<void> {
     const activeOperations = await this.operationRepository.getByState('active');
     for (const operation of activeOperations) {
       try {

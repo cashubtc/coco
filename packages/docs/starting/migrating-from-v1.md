@@ -412,12 +412,10 @@ const manager = await initializeCoco({
 });
 ```
 
-This config does not skip startup recovery. `initializeCoco()` still runs
-`manager.ops.melt.recovery.run()` before it returns. Melt recovery leaves
-`prepared` operations for the app to decide, but it checks `pending` operations
-and recovers `executing` operations. Those checks can finalize or roll back old
-melts from a previous session. The watcher and processor config only controls
-ongoing background settlement after initialization.
+In v3, startup still repairs interrupted Melts without dispatching another payment. It leaves
+`prepared` operations for the app to decide and skips routine checks of `pending` operations.
+With manual settlement, call `await manager.reconcile()` for full catch-up or
+`await manager.ops.melt.refresh(operationId)` for a single payment.
 
 When the default settlement services are enabled, register `melt-op:finalized`
 and `melt-op:rolled-back` listeners before calling `manager.ops.melt.execute()`

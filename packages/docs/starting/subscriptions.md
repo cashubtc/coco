@@ -60,6 +60,25 @@ const coco = await initializeCoco({
 });
 ```
 
+## Startup and catch-up
+
+`initializeCoco()` repairs interrupted operations once, including due Mint Swaps even with their
+processor disabled. Repair may contact mints to resolve interrupted work. It skips routine payment
+and proof checks for waiting operations. Enabled watchers and processors can still act independently.
+
+If your app drives the Wallet manually, explicitly catch up after opening it or regaining connectivity.
+
+```ts
+const coco = await initializeCoco(config);
+await coco.reconcile(); // Repair, then check pending work once.
+```
+
+For just one stale operation, use its family API, such as `await coco.ops.mint.refresh(id)`.
+To repeat only the repair phase, call `await coco.reconcile({ mode: 'repair' })`. Neither mode
+reimports legacy quotes or reactivates incoming payment transports. See
+[Session reconciliation](../pages/watchers-processors.md#session-reconciliation) for completion
+and failure behavior.
+
 ## Foreground networking repair
 
 Call `ensureSubscriptions()` when your app returns to the foreground. The OS may have silently
@@ -134,16 +153,11 @@ Its completion is not a barrier before which those tasks are synchronized. The r
 [Mint requeue removal](../pages/watchers-processors.md#mint-requeue-removal).
 See the [fixed-owner migration](../pages/watchers-processors.md#fixed-owner-migration).
 
-The old resume path unconditionally ran standalone Mint and Batch Mint recovery. Repair deliberately
-omits those sweeps. When your application needs explicit recovery, call it independently:
+The old resume path ran standalone Mint and Batch Mint recovery. Use `coco.reconcile()` for
+Wallet-wide catch-up or retain the narrower `coco.ops.mint.recovery.run()` and
+`coco.ops.mint.batch.recovery.run()` calls.
 
-```ts
-await coco.ops.mint.recovery.run();
-await coco.ops.mint.batch.recovery.run();
-```
-
-Startup recovery in `initializeCoco()` remains unchanged. The app owns networking
-repair and plugin synchronization. Injected `RealTimeTransport`
+The app owns networking repair and plugin synchronization. Injected `RealTimeTransport`
 implementations must replace `pause()` / `resume()` with synchronous `ensure(): void`: initiate local
 repair, preserve polling interests, fence retired callbacks, and emit `open` for each fresh connection
 so current registrations can be replayed. Replayed subscriptions must not duplicate polling tasks.

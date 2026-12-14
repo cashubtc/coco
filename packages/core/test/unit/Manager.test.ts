@@ -38,9 +38,12 @@ const retiredControls = [
   'enableMintSwapOperationProcessor',
   'disableMintSwapOperationProcessor',
   'requeuePaidMintQuotes',
+  'recoverPendingMintOperations',
+  'recoverPendingPaymentRequestReceiveAttempts',
 ] as const;
 type AssertNever<T extends never> = T;
 type NoPublicOwnerControls = AssertNever<Extract<keyof Manager, (typeof retiredControls)[number]>>;
+type NoPluginReconciliation = AssertNever<Extract<keyof PluginContext, 'reconcile'>>;
 type NoManualActivation = AssertNever<Extract<keyof Manager, 'initPlugins'>>;
 type NoMintRequeueEvent = AssertNever<Extract<keyof CoreEvents, 'mint-op:requeue'>>;
 type NoMintRequeueOptions = AssertNever<

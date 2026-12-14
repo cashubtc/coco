@@ -223,6 +223,13 @@ export interface CocoConfig {
   };
 }
 
+export type ReconcileMode = 'full' | 'repair';
+
+export interface ReconcileOptions {
+  /** Defaults to 'full'. Use 'repair' for startup repair without routine pending checks. */
+  mode?: ReconcileMode;
+}
+
 export type CocoInitializationCleanupState = 'confirmed' | 'unconfirmed';
 
 /**
@@ -299,6 +306,8 @@ export class Manager {
   private balanceQueries: BalanceQueries;
   private transactionRunner: CoreTransactionRunner;
   private readonly pluginHost: PluginHost;
+  private repairPass?: Promise<void>;
+  private fullPass?: Promise<void>;
   private subscriptionRepair?: Promise<void>;
   private readonly mintRevocations = new Map<string, Set<Promise<void>>>();
   private readonly mintRequestProvider: MintRequestProvider;
@@ -309,7 +318,7 @@ export class Manager {
 
   /**
    * Starts a Coco Session: initializes storage and plugins, starts the selected Background Watchers
-   * and Background Processors, and runs startup Operation Recovery. Selection and options are fixed
+   * and Background Processors, and repairs interrupted operations. Selection and options are fixed
    * for the session (ADR-0017); call {@link Manager.dispose} to end it.
    * @param config - Configuration options including repositories, seed, and optional features
    * @returns A fully initialized Manager instance
@@ -596,8 +605,8 @@ export class Manager {
   /**
    * End this Session and release its resources. The proof watcher may finish already-started
    * processing afterward (ADR-0014); keep storage available for that work. Other owners retain
-   * their drain guarantees. Disposal awaits plugin lifecycle cleanup. Explicit commands and
-   * public event listeners can still be running when it resolves.
+   * their drain guarantees. Disposal awaits reconciliation and plugin lifecycle cleanup. Other
+   * commands and public event listeners can still be running when it resolves.
    */
   async dispose(): Promise<void> {
     if (this.disposePromise) {
@@ -616,7 +625,8 @@ export class Manager {
     await Promise.all([
       this.mintSwapOperationProcessor?.stop(),
       this.mintSwapOperationService.dispose(),
-      // Finish any admitted local transport repair before final transport closure.
+      // Drain admitted work before closing transports. Failures belong to the original callers.
+      (this.fullPass ?? this.repairPass)?.catch(() => {}),
       this.subscriptionRepair?.catch(() => {}),
     ]);
 
@@ -653,12 +663,8 @@ export class Manager {
     await this.mintOperationProcessor?.start();
     await this.meltSettlementProcessor?.start();
 
-    // Startup recovery is independent of watcher and processor selection.
-    await this.ops.send.recovery.run();
-    await this.ops.melt.recovery.run();
-    await this.recoverPendingPaymentRequestReceiveAttempts();
-    await this.recoverPendingMintOperations();
-    await this.mintSwapOperationService.repairDue();
+    await this.reconcile({ mode: 'repair' });
+    await this.paymentRequestReceiveService.activateActiveTransports();
     await this.mintSwapOperationProcessor?.start();
   }
 
@@ -671,14 +677,69 @@ export class Manager {
     await this.mintOperationProcessor?.waitForCompletion();
   }
 
-  /** Recover Mint Operations, then in-flight Batch Mint Operations. */
-  async recoverPendingMintOperations(): Promise<void> {
-    await this.mintOperationService.recoverPendingOperations();
-    await this.batchMintOperationService.recoverInFlight();
+  /**
+   * Repair interrupted operations and, by default, check pending work once. Both modes can
+   * contact mints. Overlapping callers share each phase they need. A repair requested during
+   * pending checks runs after them so it can discover newly interrupted operations.
+   *
+   * Does not restart subscriptions, rescan for new work or wait for automatic claims.
+   * Rejects on discovery failures or if disposal has already started.
+   */
+  async reconcile({ mode = 'full' }: ReconcileOptions = {}): Promise<void> {
+    if (this.disposed) throw new Error('Manager is disposed');
+    while (this.fullPass) {
+      if (mode === 'full') return this.fullPass;
+      if (this.repairPass) return this.repairPass;
+      // A failed pending check doesn't fail the next repair.
+      await this.fullPass.catch(() => {});
+      if (this.disposed) return;
+    }
+
+    // Publish the shared promise before discovery can call back into the session.
+    if (!this.repairPass) {
+      const repair = Promise.resolve()
+        .then(() => this.runRepairPass())
+        .finally(() => {
+          if (this.repairPass === repair) this.repairPass = undefined;
+        });
+      this.repairPass = repair;
+    }
+    if (mode === 'repair') return this.repairPass;
+
+    const full = this.repairPass
+      .then(() => this.runPendingPass())
+      .finally(() => {
+        if (this.fullPass === full) this.fullPass = undefined;
+      });
+    this.fullPass = full;
+    return full;
   }
 
-  async recoverPendingPaymentRequestReceiveAttempts(): Promise<void> {
-    await this.paymentRequestReceiveService.recoverPendingAttempts();
+  private async runRepairPass(): Promise<void> {
+    if (this.disposed) return;
+    await this.sendOperationService.repairOperations();
+    if (this.disposed) return;
+    await this.meltOperationService.repairOperations();
+    if (this.disposed) return;
+    // Link attempts before the single sweep shared by standalone and child Receives.
+    await this.paymentRequestReceiveService.recoverPendingAttempts({ activateTransports: false });
+    if (this.disposed) return;
+    await this.mintOperationService.repairOperations();
+    if (this.disposed) return;
+    await this.batchMintOperationService.recoverInFlight();
+    if (this.disposed) return;
+    await this.mintSwapOperationService.repairDue();
+  }
+
+  private async runPendingPass(): Promise<void> {
+    if (this.disposed) return;
+    await this.sendOperationService.checkPendingOperations();
+    if (this.disposed) return;
+    await this.meltOperationService.checkPendingOperations();
+    if (this.disposed) return;
+    await this.mintOperationService.reconcilePendingQuotesAndOperations();
+    if (this.disposed) return;
+    await this.mintSwapOperationService.reconcileDuePending();
   }
 
   async reconcileLegacyMintQuotes(

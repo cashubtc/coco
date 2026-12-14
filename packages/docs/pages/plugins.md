@@ -71,7 +71,7 @@ as `Manager`, plus registration hooks:
 | `registerIncomingPaymentTransport(handler)` | Supply an incoming payment request transport handler and obtain its unregister cleanup function.  |
 
 Session controls and secret-bearing surfaces stay off `PluginContext`: `keyring`, `auth`,
-`dispose`, `use`, `ext`, `subscriptions`, `ensureSubscriptions`, Wallet Seed access, and internal
+`dispose`, `use`, `ext`, `subscriptions`, `ensureSubscriptions`, `reconcile`, Wallet Seed access, and internal
 services are owned by the application.
 
 ### Sync an external quote

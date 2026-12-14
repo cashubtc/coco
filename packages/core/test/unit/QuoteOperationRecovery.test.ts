@@ -1,6 +1,6 @@
 import { Amount } from '@cashu/cashu-ts';
 import { Database } from 'bun:sqlite';
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
 import { beginMintExecution } from '../../operations/mint/MintTransitions.ts';
+import { scheduleMintSwapRetry } from '../../operations/mintSwap/MintSwapValidation.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import {
   createBatchMintHarness,
@@ -44,10 +45,6 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     directory = undefined;
   });
 
-  // Until Manager.reconcile wires these phases, invoke the new coordinator methods directly.
-  // Preparation, execution, observations, events and diagnostics use the Session APIs.
-  const repair = () => h.coco['mintOperationService'].repairOperations();
-  const reconcile = () => h.coco['mintOperationService'].reconcilePendingQuotesAndOperations();
   const paths = () => h.mint.requests.map(({ path }) => path);
   const fixed = (quote: string, amountPaid = 0) =>
     h.quote({ quote, method: 'bolt11', amount: 8, amountPaid });
@@ -140,8 +137,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
       id: 'init-melt',
       methodData: { invoice: 'invoice' },
     });
-    await repair();
-    await h.coco['meltOperationService'].repairOperations();
+    await h.coco.reconcile({ mode: 'repair' });
     expect(await h.coco.ops.mint.get('init-mint')).toBeNull();
     expect(await h.coco.ops.melt.get('init-melt')).toBeNull();
     expect(paths()).toEqual([]);
@@ -160,11 +156,11 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     });
     paidWhileAway.amountPaid = unowned.amountPaid = 8;
 
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     expect(paths()).toEqual([]);
     expect(await h.coco.ops.mint.listPending()).toHaveLength(2);
 
-    await reconcile();
+    await h.coco.reconcile();
     const batches = h.mint.requests
       .filter(({ path }) => path === check)
       .map(({ body }) => (body as { quotes: string[] }).quotes);
@@ -189,7 +185,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     });
     await h.coco.waitForMintOperationProcessor();
     (await fixed('auto')).amountPaid = 8;
-    await reconcile();
+    await h.coco.reconcile();
     await h.coco.waitForMintOperationProcessor();
     expect(await h.coco.ops.mint.listByQuote(ref('auto'))).toMatchObject([{ state: 'finalized' }]);
     expect(paths()).toEqual([check, '/v1/mint/bolt11']);
@@ -207,9 +203,9 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
       await h.persist(method);
       remote.amountPaid = 12;
     }
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     expect(paths()).toEqual([]);
-    await reconcile();
+    await h.coco.reconcile();
     expect(paths().sort()).toEqual(['/v1/mint/quote/bolt12/check', '/v1/mint/quote/onchain/check']);
     for (const quoteId of ['bolt12', 'onchain']) {
       expect((await h.coco.quotes.mint.get({ mintUrl, quoteId }))?.amountPaid).toEqual(
@@ -233,7 +229,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     await h.coco.quotes.mint.refresh(ref('issued'));
     expect(await h.coco.quotes.mint.listPending()).toEqual([]);
     h.mint.requests.length = 0;
-    await reconcile();
+    await h.coco.reconcile();
     expect(paths()).toEqual(['/v1/restore', '/v1/checkstate']);
     expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
   });
@@ -243,14 +239,14 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     const op = await prepare('interrupted');
     await authorize(op.id);
     h.mint.quoteCheckBehavior = 'unavailable';
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     expect(await h.coco.ops.mint.get(op.id)).toMatchObject({
       state: 'executing',
       outputData: op.outputData,
     });
     expect(paths()).toEqual(['/v1/mint/quote/bolt11/interrupted']);
     h.mint.quoteCheckBehavior = 'ok';
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
     expect(h.mint.requests.at(-1)).toMatchObject({
       path: '/v1/mint/bolt11',
@@ -266,7 +262,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     // A legacy interruption after proof persistence should finish entirely locally.
     await h.repo.mintOperationRepository.update({ ...op, state: 'executing' });
     h.mint.requests.length = 0;
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     expect(paths()).toEqual([]);
     expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
     expect(await h.repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(1);
@@ -279,7 +275,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     const second = await prepare('healthy');
     // Both initial submission and recovery of the first request are inconclusive.
     h.mint.mintRejections.push({ code: 11004 }, { code: 11004 });
-    await reconcile();
+    await h.coco.reconcile();
     expect(await h.coco.ops.mint.get(first.id)).toMatchObject({
       state: 'executing',
       outputData: first.outputData,
@@ -298,7 +294,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     const first = await h.coco.ops.mint.prepare({ quote, amount: 2 });
     const second = await h.coco.ops.mint.prepare({ quote, amount: 3 });
     remote.amountPaid = 8;
-    await reconcile();
+    await h.coco.reconcile();
     expect(paths().filter((path) => path.endsWith('/check'))).toEqual([
       '/v1/mint/quote/bolt12/check',
     ]);
@@ -321,11 +317,11 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     const second = await h.coco.ops.mint.prepare({ quote, amount: 8 });
     h.mint.restoreBehavior = 'unavailable';
     h.mint.quoteCheckBehavior = 'unavailable';
-    await repair();
+    await h.coco.reconcile({ mode: 'repair' });
     h.mint.quoteCheckBehavior = 'ok';
     h.mint.requests.length = 0;
-    await reconcile();
-    expect(paths()).toEqual(['/v1/mint/quote/bolt12/check']);
+    await h.coco.reconcile();
+    expect(paths()).toEqual(['/v1/restore', '/v1/mint/quote/bolt12/check']);
     expect((await h.coco.ops.mint.get(first.id))?.state).toBe('executing');
     expect((await h.coco.ops.mint.get(second.id))?.state).toBe('pending');
   });
@@ -335,19 +331,25 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     const child = await prepare('child');
     await authorize(child.id);
     await h.repo.mintSwap.operationRepository.create({
-      ...mintSwapFixtures().destination_pending,
+      ...scheduleMintSwapRetry(
+        mintSwapFixtures().destination_pending,
+        { category: 'transient', code: 'remote_unavailable' },
+        Date.now(),
+        0.5,
+        Date.now() + 60_000,
+      ),
       destinationMintUrl: mintUrl,
       destinationQuote: ref('child'),
       destinationOperationId: child.id,
     });
-    await repair();
-    await reconcile();
+    await h.coco.reconcile({ mode: 'repair' });
+    await h.coco.reconcile();
     expect(paths()).toEqual([]);
     expect((await h.coco.ops.mint.get(child.id))?.state).toBe('executing');
     await fixed('untrusted', 8);
     const pending = await prepare('untrusted');
     await h.coco.mint.untrustMint(mintUrl);
-    await reconcile();
+    await h.coco.reconcile();
     expect(paths()).toEqual([]);
     expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('pending');
   });
@@ -366,21 +368,18 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     expect(paths()).toEqual(['/v1/mint/quote/bolt11/owned', '/v1/mint/bolt11']);
   });
 
-  if (adapter === 'sqlite') {
-    it('propagates enumeration failures before starting checks', async () => {
-      await fixed('waiting');
-      spyOn(h.repo.mintQuoteRepository, 'getPendingMintQuotes').mockRejectedValueOnce(
-        new Error('quotes unavailable'),
-      );
-      await expect(reconcile()).rejects.toThrow('quotes unavailable');
-      spyOn(h.repo.mintOperationRepository, 'getByState').mockRejectedValueOnce(
-        new Error('operations unavailable'),
-      );
-      await expect(reconcile()).rejects.toThrow('operations unavailable');
-      expect(paths()).toEqual([]);
-    });
-    return;
-  }
+  it('propagates enumeration failures before starting checks', async () => {
+    await fixed('waiting');
+    h.repo.mintQuoteRepository.getPendingMintQuotes = async () => {
+      throw new Error('quotes unavailable');
+    };
+    await expect(h.coco.reconcile()).rejects.toThrow('quotes unavailable');
+    h.repo.mintOperationRepository.getByState = async () => {
+      throw new Error('operations unavailable');
+    };
+    await expect(h.coco.reconcile()).rejects.toThrow('operations unavailable');
+    expect(paths()).toEqual([]);
+  });
 
   it('falls back after an incompatible endpoint and stops on a rate-limited single', async () => {
     for (const id of ['a', 'b', 'c', 'd']) await fixed(id);
@@ -390,7 +389,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
       attempts.push(path);
       return Response.json({ error: 'unavailable' }, { status: path === check ? 404 : 429 });
     }) as typeof fetch;
-    await reconcile();
+    await h.coco.reconcile();
     expect(attempts).toEqual([check, '/v1/mint/quote/bolt11/a']);
   });
 
@@ -398,7 +397,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
     for (const id of ['a', 'b', 'c', 'd', 'e']) (await fixed(id)).amountPaid = 8;
     // The advertised limit was three when the mint was added.
     h.mint.nut29 = { max_batch_size: 1, methods: ['bolt11'] };
-    await reconcile();
+    await h.coco.reconcile();
     expect(paths()).toEqual([
       check,
       ...['a', 'b', 'c', 'd', 'e'].map((id) => '/v1/mint/quote/bolt11/' + id),
@@ -423,7 +422,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
         h.mint.quoteResponse('c'),
       ]);
     }) as typeof fetch;
-    await reconcile();
+    await h.coco.reconcile();
     expect(attempts).toBe(1);
     expect(paths()).toEqual(['/v1/mint/quote/bolt11/a', '/v1/mint/quote/bolt11/b']);
     expect((await h.coco.quotes.mint.get(ref('c')))?.amountPaid).toEqual(Amount.from(8));
@@ -456,7 +455,7 @@ describe.each(['memory', 'sqlite'] as const)('Quote-backed operation recovery (%
         if (failure === 'network') throw new TypeError('offline');
         return Response.json({ error: 'unavailable' }, { status: failure });
       }) as typeof fetch;
-      await reconcile();
+      await h.coco.reconcile();
       expect(attempts).toEqual([check]);
       expect((await h.coco.ops.mint.get(op.id))?.state).toBe('finalized');
     });

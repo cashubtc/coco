@@ -203,7 +203,7 @@ export class FakeBatchMint {
     };
   }
 
-  private async handle(url: string, init?: RequestInit): Promise<Response> {
+  async handle(url: string, init?: RequestInit): Promise<Response> {
     const path = new URL(url).pathname;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     this.requests.push({ path, body });

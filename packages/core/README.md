@@ -111,10 +111,10 @@ finishing persisted preparation, without paying an untouched prepared source. Th
 already-authorized source work and redeem funded destination value.
 
 Coco packages are intended to be used with lock-step versioning; Mint Swap has no separate API
-activation flag. Automatic parent recovery is enabled by default. To use only explicit parent
-recovery, set `processors.mintSwapOperationProcessor.disabled: true`. That skips automatic parent
-startup passes and timers while keeping preparation, execution, reads, cancellation and
-explicit recovery available. Ordinary Mint/Melt recovery retains its own configuration.
+activation flag. Startup repairs due interrupted swaps even with
+`processors.mintSwapOperationProcessor.disabled: true`. Disabling the processor omits cached
+progression, observation interests and timers. Use `manager.reconcile()` to check due swaps or
+`ops.mintSwap.refresh(id)` for one immediate check regardless of the retry deadline.
 The processor options `processIntervalMs` (1000), `sweepIntervalMs` (30000) and `batchSize` (25)
 control scanning, not persisted retry/backoff policy. The processor registers parent-owned quote
 interests with the existing Mint/Melt watchers, including parents whose recovery deadline is still
@@ -124,9 +124,9 @@ remain observable after trust revocation without trusting the mint again.
 
 Watchers and processors are selected at initialization for the whole Coco Session. Omitting a
 watcher removes its routine quote observation: parent coordination, `refresh(id)` and
-`recovery.run()` still work, but periodic parent scans do not poll quotes in its place. Bounded
-startup recovery can still observe unresolved quotes, and releasing source inputs requires fresh
-`UNPAID` confirmation under the shared source child lock even when the watcher is omitted. A parent
+`recovery.run()` still work, but periodic parent scans do not poll quotes in its place. Startup repair
+may check interrupted execution. Releasing source inputs requires fresh `UNPAID` confirmation
+under the shared source child lock even when the watcher is omitted. A parent
 that needs other new quote evidence stays recoverable until a caller supplies it through refresh
 or recovery. `ensureSubscriptions()` repairs networking without restarting owners or running
 recovery. Mint-provided Retry-After delays remain a lower bound on the next automatic attempt.
@@ -272,9 +272,9 @@ await manager.dispose();
 ```
 
 Selection and options remain fixed. Omitted config uses defaults; `disabled: true` omits that owner
-for the entire session. All six enable/disable pairs have been removed. One-time startup Operation
-Recovery still runs even when every owner is disabled; Mint Swap automatic recovery retains its own
-selection. Explicit operation/recovery APIs remain available. No persistence migration is needed.
+for the entire session. All six enable/disable pairs have been removed. Startup repairs interrupted work
+across all families even when every owner is disabled. Manually driven apps should now call
+`await manager.reconcile()` for full catch-up. No persistence migration is needed.
 See [fixed-owner migration](../docs/pages/watchers-processors.md#fixed-owner-migration).
 
 ### initializeCoco options
@@ -295,7 +295,7 @@ See [fixed-owner migration](../docs/pages/watchers-processors.md#fixed-owner-mig
 ## Architecture
 
 - `Manager` is the app-facing facade. It exposes `mint`, `wallet`, `auth`,
-  `quotes`, `paymentRequests`, `ops`, `history`, and `keyring` APIs plus session disposal and networking repair.
+  `quotes`, `paymentRequests`, `ops`, `history`, and `keyring` APIs plus reconciliation, disposal and networking repair.
 - `initializeCoco` wires the manager from a `CocoConfig`, including
   repositories, seed access, logging, subscriptions, plugins, watchers, and
   processors.
@@ -324,9 +324,40 @@ constructor is private.
 - `ext: PluginExtensions` from `@cashu/coco-core/plugin`
 - `on/once/off` for `CoreEvents`
 - `waitForMintOperationProcessor()`
+- `reconcile(options?: ReconcileOptions): Promise<void>`
 - `ensureSubscriptions(): Promise<void>`
 - `use(plugin: Plugin): void` with `Plugin` from `@cashu/coco-core/plugin`
 - `dispose(): Promise<void>`
+
+#### Startup and reconciliation
+
+| When                        | Call                                          | Work                                                                         |
+| --------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------- |
+| Cold start                  | `await initializeCoco(config)`                | Repair interrupted operations and start selected owners                      |
+| Foreground                  | `await manager.ensureSubscriptions()`         | Repair subscription networking                                               |
+| Catch up across the Wallet  | `await manager.reconcile()`                   | Repair, then check pending work once                                         |
+| Retry interrupted work only | `await manager.reconcile({ mode: 'repair' })` | Repeat startup repair without legacy import or incoming transport activation |
+| Check a known operation     | `await manager.ops.send.refresh(id)`          | Return the latest state of that Send                                         |
+
+The package exports `ReconcileMode` (`'full' | 'repair'`) and `ReconcileOptions` (`{ mode?: ReconcileMode }`).
+Both modes can contact mints. Repair leaves routine checks of waiting operations to enabled owners
+or explicit calls. Full reconciliation checks remaining Sends, pending Melts, eligible Mint Quotes
+and due Mint Swaps. It advances existing pending Mint Operations. An unowned paid quote remains
+claimable unless a processor or caller claims it independently.
+
+Overlapping calls share repair and at most one round of pending checks. Repair callers return as
+soon as repair finishes. A repair requested during pending checks joins a new repair after those
+checks settle. A pass does not rescan for new work or wait for the Mint Operation Processor's
+batch timer. Use `waitForMintOperationProcessor()` to await automatic claims separately. Individual
+mint failures can leave work unresolved. Discovery failures reject the call. Disposal drains
+reconciliation and rejects new calls.
+
+In v3, replace `recoverPendingMintOperations()` and `recoverPendingPaymentRequestReceiveAttempts()`
+with session reconciliation or the scoped `ops.mint.recovery.run()`, `ops.mint.batch.recovery.run()`
+and `paymentRequests.incoming.recovery.run()` calls. Session reconciliation belongs to the host
+and is unavailable on `PluginContext`.
+
+#### Foreground networking
 
 `ensureSubscriptions()` is the app-foreground networking repair hook. It replaces sockets even when
 apparently alive, replays current subscriptions, and ensures polling schedules run. Overlapping calls
@@ -339,10 +370,8 @@ This replaces the removed `pauseSubscriptions()` / `resumeSubscriptions()` APIs 
 `subscriptions:paused` / `subscriptions:resumed` events. The application owns foreground repair and plugin synchronization.
 There is no equivalent coordinated background quieting API: removing a background pause leaves
 enabled polling and work running. Owner configuration is fixed at initialization; `dispose()` is final shutdown. Import preparation
-and temporary background suspension require separate decisions. App-owned plugin synchronization,
-and catch-up must remain explicit. Standalone Mint
-and Batch Mint recovery formerly run by resume are now independent explicit calls to
-`ops.mint.recovery.run()` and `ops.mint.batch.recovery.run()` when needed. See the
+and temporary background suspension require separate decisions. The app controls plugin synchronization
+and can request full catch-up separately with `await manager.reconcile()`. See the
 [foreground and transport migration guide](../docs/starting/subscriptions.md).
 
 ### OpsApi

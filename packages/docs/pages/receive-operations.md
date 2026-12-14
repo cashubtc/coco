@@ -70,9 +70,14 @@ if (userConfirmed) {
 
 ## Recovery
 
-`initializeCoco()` runs receive recovery automatically. Recovery removes stale
-`init` operations, leaves `prepared` operations for user decision, and tries to
-complete or roll back `executing` operations based on mint state.
+Startup repair and both modes of `coco.reconcile()` link interrupted incoming payment request
+attempts to their children, run one Receive sweep shared with standalone Receives, then update
+the attempts from the results. Startup reactivates incoming transports once after repair.
+Live reconciliation skips activation. The scoped `coco.paymentRequests.incoming.recovery.run()`
+call still includes it.
+
+For standalone Receives, repair removes stale `init` operations, leaves `prepared` operations for
+user decision and tries to complete or roll back `executing` operations based on mint state.
 
 Preparation commits the operation together with its output allocation. Finalization commits issued
 proofs with the operation state. Cancelling a prepared operation does not reuse its allocated
