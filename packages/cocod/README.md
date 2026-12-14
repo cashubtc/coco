@@ -30,10 +30,9 @@ To get a global `cocod` command, link the package:
 cd packages/cocod && bun link
 ```
 
-Note: the `coco-cashu-plugin-npc` dependency currently declares an exact peer on a
-`@cashu/coco-core` release candidate, so `bun install` prints an unmet-peer warning
-against the workspace core. Install still succeeds; the plugin is due to be re-cut
-with a range peer.
+Cocod pins `coco-cashu-plugin-npc` to a source revision that supports Coco’s public
+`PluginContext`. Bun uses the workspace copy of `@cashu/coco-core` and applies a
+[small patch](../../patches/cocod-npc.patch) so NPC respects the Wallet’s saved Mint trust.
 
 ## Quick start
 
@@ -98,6 +97,8 @@ cocod logs --path
 
 ## NPC (Lightning Address)
 
+NPC syncs Quotes only from Mints the Wallet already trusts. Run `cocod mints list` to see them.
+
 ```bash
 # Your NPC address
 cocod npc address
@@ -121,7 +122,16 @@ Cocod accepts `creqA` and `creqB` requests. NUT-10 spending conditions are handl
 Coco: P2PK-locked requests are paid with locked outputs, while unsupported or malformed
 conditions are rejected with a clear error before any proofs move.
 
-## Upgrading from 0.0.16 or earlier
+## Upgrading
+
+### Wallet HTTP clients
+
+Migrate clients to [the v1 Wallet API](docs/API.md) before upgrading the daemon. The
+unversioned Wallet routes have been removed. The bundled CLI already uses `/v1`.
+`/health` stays public. The v1 lifecycle endpoints and the authenticated NPC routes
+(`/npc/address` and `/npc/username`) retain their existing contracts.
+
+### Upgrading from 0.0.16 or earlier
 
 The wallet database migrates in place on first start. Migrations are one-way; if you want a
 rollback path to the previous release, copy `~/.cocod/coco.db` somewhere safe before
@@ -132,7 +142,7 @@ upgrading and delete the copy once you're settled.
 - CLI: `src/cli.ts`
 - Daemon: `src/daemon.ts`
 - V1 HTTP interface: `src/v1`
-- Legacy command routes: `src/routes.ts`
+- Legacy NPC extension routes: `src/routes.ts`
 - Transport: authenticated HTTP over one TCP listener
 
 Defaults:
@@ -218,7 +228,7 @@ on both units.
 
 - [API and command reference](docs/API.md)
 - [OpenAPI description of the implemented v1 interface](docs/openapi-v1.json)
-- [Machine-readable legacy daemon contract](docs/daemon-api.json)
+- [Machine-readable NPC extension contract](docs/daemon-api.json)
 - [Network interface v1](docs/network-interface-v1.md)
 
 ## License

@@ -96,22 +96,22 @@ export async function startDaemon() {
   const routeHandlers = createRouteHandlers(runtime);
   const httpLogger = logger.child({ component: 'http' });
   const availability = { isAcceptingWork: () => shutdown.isAcceptingWork() };
-  const legacyRoutes = buildRoutes(routeHandlers, runtime, credentials, httpLogger, availability);
+  const npcRoutes = buildRoutes(routeHandlers, runtime, credentials, httpLogger, availability);
   const v1Routes = buildV1Routes(
     createV1RouteDefinitions(runtime, packageJson.version, shutdown, httpLogger),
     credentials,
     httpLogger,
     availability,
   );
-  const legacyFallback = buildFallbackHandler(runtime, credentials, httpLogger, availability);
+  const fallback = buildFallbackHandler(runtime, credentials, httpLogger, availability);
 
   try {
     server = Bun.serve({
       hostname: listener.hostname,
       port: listener.port,
       idleTimeout: HTTP_IDLE_TIMEOUT_SECONDS,
-      routes: { ...legacyRoutes, ...v1Routes },
-      fetch: buildV1FallbackHandler(credentials, legacyFallback, httpLogger),
+      routes: { ...npcRoutes, ...v1Routes },
+      fetch: buildV1FallbackHandler(credentials, fallback, httpLogger),
     });
   } catch (error) {
     try {
