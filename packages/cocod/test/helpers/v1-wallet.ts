@@ -1,11 +1,15 @@
 import { Database } from 'bun:sqlite';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initializeCoco, type Manager } from '@cashu/coco-core';
 import { SqliteRepositories } from '@cashu/coco-sqlite-bun';
 
-import { AdministrativeCredential, loadClientCredential } from '../../src/credentials.js';
+import {
+  AdministrativeCredential,
+  loadClientCredential,
+  type ClientCapability,
+} from '../../src/credentials.js';
 import { buildRoutes, createRouteHandlers } from '../../src/routes.js';
 import { CocodRuntime } from '../../src/runtime.js';
 import { registerConfiguredMint } from '../../src/utils/wallet.js';
@@ -41,6 +45,8 @@ export interface WalletHarness {
     options?: { body?: unknown; headers?: Record<string, string>; credential?: string },
   ): Promise<Response>;
   readOnlyCredential(): Promise<string>;
+  setCapabilities(capabilities: ClientCapability[]): Promise<void>;
+  rotate(): Promise<string>;
   clientCredentialFile: string;
   url: string;
   adminCredential: string;
@@ -58,6 +64,7 @@ export async function startWalletHarness(
     background?: boolean;
     passphrase?: string;
     npcBaseUrl?: string;
+    eventKeepAliveIntervalMs?: number;
   } = {},
 ): Promise<WalletHarness> {
   const directory = await mkdtemp(join(tmpdir(), 'cocod-v1-wallet-'));
@@ -130,12 +137,24 @@ export async function startWalletHarness(
   const server = startTcpTestServer({
     routes: {
       ...buildRoutes(createRouteHandlers(runtime), runtime, credentials),
-      ...buildV1Routes(createV1RouteDefinitions(runtime, '0.0.17', shutdown), credentials),
+      ...buildV1Routes(
+        createV1RouteDefinitions(runtime, '0.0.17', shutdown, undefined, {
+          eventKeepAliveIntervalMs: options.eventKeepAliveIntervalMs,
+        }),
+        credentials,
+      ),
     },
     fetch: buildV1FallbackHandler(credentials, async () => new Response('legacy', { status: 404 })),
   });
   cleanups.push(() => server.stop(true));
   const url = server.url.toString().replace(/\/$/, '');
+
+  async function setCapabilities(capabilities: ClientCapability[]) {
+    const state = JSON.parse(await readFile(paths.verifierFile, 'utf8'));
+    const temporary = paths.verifierFile + '.next';
+    await writeFile(temporary, JSON.stringify({ ...state, capabilities }), { mode: 0o600 });
+    await rename(temporary, paths.verifierFile);
+  }
 
   return {
     runtime,
@@ -164,13 +183,13 @@ export async function startWalletHarness(
         },
         ...(callOptions.body !== undefined ? { body: JSON.stringify(callOptions.body) } : {}),
       }),
-    // Narrows the stored verifier to `wallet:read`; authorization re-reads it on every request.
+    setCapabilities,
+    rotate: async () => {
+      await credentials.rotate();
+      return loadClientCredential(paths.clientCredentialFile);
+    },
     readOnlyCredential: async () => {
-      const state = JSON.parse(await readFile(paths.verifierFile, 'utf8')) as {
-        capabilities: string[];
-      };
-      state.capabilities = ['wallet:read'];
-      await writeFile(paths.verifierFile, JSON.stringify(state), { mode: 0o600 });
+      await setCapabilities(['wallet:read']);
       return adminCredential;
     },
   };
