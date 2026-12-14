@@ -123,7 +123,7 @@ upgrading and delete the copy once you're settled.
 
 - CLI: `src/cli.ts`
 - Daemon: `src/daemon.ts`
-- Lifecycle and Quote-backed Operation HTTP interface: `src/v1`
+- V1 HTTP interface: `src/v1`
 - Legacy command routes: `src/routes.ts`
 - Transport: authenticated HTTP over one TCP listener
 
@@ -197,6 +197,10 @@ The runner starts an isolated CDK Mint with simulated Lightning settlement. It e
 issuance and Melt, on-chain results, automatic redemption and Session restart during a Melt.
 The CDK fakewallet returns an empty BOLT11 preimage, so that case returns
 `operation_result_not_available`. On-chain settlement supplies an outpoint.
+
+The same runner tests authenticated Send, Receive, in-band Payment Requests, receiver fees,
+cancellation, reclaim and token permissions. To exercise transfers with a zero-fee USD Mint,
+run `bun run test:integration cocod --custom-unit usd`. The sat Mint charges 100 ppk.
 
 ## Docs
 
