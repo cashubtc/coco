@@ -465,56 +465,77 @@ export class MeltOperationService {
     let releaseRecovery!: () => void;
     this.recoveryLock = new Promise<void>((resolve) => (releaseRecovery = resolve));
     try {
-      for (const operation of await this.dependencies.meltOperationQueries.getByState('init')) {
-        if (!(await this.canResolve(operation.id))) continue;
-        await this.recoverInitOperation(operation as InitMeltOperation);
-      }
-      for (const operation of await this.dependencies.meltOperationQueries.getByState(
-        'executing',
-      )) {
-        if (!(await this.canResolve(operation.id))) continue;
-        try {
-          await this.recoverExecutingOperation(operation as ExecutingMeltOperation);
-        } catch (error) {
-          this.dependencies.logger?.warn('Melt execution remains ambiguous', {
-            operationId: operation.id,
-            error,
-          });
-        }
-      }
-      for (const operation of await this.dependencies.meltOperationQueries.getByState('pending')) {
-        if (!(await this.canResolve(operation.id))) continue;
-        try {
-          await this.checkPendingOperation(operation.id);
-        } catch (error) {
-          this.dependencies.logger?.warn('Pending Melt recovery deferred', {
-            operationId: operation.id,
-            error,
-          });
-        }
-      }
-      for (const operation of await this.dependencies.meltOperationQueries.getByState(
-        'rolling_back',
-      )) {
-        if (!(await this.canResolve(operation.id))) continue;
-        try {
-          const rolling = operation as RollingBackMeltOperation;
-          const quote = await this.dependencies.quoteLifecycle.refreshMeltQuoteById({
-            mintUrl: rolling.mintUrl,
-            quoteId: rolling.quoteId,
-          });
-          if (quote.state === 'UNPAID') {
-            await this.releaseAfterNonPayment(rolling, quote, 'Recovered legacy rollback');
-          } else {
-            await this.defer(rolling.id, new Error(`Legacy rollback quote is ${quote.state}`));
-          }
-        } catch (error) {
-          await this.defer(operation.id, error);
-        }
-      }
+      await this.repairOperations();
+      await this.checkPendingOperations();
     } finally {
       this.recoveryLock = null;
       releaseRecovery();
+    }
+  }
+
+  /** Repair interrupted transitions without authorizing payments or checking waiting Melts. */
+  async repairOperations(): Promise<void> {
+    for (const state of ['init', 'executing', 'rolling_back'] as const) {
+      for (const operation of await this.dependencies.meltOperationQueries.getByState(state)) {
+        try {
+          if (!(await this.canResolve(operation.id))) continue;
+          switch (operation.state) {
+            case 'init':
+              await this.recoverInitOperation(operation);
+              break;
+            case 'executing':
+              await this.recoverExecutingOperation(operation);
+              break;
+            case 'rolling_back':
+              await this.recoverRollingBackOperation(operation.id);
+              break;
+          }
+        } catch (error) {
+          this.dependencies.logger?.warn('Melt repair deferred', {
+            operationId: operation.id,
+            state,
+            error,
+          });
+        }
+      }
+    }
+  }
+
+  /** Only operations own inputs to settle. Unused Melt Quotes need no check. */
+  async checkPendingOperations(): Promise<void> {
+    for (const operation of await this.dependencies.meltOperationQueries.getByState('pending')) {
+      try {
+        if (!(await this.canResolve(operation.id))) continue;
+        await this.checkPendingOperation(operation.id);
+      } catch (error) {
+        this.dependencies.logger?.warn('Pending Melt recovery deferred', {
+          operationId: operation.id,
+          error,
+        });
+      }
+    }
+  }
+
+  /** A legacy rollback can release inputs only on fresh nonpayment evidence under the lock. */
+  async recoverRollingBackOperation(operationId: string): Promise<void> {
+    const releaseLock = await this.acquireSettlementLock(operationId);
+    try {
+      const current = await this.requireOperation(operationId);
+      if (current.state !== 'rolling_back') return;
+      const quote = await this.dependencies.quoteLifecycle.refreshMeltQuoteById({
+        mintUrl: current.mintUrl,
+        quoteId: current.quoteId,
+      });
+      if (quote.state === 'UNPAID') {
+        await this.releaseAfterNonPayment(current, quote, 'Recovered legacy rollback');
+      } else {
+        await this.defer(operationId, new Error(`Legacy rollback quote is ${quote.state}`));
+      }
+    } catch (error) {
+      await this.defer(operationId, error);
+      throw error;
+    } finally {
+      releaseLock();
     }
   }
 

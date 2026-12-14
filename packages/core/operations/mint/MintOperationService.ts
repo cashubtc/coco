@@ -36,8 +36,11 @@ import type { MintHandlerProvider } from '../../infra/handlers/mint';
 import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
 import { OperationIdLock } from '../OperationIdLock';
 import type { MintQuote } from '../../models/MintQuote';
-import type { MintQuoteClaimabilityAssessment } from '../../models/MintQuoteClaimability.ts';
-import type { MintQuoteRef } from '../../models/QuoteIdentity';
+import {
+  assessMintQuoteClaimability,
+  type MintQuoteClaimabilityAssessment,
+} from '../../models/MintQuoteClaimability.ts';
+import type { MintQuoteRef, QuoteIdentity } from '../../models/QuoteIdentity';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
 import {
   assessMintQuoteClaim,
@@ -84,6 +87,8 @@ export class MintOperationService {
         | 'requireMintQuoteRefForPrepare'
         | 'getMintQuote'
         | 'getPendingMintQuotes'
+        | 'getMintQuotePollingLimit'
+        | 'checkMintQuotesForPolling'
         | 'recordMintQuoteSnapshot'
       >;
       mintService: Pick<
@@ -407,86 +412,170 @@ export class MintOperationService {
     });
 
     try {
-      let initCount = 0;
-      let pendingCount = 0;
-      let executingCount = 0;
-
-      const initOps = await this.dependencies.mintOperationQueries.getByState('init');
-      for (const op of initOps) {
-        if (!(await this.canResolve(op.id))) continue;
-        try {
-          await this.recoverInitOperation(op as InitMintOperation);
-          initCount++;
-        } catch (e) {
-          if (e instanceof OperationInProgressError) {
-            this.dependencies.logger?.debug('Mint init operation in progress, skipping recovery', {
-              operationId: op.id,
-            });
-            continue;
-          }
-          this.dependencies.logger?.warn('Failed to recover mint init operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      const pendingOps = await this.dependencies.mintOperationQueries.getByState('pending');
-      for (const op of pendingOps) {
-        if (!(await this.canResolve(op.id))) continue;
-        try {
-          if (await this.dependencies.mintService.isTrustedMint(op.mintUrl)) {
-            await this.checkPendingOperation(op.id);
-            pendingCount++;
-          } else {
-            this.dependencies.logger?.warn(
-              'Skipping recovery of pending operation for untrusted mint',
-              {
-                operationId: op.id,
-                mintUrl: op.mintUrl,
-              },
-            );
-          }
-        } catch (e) {
-          this.dependencies.logger?.warn('Failed to reconcile stale pending mint operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      const executingOps = await this.dependencies.mintOperationQueries.getByState('executing');
-      for (const op of executingOps) {
-        if (!(await this.canResolve(op.id))) continue;
-        try {
-          await this.recoverExecutingOperation(op as ExecutingMintOperation);
-          executingCount++;
-        } catch (e) {
-          if (e instanceof OperationInProgressError) {
-            this.dependencies.logger?.debug(
-              'Mint executing operation in progress, skipping recovery',
-              {
-                operationId: op.id,
-              },
-            );
-            continue;
-          }
-
-          this.dependencies.logger?.error('Error recovering executing mint operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
+      // Preserve the family sweep's scope and order, including recovery of operations
+      // left executing by a pending check. It never polls unrelated Mint Quotes.
+      const initOperations = await this.recoverOperationsInState('init');
+      const pendingOperations = await this.recoverOperationsInState('pending');
+      const executingOperations = await this.recoverOperationsInState('executing');
       this.dependencies.logger?.info('Mint operation recovery completed', {
-        initOperations: initCount,
-        pendingOperations: pendingCount,
-        executingOperations: executingCount,
+        initOperations,
+        pendingOperations,
+        executingOperations,
       });
     } finally {
       this.recoveryLock = null;
       releaseRecoveryLock!();
+    }
+  }
+
+  /** Only resume authorized issuance. Pending intents and unowned quotes are left alone. */
+  async repairOperations(): Promise<void> {
+    await this.recoverOperationsInState('init');
+    await this.recoverOperationsInState('executing');
+  }
+
+  private async recoverOperationsInState(state: 'init' | 'pending' | 'executing'): Promise<number> {
+    let count = 0;
+    for (const op of await this.dependencies.mintOperationQueries.getByState(state)) {
+      try {
+        if (op.state !== state || !(await this.canResolve(op.id))) continue;
+        switch (op.state) {
+          case 'init':
+            await this.recoverInitOperation(op);
+            break;
+          case 'pending':
+            if (!(await this.dependencies.mintService.isTrustedMint(op.mintUrl))) continue;
+            await this.checkPendingOperation(op.id);
+            break;
+          case 'executing':
+            await this.recoverExecutingOperation(op);
+            break;
+        }
+        count++;
+      } catch (error) {
+        if (error instanceof OperationInProgressError) {
+          this.dependencies.logger?.debug('Mint operation in progress, skipping recovery', {
+            operationId: op.id,
+            state,
+          });
+          continue;
+        }
+        this.dependencies.logger?.warn('Mint operation recovery deferred', {
+          operationId: op.id,
+          state,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Observe the union of pending quotes and pending intents once. Advance existing intents
+   * from canonical accounting even when an observation was unchanged or a check failed.
+   * Automatic claiming of unowned value belongs to the independently configured processor.
+   */
+  async reconcilePendingQuotesAndOperations(): Promise<void> {
+    const { quoteLifecycle, mintOperationQueries, mintService, logger } = this.dependencies;
+    const quotes = await quoteLifecycle.getPendingMintQuotes();
+    const operations = await mintOperationQueries.getByState('pending');
+    const candidates = new Map<string, { ref: MintQuoteRef; hasPendingOperation: boolean }>();
+    const include = ({ mintUrl, method, quoteId }: MintQuoteRef, hasPendingOperation: boolean) => {
+      const ref = { mintUrl: normalizeMintUrl(mintUrl), method, quoteId };
+      candidates.set(mintQuoteLockKey(ref), { ref, hasPendingOperation });
+    };
+    for (const quote of quotes) include(quote, false);
+    for (const op of operations) include(op, true);
+
+    const groups = new Map<string, Map<MintMethod, QuoteIdentity[]>>();
+    const toAdvance: MintQuoteRef[] = [];
+    for (const { ref, hasPendingOperation } of candidates.values()) {
+      const { mintUrl, method, quoteId } = ref;
+      try {
+        if (!(await mintService.isTrustedMint(mintUrl)) || !(await this.canResolve(ref))) continue;
+        if (hasPendingOperation) {
+          toAdvance.push(ref);
+          // An already-issued BOLT11 quote drops out of getPendingMintQuotes, but its
+          // operation may still need to restore the saved output plan.
+          const quote = await quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
+          if (quote && assessMintQuoteClaimability(quote).status === 'complete') continue;
+        }
+        const methods = groups.get(mintUrl) ?? new Map<MintMethod, QuoteIdentity[]>();
+        groups.set(mintUrl, methods);
+        const identities = methods.get(method) ?? [];
+        identities.push({ mintUrl, quoteId });
+        methods.set(method, identities);
+      } catch (error) {
+        logger?.warn('Mint Quote reconciliation deferred', { ...ref, error });
+      }
+    }
+
+    for (const [mintUrl, methods] of groups) {
+      try {
+        for (const [method, identities] of methods) {
+          await this.checkMintQuoteGroup(mintUrl, method, identities);
+        }
+      } catch (error) {
+        logger?.warn('Remaining Mint Quote checks deferred for mint', { mintUrl, error });
+      }
+    }
+
+    for (const { mintUrl, method, quoteId } of toAdvance) {
+      try {
+        await this.claimMintQuote(mintUrl, method, quoteId, { autoClaimRemaining: false });
+      } catch (error) {
+        logger?.warn('Pending Mint Operation advancement deferred', {
+          mintUrl,
+          method,
+          quoteId,
+          error,
+        });
+      }
+    }
+  }
+
+  private async checkMintQuoteGroup(
+    mintUrl: string,
+    method: MintMethod,
+    identities: QuoteIdentity[],
+  ): Promise<void> {
+    const { quoteLifecycle, logger } = this.dependencies;
+    let limit = Math.max(1, await quoteLifecycle.getMintQuotePollingLimit(mintUrl, method));
+    let offset = 0;
+    while (offset < identities.length) {
+      const chunk = identities.slice(offset, offset + limit);
+      offset += chunk.length;
+      const result = await quoteLifecycle.checkMintQuotesForPolling(method, chunk);
+      const failed = result.outcomes.filter((outcome) => outcome.status === 'failed');
+      for (const { failure } of failed) {
+        switch (failure.category) {
+          case 'network':
+          case 'rate-limit':
+          case 'server':
+          case 'authentication':
+            throw failure.error;
+        }
+      }
+      if (!failed.length && !result.responseFailures.length) continue;
+
+      // Only QuoteLifecycle knows whether validation rejected the batch or just one local
+      // write. On downgrade, retry unresolved members once and finish this group singly.
+      if (
+        chunk.length > 1 &&
+        (await quoteLifecycle.getMintQuotePollingLimit(mintUrl, method)) <= 1
+      ) {
+        limit = 1;
+        identities = [...failed.map(({ identity }) => identity), ...identities.slice(offset)];
+        offset = 0;
+        continue;
+      }
+      for (const { identity, failure } of failed) {
+        logger?.warn('Mint Quote check deferred', {
+          ...identity,
+          method,
+          category: failure.category,
+        });
+      }
     }
   }
 
