@@ -1,10 +1,15 @@
 import { Amount, JSONInt } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { EventBus } from '../../events/EventBus.ts';
+import type { CoreEvents } from '../../events/types.ts';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
 import type { WebSocketEvent, WebSocketLike } from '../../infra/MintWsClient.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import { NullLogger, type Logger } from '../../logging/index.ts';
+import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
+import { testMintInfo } from '../fixtures/MintMetadata.ts';
+import { createMintServiceForMetadata } from '../fixtures/MintMetadataRefresh.ts';
 import { cashuNormalizedBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
 
@@ -238,7 +243,7 @@ describe('SubscriptionManager', () => {
     await unsubscribe();
   });
 
-  it('keeps a NUT-29 downgrade across channels until the mint metadata is refreshed', async () => {
+  it('keeps a NUT-29 downgrade across channels until a metadata refresh commits', async () => {
     const snapshot = (quote: string) =>
       cashuNormalizedBolt11Fixture({
         quote,
@@ -252,17 +257,33 @@ describe('SubscriptionManager', () => {
       ids.map(snapshot),
     ).mockResolvedValueOnce([snapshot('a')]);
     const single = mock(async (_url: string, _method: string, id: string) => snapshot(id));
+    const events = new EventBus<CoreEvents>();
+    const metadata = {
+      mintUrl,
+      mintInfo: {
+        ...testMintInfo,
+        nuts: { ...testMintInfo.nuts, '29': { methods: ['bolt11'], max_batch_size: 2 } },
+      },
+      keysets: [],
+      observedAt: 20,
+    };
+    const fetchMintMetadata = mock(async () => metadata);
+    const service = createMintServiceForMetadata(
+      new MemoryRepositories(),
+      { fetchMintMetadata },
+      events,
+    );
     const manager = track(
       new SubscriptionManager({
         mintAdapter: Object.assign(createMockMintAdapter(), {
           checkMintQuoteBatch: batch,
           checkMintQuote: single,
         }),
-        mintQuoteBatchCapabilities: {
-          supportsNut29MintQuoteCheck: async () => true,
-          getNut29MintQuoteCheckLimit: async () => 2,
-        },
+        mintQuoteBatchCapabilities: service,
       }),
+    );
+    events.on('mint:metadata-refreshed', ({ mintUrl }) =>
+      manager.clearMintQuoteBatchUnavailable(mintUrl),
     );
     const ids = ['a', 'b'];
     const received = mock((_payload: unknown) => {});
@@ -272,12 +293,16 @@ describe('SubscriptionManager', () => {
     await waitFor(() => received.mock.calls.length === 1);
     expect(received.mock.calls).toEqual([[snapshot('a')]]);
     manager.closeMint(mintUrl);
+    // Neither an older observation nor an unforced timestamp tie clears the downgrade.
+    fetchMintMetadata.mockResolvedValueOnce({ ...metadata, observedAt: 19 });
+    await service.refreshAndCommitIfStale(mintUrl);
+    await service.refreshAndCommitIfStale(mintUrl);
     await subscribe();
     await waitFor(() => received.mock.calls.length === 2);
     expect(single).toHaveBeenCalledWith(mintUrl, 'bolt11', 'a');
     manager.closeMint(mintUrl);
 
-    manager.clearMintQuoteBatchUnavailable(mintUrl + '/');
+    await service.updateMintData(mintUrl + '/');
     await subscribe();
     await waitFor(() => received.mock.calls.length === 4);
     expect(batch.mock.calls).toEqual([

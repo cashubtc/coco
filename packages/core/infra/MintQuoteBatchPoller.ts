@@ -17,7 +17,7 @@ export interface MintQuoteBatchCapabilities {
   getNut29MintQuoteCheckLimit(mintUrl: string, method: MintMethod): Promise<number>;
 }
 
-export type MintQuotePollingFailureCategory =
+export type MintQuotePollFailureCategory =
   | 'network'
   | 'authentication'
   | 'rate-limit'
@@ -27,23 +27,23 @@ export type MintQuotePollingFailureCategory =
   | 'malformed-response'
   | 'validation';
 
-export interface MintQuotePollingFailure {
-  category: MintQuotePollingFailureCategory;
+export interface MintQuotePollFailure {
+  category: MintQuotePollFailureCategory;
   error: Error;
   responseIndex?: number;
   responseQuoteId?: string;
 }
 
-export type MintQuotePollingOutcome =
+export type MintQuotePollOutcome =
   | { status: 'updated'; quoteId: string; snapshot: MintMethodQuoteSnapshot }
-  | { status: 'failed'; quoteId: string; failure: MintQuotePollingFailure };
+  | { status: 'failed'; quoteId: string; failure: MintQuotePollFailure };
 
-export interface MintQuotePollingResult {
-  outcomes: MintQuotePollingOutcome[];
-  responseFailures: MintQuotePollingFailure[];
+export interface MintQuotePollResult {
+  outcomes: MintQuotePollOutcome[];
+  responseFailures: MintQuotePollFailure[];
 }
 
-const definitiveFailures = new Set<MintQuotePollingFailureCategory>([
+const definitiveFailures = new Set<MintQuotePollFailureCategory>([
   'incompatibility',
   'batch-size',
   'malformed-response',
@@ -90,7 +90,7 @@ export class MintQuoteBatchPoller {
     mintUrl: string,
     method: MintMethod,
     quoteIds: readonly string[],
-  ): Promise<MintQuotePollingResult> {
+  ): Promise<MintQuotePollResult> {
     if (!quoteIds.length) return { outcomes: [], responseFailures: [] };
 
     const url = normalizeMintUrl(mintUrl);
@@ -158,7 +158,7 @@ export class MintQuoteBatchPoller {
   }
 }
 
-function classifyFailure(error: unknown): MintQuotePollingFailureCategory {
+function classifyFailure(error: unknown): MintQuotePollFailureCategory {
   if (error instanceof NetworkError) return 'network';
   if (error instanceof MintOperationError) {
     if (error.code === 11_017) return 'batch-size';
@@ -184,9 +184,9 @@ function classifyFailure(error: unknown): MintQuotePollingFailureCategory {
 
 function failedSelection(
   quoteIds: readonly string[],
-  category: MintQuotePollingFailureCategory,
+  category: MintQuotePollFailureCategory,
   error: unknown,
-): MintQuotePollingResult {
+): MintQuotePollResult {
   const original = error instanceof Error ? error : new Error(String(error));
   return {
     outcomes: quoteIds.map((quoteId) => ({
@@ -204,9 +204,9 @@ function attributeResponse(
   method: MintMethod,
   selected: ReadonlySet<string>,
   response: MintMethodQuoteSnapshot[],
-): MintQuotePollingResult {
+): MintQuotePollResult {
   const candidates = new Map<string, Candidate[]>();
-  const responseFailures: MintQuotePollingFailure[] = [];
+  const responseFailures: MintQuotePollFailure[] = [];
   for (const [responseIndex, snapshot] of response.entries()) {
     const quoteId = snapshot?.quote;
     if (typeof quoteId !== 'string' || !quoteId) {
@@ -243,10 +243,10 @@ function resolveCandidates(
   method: MintMethod,
   quoteId: string,
   candidates: Candidate[],
-  responseFailures: MintQuotePollingFailure[],
-): MintQuotePollingOutcome {
+  responseFailures: MintQuotePollFailure[],
+): MintQuotePollOutcome {
   const valid: Candidate[] = [];
-  const invalid: MintQuotePollingFailure[] = [];
+  const invalid: MintQuotePollFailure[] = [];
   for (const { snapshot, responseIndex } of candidates) {
     try {
       valid.push({ snapshot: normalizeSnapshot(method, snapshot), responseIndex });

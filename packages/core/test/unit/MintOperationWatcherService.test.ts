@@ -3,7 +3,7 @@ import {
   type MintQuoteBolt11Response,
   type MintQuoteOnchainResponse,
 } from '@cashu/cashu-ts';
-import { afterEach, beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn, type Mock } from 'bun:test';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
@@ -19,7 +19,7 @@ import type {
   MintOperation,
   PendingMintOperation,
 } from '../../operations/mint/MintOperation.ts';
-import type { MintQuote } from '../../models/MintQuote.ts';
+import { mintQuoteToMethodSnapshot, type MintQuote } from '../../models/MintQuote.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
 import { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
@@ -36,6 +36,8 @@ import { createMintServiceForMetadata } from '../fixtures/MintMetadataRefresh.ts
 import {
   cashuNormalizedBolt11Fixture,
   mintQuoteFromBolt11Fixture,
+  mintQuoteFromBolt12Fixture,
+  mintQuoteFromOnchainFixture,
 } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
 
@@ -1535,7 +1537,9 @@ describe('Mint Operation Watcher polling', () => {
         ...testMintInfo,
         nuts: {
           ...testMintInfo.nuts,
-          ...(batch ? { '29': { methods: ['bolt11'], max_batch_size: 10 } } : {}),
+          ...(batch
+            ? { '29': { methods: ['bolt11', 'bolt12', 'onchain'], max_batch_size: 10 } }
+            : {}),
         },
       },
     });
@@ -1551,8 +1555,9 @@ describe('Mint Operation Watcher polling', () => {
     const eventBus = new EventBus<CoreEvents>();
     const mintService = createMintServiceForMetadata(repo, undefined, eventBus);
     const single = mock(async (_url: string, _method: string, id: string) => snapshot(id));
-    const checkBatch = mock(async (_url: string, _method: string, ids: string[]) =>
-      ids.map((id) => snapshot(id)),
+    const checkBatch = mock(
+      async (_url: string, _method: string, ids: string[]): Promise<unknown[]> =>
+        ids.map((id) => snapshot(id)),
     );
     const mintAdapter = Object.assign(new MintAdapter(new MintRequestProvider()), {
       checkMintQuote: single,
@@ -1592,7 +1597,7 @@ describe('Mint Operation Watcher polling', () => {
       updates.push(quote);
       storedAtUpdate.push(repo.mintQuoteRepository.getMintQuoteById(quote));
     });
-    return { seedQuote, quoteLifecycle, checkBatch, single, updates, storedAtUpdate };
+    return { repo, seedQuote, quoteLifecycle, checkBatch, single, updates, storedAtUpdate };
   }
 
   afterEach(async () => {
@@ -1627,6 +1632,60 @@ describe('Mint Operation Watcher polling', () => {
       expect(await Promise.all(storedAtUpdate)).toEqual(updates);
       expect(checkBatch).toHaveBeenCalledTimes(batch ? 1 : 0);
       expect(single).toHaveBeenCalledTimes(batch ? 0 : 1);
+    },
+  );
+
+  it.each(['bolt11', 'bolt12', 'onchain'] as const)(
+    'updates only locked %s quotes with a matching public key',
+    async (method) => {
+      const { repo, checkBatch, updates } = await setup();
+      const keys = {
+        missing: undefined,
+        empty: '',
+        mismatched: '03'.padEnd(66, '2'),
+        matching: pubkey,
+      };
+      const responses = [];
+      for (const [id, remoteKey] of Object.entries(keys)) {
+        const base = {
+          quote: id,
+          request: `request-${id}`,
+          unit: 'sat',
+          expiry: 1,
+          pubkey,
+          amount_paid: Amount.zero(),
+          amount_issued: Amount.zero(),
+        };
+        const quote =
+          method === 'bolt11'
+            ? mintQuoteFromBolt11Fixture(mintUrl, { ...base, amount: Amount.from(10) })
+            : method === 'bolt12'
+              ? mintQuoteFromBolt12Fixture(mintUrl, base)
+              : mintQuoteFromOnchainFixture(mintUrl, base);
+        await repo.mintQuoteRepository.upsertMintQuote(quote);
+        responses.push({
+          ...mintQuoteToMethodSnapshot(quote),
+          pubkey: remoteKey,
+          amount_paid: Amount.from(10),
+          updated_at: 20,
+        });
+      }
+      checkBatch.mockResolvedValueOnce(responses);
+
+      await watcher.start();
+      await waitFor(() => updates.some((quote) => quote.quoteId === 'matching'));
+      await watcher.stop();
+      expect(checkBatch).toHaveBeenCalledWith(mintUrl, method, Object.keys(keys));
+      expect(updates).toMatchObject([
+        { quoteId: 'matching', pubkey, amountPaid: Amount.from(10), remoteUpdatedAt: 20 },
+      ]);
+      for (const id of ['missing', 'empty', 'mismatched']) {
+        expect(await repo.mintQuoteRepository.getMintQuote(mintUrl, method, id)).toMatchObject({
+          pubkey,
+          amountPaid: Amount.zero(),
+          remoteUpdatedAt: null,
+        });
+      }
     },
   );
 
@@ -1671,14 +1730,18 @@ describe('Mint Operation Watcher polling', () => {
   it.each([
     ['conflicting identity', { request: 'different-request' }],
     ['over-issued accounting', { amount_issued: Amount.from(11) }],
+    ['a failed local transaction', null],
   ] as const)(
-    'ignores %s without downgrading the next NUT-29 batch',
+    'retries the affected quote in the next NUT-29 batch after %s',
     async (_reason, overrides) => {
-      const { seedQuote, quoteLifecycle, checkBatch, single, updates } = await setup({
+      const { repo, seedQuote, quoteLifecycle, checkBatch, single, updates } = await setup({
         intervalMs: 5,
       });
       const original = await seedQuote('a');
       await seedQuote('b');
+      if (!overrides) {
+        spyOn(repo, 'withTransaction').mockRejectedValueOnce(new Error('storage unavailable'));
+      }
       const release = deferred();
       checkBatch
         .mockResolvedValueOnce([{ ...snapshot('a'), ...overrides }, snapshot('b')])

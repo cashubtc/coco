@@ -5,11 +5,13 @@ single-quote endpoint and never recruits or waits for Background Watcher interes
 quote therefore cannot make the explicit caller fail.
 
 Background Watchers may batch compatible mint quote checks by normalized mint and Built-in Payment
-Method. When a batch opportunity reports definitive incompatibility, batch-size rejection, a
-malformed response, or validation rejection, Coco marks only that mint-and-method group batch
-unavailable for the current Coco Session. The failed opportunity performs no individual fan-out.
-Later polling turns check one quote at the configured cadence, preserving normal fairness and
-requeueing behavior.
+Method. Definitive incompatibility, batch-size rejection, validation rejection by the batch
+endpoint, or a malformed wire response marks only that mint-and-method group batch unavailable
+for the current Coco Session. The failed opportunity performs no individual fan-out. Later polling
+turns check one quote at the configured cadence, preserving normal fairness and requeueing behavior.
+
+`QuoteLifecycle` handles conflicts with canonical quote identity fields and invalid issuance
+accounting without downgrading NUT-29 batching.
 
 Network failures, authentication interruptions, rate limits, and server failures do not set the
 marker. An applied and committed mint metadata refresh clears the affected mint's markers.

@@ -15,4 +15,4 @@ Breaking / behavioral changes:
 - Close idle per-mint transport channels (socket and poller) once the mint's last subscription unsubscribes and any in-flight poll completes.
 - Clamp armed slow-polling deadlines to `fastPollingIntervalMs` on live WebSocket close/error so fallback polling activates promptly.
 - Fix an unbounded `unsubscribedByMint` memory leak in polling, retry failed single-quote mint polls at the configured interval, and fix JSON-RPC `id` correlation in hybrid mode.
-- Deliver only the observation payload to subscription callbacks. The Mint Operation Watcher records each polled or WebSocket quote before publishing `mint-quote:updated`. Conflicts with stored quote identity and invalid issuance accounting leave NUT-29 batching enabled.
+- Move polling from `QuoteLifecycle` to `MintQuoteBatchPoller`. Subscription callbacks receive only the observation payload. The Mint Operation Watcher records each polled or WebSocket quote before publishing `mint-quote:updated`. Conflicts with stored quote identity and invalid issuance accounting leave NUT-29 batching enabled.

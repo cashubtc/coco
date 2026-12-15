@@ -3,8 +3,8 @@ import { describe, expect, it, mock } from 'bun:test';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
 import {
   MintQuoteBatchPoller,
-  type MintQuotePollingFailureCategory,
-  type MintQuotePollingResult,
+  type MintQuotePollFailureCategory,
+  type MintQuotePollResult,
 } from '../../infra/MintQuoteBatchPoller.ts';
 import { MintRequestProvider } from '../../infra/MintRequestProvider.ts';
 import {
@@ -57,9 +57,9 @@ function setup() {
 }
 
 function expectSelectionFailure(
-  result: MintQuotePollingResult,
+  result: MintQuotePollResult,
   ids: string[],
-  category: MintQuotePollingFailureCategory,
+  category: MintQuotePollFailureCategory,
   error?: Error,
 ) {
   expect(result.responseFailures).toEqual([]);
