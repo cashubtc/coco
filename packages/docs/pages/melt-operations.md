@@ -20,7 +20,7 @@ The canonical API is exposed through `coco.ops.melt`:
 - `execute(operationOrId)` executes the prepared operation
 - `getByQuote({ mintUrl, quoteId })` resolves an operation from a persisted quote identity
 - `listByQuote({ mintUrl, quoteId })` lists operations for a persisted quote identity
-- `refresh(operationId)` checks a pending melt and returns the latest operation state
+- `refresh(operationId)` checks a pending Melt or recovers interrupted execution or legacy rollback
 - `cancel(operationId)` cancels a prepared melt
 - `reclaim(operationId)` reclaims a pending melt when rollback is allowed
 
@@ -195,6 +195,10 @@ If the operation is still pending, it uses complete cached `PAID` evidence or re
 quote. It returns the latest operation after applying any resulting proof and operation changes.
 The operation can remain pending if the mint still reports `PENDING`.
 
+For an `executing` Melt, `refresh()` recovers the interrupted operation without sending another
+payment. For a legacy `rolling_back` Melt, it releases inputs only after confirming `UNPAID`
+under the operation lock. It returns the latest stored operation and leaves `prepared` Melts untouched.
+
 The operation returned by `refresh()` already includes settlement details when the melt has finalized:
 
 ```ts
@@ -224,7 +228,7 @@ On startup, the melt service recovers operations automatically:
 - `prepared` operations are left for user decision
 - `executing` operations are recovered based on mint status
 - `pending` operations are checked and finalized or kept pending
-- `rolling_back` operations log a warning (manual intervention may be needed)
+- Legacy `rolling_back` operations keep their inputs reserved until the mint confirms nonpayment
 
 ## Events
 

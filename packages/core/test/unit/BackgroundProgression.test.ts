@@ -18,6 +18,7 @@ import type {
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { mintSwapFixtures } from '../fixtures/MintSwap.ts';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -325,6 +326,115 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   function failedMeltCheck() {
     return Response.json({ code: 10000, detail: 'check failed' }, { status: 400 });
   }
+
+  // The Session does not yet expose the separate phases. Exercise their real coordinator,
+  // observing only public operations, proof ownership and requests at the HTTP boundary.
+  const repairMelts = () => coco['meltOperationService'].repairOperations();
+  const checkMelts = () => coco['meltOperationService'].checkPendingOperations();
+
+  it('repairs interrupted execution once, then checks only waiting Melts without paying again', async () => {
+    const interrupted = await seedMelt('UNPAID');
+    await repo.meltOperationRepository.update({ ...interrupted, state: 'executing' });
+    const prepared = await seedMelt('UNPAID', false, 'prepared', 'prepared');
+    const cached = await seedMelt('PAID', false, 'pending', 'cached');
+    const unused = meltQuoteFromBolt11Response(mintUrl, {
+      ...remoteMelt('UNPAID'),
+      quote: 'unused',
+      amount: Amount.from(1),
+      fee_reserve: Amount.zero(),
+    });
+    await repo.meltQuoteRepository.upsertMeltQuote(unused);
+
+    await repairMelts();
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(interrupted.id))?.state).toBe('pending');
+    expect((await coco.ops.melt.get(cached.id))?.state).toBe('pending');
+    requests.length = 0;
+    await repairMelts();
+    expect(requests).toEqual([]);
+
+    meltState = 'PAID';
+    await checkMelts();
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(interrupted.id))?.state).toBe('finalized');
+    expect((await coco.ops.melt.get(cached.id))?.state).toBe('finalized');
+    expect((await coco.ops.melt.get(prepared.id))?.state).toBe('prepared');
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, 'cached-input'))?.state).toBe(
+      'spent',
+    );
+  });
+
+  it('requires fresh UNPAID evidence under the operation lock before releasing inputs', async () => {
+    const pending = await seedMelt('UNPAID');
+    await repairMelts();
+    expect(requests).toEqual([]);
+    await checkMelts(); // The mint still reports PENDING despite the stale local UNPAID.
+    expect((await coco.ops.melt.get(pending.id))?.state).toBe('pending');
+    const check = holdMeltCheck();
+    const checking = checkMelts();
+    await check.entered;
+    try {
+      expect(coco.ops.melt.diagnostics.isLocked(pending.id)).toBe(true);
+      expect(
+        (await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.usedByOperationId,
+      ).toBe(pending.id);
+    } finally {
+      check.respond(Response.json(remoteMelt('UNPAID')));
+      await checking;
+    }
+    expect(requests).toEqual(Array(2).fill('/v1/melt/quote/bolt11/melt'));
+    expect((await coco.ops.melt.get(pending.id))?.state).toBe('rolled_back');
+    expect((await repo.proofRepository.getAvailableProofs(mintUrl)).map((p) => p.secret)).toEqual([
+      'melt-input',
+    ]);
+  });
+
+  it('refreshes only the requested legacy rollback under lock and keeps family recovery exclusive', async () => {
+    const first = await seedMelt('UNPAID');
+    const second = await seedMelt('UNPAID', false, 'pending', 'second');
+    for (const op of [first, second]) {
+      await repo.meltOperationRepository.update({ ...op, state: 'rolling_back' });
+    }
+    const check = holdMeltCheck();
+    const refreshing = coco.ops.melt.refresh(first.id);
+    await check.entered;
+    const locked = coco.ops.melt.diagnostics.isLocked(first.id);
+    check.respond(Response.json(remoteMelt('UNPAID')));
+    expect((await refreshing).state).toBe('rolled_back');
+    expect(locked).toBe(true);
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.ops.melt.get(second.id))?.state).toBe('rolling_back');
+
+    meltState = 'UNPAID';
+    const recovery = coco.ops.melt.recovery;
+    const running = recovery.run();
+    expect(recovery.inProgress()).toBe(true);
+    await expect(recovery.run()).rejects.toThrow('Recovery is already in progress');
+    await running;
+    expect(recovery.inProgress()).toBe(false);
+    expect((await coco.ops.melt.get(second.id))?.state).toBe('rolled_back');
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt', '/v1/melt/quote/bolt11/second']);
+  });
+
+  it('leaves interrupted and waiting source children to the active Mint Swap', async () => {
+    const op = await seedMelt('UNPAID');
+    await repo.mintSwap.operationRepository.create({
+      ...mintSwapFixtures().source_pending,
+      sourceOperationId: op.id,
+      sourceMintUrl: mintUrl,
+      sourceQuote: { mintUrl, method: 'bolt11', quoteId: op.quoteId },
+    });
+    await checkMelts();
+    for (const state of ['executing', 'rolling_back'] as const) {
+      await repo.meltOperationRepository.update({ ...op, state });
+      await repairMelts();
+      await expect(coco.ops.melt.refresh(op.id)).rejects.toMatchObject({
+        name: 'MintSwapChildOperationError',
+      });
+      expect((await coco.ops.melt.get(op.id))?.state).toBe(state);
+    }
+    expect(requests).toEqual([]);
+  });
 
   // Hold the real operation lock through transport I/O. A failed request leaves any
   // concurrently committed evidence for the processor to assess after the lock is released.
