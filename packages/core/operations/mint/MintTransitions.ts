@@ -1,6 +1,11 @@
 import { Amount } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
-import { MintQuoteKeyError, ProofValidationError } from '@core/models/Error.ts';
+import {
+  MintQuoteClaimConflictError,
+  MintQuoteKeyError,
+  MintQuoteValidationError,
+  ProofValidationError,
+} from '@core/models/Error.ts';
 import { getMintQuoteAmount } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
 import {
@@ -48,7 +53,7 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
     assertSameUnit(quote.unit, unit, `Mint quote ${quote.quoteId}`);
     const fixedAmount = getMintQuoteAmount(quote);
     if (fixedAmount && !fixedAmount.equals(input.amount)) {
-      throw new Error(
+      throw new MintQuoteValidationError(
         `Mint quote ${quote.quoteId} amount ${fixedAmount} does not match requested amount ${input.amount}`,
       );
     }
@@ -68,7 +73,7 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
         throw new Error(`Cannot prepare operation ${existing.id} in state ${existing.state}`);
     }
     if (fixedAmount && quote.amountIssued.greaterThanOrEqual(fixedAmount))
-      throw new Error(`Cannot prepare mint operation: quote is terminal`);
+      throw new MintQuoteClaimConflictError('Cannot prepare mint operation: quote is terminal');
     if (fixedAmount) {
       const facts = await tx.mintQuoteClaims.getFacts({
         mintUrl,
@@ -80,13 +85,13 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
         (op) => op.id !== input.operationId && !canReplaceMint(op),
       );
       if (sibling)
-        throw new Error(
+        throw new MintQuoteClaimConflictError(
           `Mint quote ${quote.quoteId} is already tracked by operation ${sibling.id} in state ${sibling.state}`,
         );
       // A failed Batch Mint Operation provably issued nothing, so it leaves the quote claimable.
       const batch = facts.batchMintOperations.find((op) => op.state !== 'failed');
       if (batch)
-        throw new Error(
+        throw new MintQuoteClaimConflictError(
           `Mint quote ${quote.quoteId} is already claimed by Batch Mint Operation ${batch.id} in state ${batch.state}`,
         );
     }

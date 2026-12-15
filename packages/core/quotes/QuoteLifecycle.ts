@@ -27,6 +27,7 @@ import { meltQuoteToMethodSnapshot, type MeltQuote } from '../models/MeltQuote';
 import {
   HttpResponseError,
   MintOperationError,
+  MintQuoteClaimConflictError,
   MintQuoteValidationError,
   NetworkError,
   ProofValidationError,
@@ -1625,7 +1626,7 @@ export class QuoteLifecycle {
   private assertMintQuoteCanPrepare(quote: MintQuote, context: string): void {
     const assessment = assessMintQuoteClaimability(quote);
     if (assessment.status === 'complete') {
-      throw new Error(`Cannot prepare ${context}: quote is terminal`);
+      throw new MintQuoteClaimConflictError(`Cannot prepare ${context}: quote is terminal`);
     }
     if (assessment.status === 'invalid') {
       throw new Error(`Cannot prepare ${context}: quote accounting is invalid`);

@@ -10,7 +10,7 @@ import type {
   PreparedMeltOperation,
   RolledBackMeltOperation,
 } from './MeltOperation.ts';
-import type { MeltMethod, MeltMethodData } from './MeltMethodHandler.ts';
+import type { MeltMethod, MeltMethodData, MeltMethodRemoteState } from './MeltMethodHandler.ts';
 
 export interface PrepareMeltInput<M extends MeltMethod = MeltMethod> {
   operationId: string;
@@ -37,6 +37,8 @@ export interface BeginMeltExecutionInput {
 }
 
 export interface BeginMeltExecutionResult {
+  /** The canonical Quote prevented this prepared Melt from starting. */
+  blockingQuoteState?: Exclude<MeltMethodRemoteState, 'UNPAID'>;
   operation: MeltOperation;
   inputProofs: CoreProof[];
   changed: boolean;

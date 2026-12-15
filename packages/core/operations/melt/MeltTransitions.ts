@@ -16,6 +16,7 @@ import {
 } from '@core/utils.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
+import { MeltNonPaymentContradictedError } from './MeltNonPaymentContradictedError.ts';
 import type {
   ExecutingMeltOperation,
   FinalizedMeltOperation,
@@ -180,7 +181,7 @@ export const beginMeltExecution = defineTransition<
   }
   const quote = await requireQuote(tx, current);
   if (quote.state !== 'UNPAID') {
-    throw new Error(`Cannot execute melt operation: quote is ${quote.state}`);
+    return { operation: current, inputProofs: [], changed: false, blockingQuoteState: quote.state };
   }
   const inputProofs = await tx.proofs.getOwned({
     mintUrl: current.mintUrl,
@@ -771,8 +772,10 @@ function assertNonPaymentEvidence(
   ) {
     throw new Error('Melt non-payment evidence has a different quote identity');
   }
+  if (quote.state !== 'UNPAID') {
+    throw new MeltNonPaymentContradictedError(operation.state, quote.state);
+  }
   if (
-    quote.state !== 'UNPAID' ||
     quote.lastObservedRemoteState !== 'UNPAID' ||
     quote.lastObservedRemoteStateAt !== evidence.observedAt
   ) {
