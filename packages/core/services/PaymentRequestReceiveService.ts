@@ -927,7 +927,7 @@ export class PaymentRequestReceiveService {
     if (!operation.singleUse) return;
     const attempts = await this.attemptRepository.getByRequestOperationId(operation.id);
     const conflict = singleUseClaimConflict(attempts, currentAttemptId);
-    if (conflict) throw new PaymentRequestError(conflict);
+    if (conflict) throw new PaymentRequestError(conflict.message);
   }
 
   private hashPayload(payload: ParsedPaymentRequestPayload): string {

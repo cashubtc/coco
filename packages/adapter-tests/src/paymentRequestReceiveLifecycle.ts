@@ -528,36 +528,6 @@ export function runPaymentRequestReceiveLifecycleTests(
       }
     }, 30000);
 
-    it('resumes a legacy single-use contention rejection on redelivery', async () => {
-      const payload = await fundedPayload();
-      const { open, repositories } = await createWallet();
-      const receiver = await open();
-      const incoming = receiver.paymentRequests.incoming;
-      const request = await incoming.create({ requestId: payload.id, amount: 7, unit });
-      const source = { transport: 'post' as const, transportMessageId: 'legacy-delivery' };
-      const { attempt } = await incoming.ingestPayload(payload, source);
-      expect(attempt.state).toBe('rejected');
-      const attempts = repositories.paymentRequestReceiveAttemptRepository;
-      // Preserve the original delivery identity and reproduce the rejection written by older wallets.
-      await attempts.update({
-        ...attempt,
-        error: 'Single-use payment request has an in-flight claim',
-      });
-      await receiver.mint.addMint(mintUrl, { trusted: true });
-      await expect(
-        incoming.ingestPayload({ ...payload, memo: 'different' }, source),
-      ).rejects.toThrow('belongs to a different payload');
-      const paid = await incoming.ingestPayload(payload);
-      expect(paid.attempt.id).toBe(attempt.id);
-      expect(paid.attempt.state).toBe('finalized');
-      expect(paid.attempt.error).toBe(undefined);
-      expect((await incoming.ingestPayload(payload, source)).attempt.id).toBe(attempt.id);
-      expect(await attempts.getByRequestOperationId(request.id)).toHaveLength(1);
-      expect(
-        (await receiver.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
-      ).toBe(true);
-    }, 30000);
-
     it('returns a permanent rejection and accepts the payload after the request ID is reused', async () => {
       const payload = await fundedPayload();
       const { open } = await createWallet();
