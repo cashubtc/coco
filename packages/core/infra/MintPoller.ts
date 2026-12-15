@@ -3,19 +3,19 @@ import type { MintQuote } from '../models/MintQuote.ts';
 import { mintQuoteToMethodSnapshot } from '../models/MintQuote.ts';
 import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 import type { MintAdapter } from './MintAdapter.ts';
-import { mintQuoteMethodForKind, type SubscriptionKind } from './SubscriptionProtocol.ts';
+import {
+  mintQuoteMethodForKind,
+  type QuoteSubscriptionKind,
+  type SubscriptionKind,
+} from './SubscriptionProtocol.ts';
 
-type PollTask =
-  | {
-      batch: true;
-      kind: 'proof_state';
-    }
-  | {
-      batch?: false;
-      subId: string;
-      kind: Exclude<SubscriptionKind, 'proof_state'>;
-      filter: string;
-    };
+type QuotePollTask = {
+  kind: QuoteSubscriptionKind;
+  subId: string;
+  filter: string;
+};
+
+type PollTask = { kind: 'proof_state' } | QuotePollTask;
 
 export interface MintPollerObservationMeta {
   /** Present when MintQuotePollingOperation already persisted the canonical quote. */
@@ -90,7 +90,7 @@ export class MintPoller {
         }
       }
       if (!this.hasProofBatchTask) {
-        this.queue.push({ kind: 'proof_state', batch: true });
+        this.queue.push({ kind: 'proof_state' });
         this.hasProofBatchTask = true;
       }
     } else {
@@ -115,7 +115,7 @@ export class MintPoller {
       if (activeFilters.delete(filter)) {
         if (activeFilters.size === 0) this.activeFiltersBySub.delete(subId);
         this.queue = this.queue.filter(
-          (task) => task.batch || task.subId !== subId || task.filter !== filter,
+          (task) => task.kind === 'proof_state' || task.subId !== subId || task.filter !== filter,
         );
       }
       return;
@@ -130,7 +130,7 @@ export class MintPoller {
 
   removeSubscription(subId: string): void {
     if (this.activeFiltersBySub.delete(subId)) {
-      this.queue = this.queue.filter((task) => task.batch || task.subId !== subId);
+      this.queue = this.queue.filter((task) => task.kind === 'proof_state' || task.subId !== subId);
     }
 
     const ys = this.subToYs.get(subId);
@@ -199,14 +199,14 @@ export class MintPoller {
 
   private pruneProofBatchIfEmpty(): void {
     if (this.yToSubs.size === 0 && this.hasProofBatchTask) {
-      this.queue = this.queue.filter((task) => !task.batch);
+      this.queue = this.queue.filter((task) => task.kind !== 'proof_state');
       this.hasProofBatchTask = false;
     }
   }
 
   private isTaskActive(task: PollTask): boolean {
     if (this.closed) return false;
-    if (task.batch) return this.hasProofBatchTask && this.yToSubs.size > 0;
+    if (task.kind === 'proof_state') return this.hasProofBatchTask && this.yToSubs.size > 0;
     return this.activeFiltersBySub.get(task.subId)?.has(task.filter) === true;
   }
 
@@ -267,7 +267,7 @@ export class MintPoller {
   }
 
   private async selectOpportunity(first: PollTask): Promise<PollTask[]> {
-    if (first.batch) return [first];
+    if (first.kind === 'proof_state') return [first];
     const method = mintQuoteMethodForKind(first.kind);
     if (!method || !this.mintQuotePolling) return [first];
 
@@ -283,9 +283,11 @@ export class MintPoller {
     const remaining: PollTask[] = [];
     for (const candidate of this.queue) {
       if (!this.isTaskActive(candidate)) continue;
-      const isCompatible = !candidate.batch && candidate.kind === first.kind;
-      const isSelectedDuplicate = isCompatible && selectedQuoteIds.has(candidate.filter);
-      if (isSelectedDuplicate || (isCompatible && selectedQuoteIds.size < limit)) {
+      if (candidate.kind === 'proof_state' || candidate.kind !== first.kind) {
+        remaining.push(candidate);
+        continue;
+      }
+      if (selectedQuoteIds.has(candidate.filter) || selectedQuoteIds.size < limit) {
         selected.push(candidate);
         selectedQuoteIds.add(candidate.filter);
       } else {
@@ -299,10 +301,13 @@ export class MintPoller {
   private requeueOpportunity(opportunity: PollTask[]): void {
     if (this.closed) return;
     for (const task of opportunity) {
-      if (task.batch) {
+      if (task.kind === 'proof_state') {
         // Removing the last proof interest can retire the in-flight batch sentinel, and a new
         // proof interest may already have queued its replacement before this turn finishes.
-        if (this.isTaskActive(task) && !this.queue.some((queued) => queued.batch)) {
+        if (
+          this.isTaskActive(task) &&
+          !this.queue.some((queued) => queued.kind === 'proof_state')
+        ) {
           this.queue.push(task);
         }
         continue;
@@ -315,14 +320,16 @@ export class MintPoller {
 
   private async performOpportunity(opportunity: PollTask[]): Promise<void> {
     const first = opportunity[0]!;
-    if (first.batch) {
+    if (first.kind === 'proof_state') {
       await this.pollProofBatch();
       return;
     }
 
     const method = mintQuoteMethodForKind(first.kind);
     if (method && this.mintQuotePolling) {
-      const quoteTasks = opportunity as Extract<PollTask, { batch?: false }>[];
+      const quoteTasks = opportunity.filter(
+        (task): task is QuotePollTask => task.kind !== 'proof_state',
+      );
       const quoteIds = Array.from(new Set(quoteTasks.map((task) => task.filter)));
       const result = await this.mintQuotePolling.checkMintQuotesForPolling(
         method,
