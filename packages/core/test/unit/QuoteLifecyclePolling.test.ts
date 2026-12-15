@@ -7,10 +7,8 @@ import { createMintMetadataRefreshDependencies } from '../fixtures/MintMetadataR
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { MintPoller } from '../../infra/MintPoller.ts';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt/index.ts';
 import type { MintHandlerProvider } from '../../infra/handlers/mint/index.ts';
-import { NullLogger } from '../../logging/NullLogger.ts';
 import {
   HttpResponseError,
   MintOperationError,
@@ -31,7 +29,6 @@ import type { MemoryMintRepository } from '../../repositories/memory/MemoryMintR
 import { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import { MintService } from '../../services/MintService.ts';
 import type { WalletService } from '../../services/WalletService.ts';
-import { waitFor } from '../waitFor.ts';
 
 const mintUrl = 'https://mint.test';
 const expiry = Math.floor(Date.now() / 1000) + 3600;
@@ -464,56 +461,6 @@ describe('QuoteLifecycle mint quote polling', () => {
       mintQuoteRepository.getMintQuote(mintUrl, 'bolt11', 'quote-a'),
     ).resolves.toMatchObject({ state: 'PAID' });
   });
-
-  it.each([
-    [true, undefined, ''],
-    [false, undefined, ''],
-    [true, '', undefined],
-    [false, '', undefined],
-  ] as const)(
-    'publishes paid unlocked observations (batch: %j, local: %j, remote: %j)',
-    async (batch, local, remote) => {
-      await persistBolt11Quote('quote-a', local);
-      if (!batch) await setNut29Methods([]);
-      const snapshot = bolt11PollingSnapshot('quote-a', { pubkey: remote });
-      (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockResolvedValue([snapshot]);
-      (mintAdapter.checkMintQuote as ReturnType<typeof mock>).mockResolvedValue(snapshot);
-      const persistedDuringEvents: Array<Promise<MintQuote | null>> = [];
-      eventBus.on('mint-quote:updated', ({ quote }) => {
-        persistedDuringEvents.push(
-          mintQuoteRepository.getMintQuote(quote.mintUrl, quote.method, quote.quoteId),
-        );
-      });
-      const notifications: Array<{ quote?: string }> = [];
-      const poller = new MintPoller(
-        mintUrl,
-        mintAdapter,
-        { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
-        { intervalMs: 5_000 },
-        new NullLogger(),
-        quoteLifecycle,
-      );
-      try {
-        poller.addSubscription('unlocked-watcher', 'bolt11_mint_quote', ['quote-a']);
-        await waitFor(() => notifications.some((payload) => payload.quote === 'quote-a'));
-
-        expect(persistedDuringEvents).toHaveLength(1);
-        expect(await persistedDuringEvents[0]).toMatchObject({
-          state: 'PAID',
-          amountPaid: Amount.from(10),
-          amountIssued: Amount.zero(),
-        });
-        expect(await quoteLifecycle.getMintQuotePollingLimit(mintUrl, 'bolt11')).toBe(
-          batch ? 100 : 1,
-        );
-        expect(
-          batch ? mintAdapter.checkMintQuoteBatch : mintAdapter.checkMintQuote,
-        ).toHaveBeenCalledTimes(1);
-      } finally {
-        poller.close();
-      }
-    },
-  );
 
   it.each(['bolt11', 'bolt12', 'onchain'] as const)(
     'rejects missing, empty, and mismatched public keys for locked %s polling',
@@ -1047,83 +994,6 @@ describe('QuoteLifecycle mint quote polling', () => {
     expect(result.outcomes[0]?.status).toBe('updated');
     expect(mintAdapter.checkMintQuoteBatch).toHaveBeenCalledWith(mintUrl, 'bolt11', ['quote-a']);
     expect(mintAdapter.checkMintQuote).not.toHaveBeenCalled();
-  });
-
-  it('batches Background Watcher requests through the quote lifecycle seam', async () => {
-    await persistBolt11Quote('quote-a');
-    await persistBolt11Quote('quote-b');
-    (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockResolvedValueOnce([
-      bolt11PollingSnapshot('quote-b'),
-      bolt11PollingSnapshot('quote-a'),
-    ]);
-    const notifications: Array<{ quote?: string }> = [];
-    const poller = new MintPoller(
-      mintUrl,
-      mintAdapter,
-      { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
-      { intervalMs: 5_000 },
-      new NullLogger(),
-      quoteLifecycle,
-    );
-
-    poller.addSubscription('background-watcher', 'bolt11_mint_quote', ['quote-a', 'quote-b']);
-    await waitFor(() => notifications.some((payload) => payload.quote === 'quote-b'));
-
-    expect(mintAdapter.checkMintQuoteBatch).toHaveBeenCalledTimes(1);
-    expect(mintAdapter.checkMintQuoteBatch).toHaveBeenCalledWith(mintUrl, 'bolt11', [
-      'quote-a',
-      'quote-b',
-    ]);
-    expect(notifications.map((payload) => payload.quote)).toEqual(['quote-a', 'quote-b']);
-    poller.close();
-  });
-
-  it('keeps an Explicit Quote Check isolated from an in-flight watcher batch', async () => {
-    await persistBolt11Quote('watcher-a');
-    await persistBolt11Quote('watcher-b');
-    await persistBolt11Quote('explicit');
-    let resolveBatch!: () => void;
-    const batchGate = new Promise<void>((resolve) => {
-      resolveBatch = resolve;
-    });
-    (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mockImplementationOnce(
-      async () => {
-        await batchGate;
-        return [bolt11PollingSnapshot('watcher-a'), bolt11PollingSnapshot('watcher-b')];
-      },
-    );
-    const notifications: Array<{ quote?: string }> = [];
-    const poller = new MintPoller(
-      mintUrl,
-      mintAdapter,
-      { onObservation: (_subId, payload) => notifications.push(payload as { quote?: string }) },
-      { intervalMs: 5_000 },
-      new NullLogger(),
-      quoteLifecycle,
-    );
-    poller.addSubscription('background-watcher', 'bolt11_mint_quote', ['watcher-a', 'watcher-b']);
-    await waitFor(
-      () => (mintAdapter.checkMintQuoteBatch as ReturnType<typeof mock>).mock.calls.length === 1,
-    );
-
-    let explicitQuote: MintQuote | undefined;
-    let explicitError: unknown;
-    void quoteLifecycle
-      .refreshMintQuoteById({ mintUrl, quoteId: 'explicit' })
-      .then((quote) => {
-        explicitQuote = quote;
-      })
-      .catch((error: unknown) => {
-        explicitError = error;
-      });
-    await waitFor(() => explicitQuote !== undefined || explicitError !== undefined);
-
-    expect(explicitError).toBeUndefined();
-    expect(explicitQuote?.quoteId).toBe('explicit');
-    expect(fetchRemoteMintQuote).toHaveBeenCalledTimes(1);
-    resolveBatch();
-    await waitFor(() => notifications.some((payload) => payload.quote === 'watcher-b'));
-    poller.close();
   });
 
   it('keeps explicit quote refresh on the existing single-quote handler path', async () => {

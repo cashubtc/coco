@@ -3,7 +3,7 @@ import {
   type MintQuoteBolt11Response,
   type MintQuoteOnchainResponse,
 } from '@cashu/cashu-ts';
-import { beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
@@ -22,7 +22,22 @@ import type {
 import type { MintQuote } from '../../models/MintQuote.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
-import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
+import { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
+import { MintAdapter } from '../../infra/MintAdapter.ts';
+import { MintRequestProvider } from '../../infra/MintRequestProvider.ts';
+import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import { MeltHandlerProvider } from '../../infra/handlers/melt/index.ts';
+import { MintBolt11Handler, MintHandlerProvider } from '../../infra/handlers/mint/index.ts';
+import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
+import type { KeyRingService } from '../../services/KeyRingService.ts';
+import type { WalletService } from '../../services/WalletService.ts';
+import { testMintInfo } from '../fixtures/MintMetadata.ts';
+import { createMintServiceForMetadata } from '../fixtures/MintMetadataRefresh.ts';
+import {
+  cashuNormalizedBolt11Fixture,
+  mintQuoteFromBolt11Fixture,
+} from '../normalizedMintQuoteFixtures.ts';
+import { waitFor } from '../waitFor.ts';
 
 describe('MintOperationWatcherService', () => {
   const mintUrl = 'https://mint.test';
@@ -1470,48 +1485,6 @@ describe('MintOperationWatcherService', () => {
     expect(subscribe).not.toHaveBeenCalled();
   });
 
-  it('skips redundant persistence when polling already persisted the quote, while still retiring complete quotes', async () => {
-    const completeQuote: MintQuote<'bolt11'> = {
-      ...makeBolt11Quote(),
-      state: 'ISSUED',
-      amountPaid: Amount.from(10),
-      amountIssued: Amount.from(10),
-    };
-    const recordWatchedMintQuoteSnapshot = mock(async () => completeQuote);
-    const watcher = makeWatcher({
-      quoteLifecycle: makeQuoteLifecycle({ recordWatchedMintQuoteSnapshot }),
-    });
-    await watcher.start();
-
-    bus.emit('mint-quote:updated', {
-      mintUrl,
-      method: 'bolt11',
-      quoteId,
-      quote: makeBolt11Quote(),
-    });
-    await waitForSubscribeCalls(1);
-
-    await (callback as any)(
-      {
-        method: 'bolt11',
-        quote: quoteId,
-        request: 'lnbc1test',
-        amount: Amount.from(10),
-        unit: 'sat',
-        expiry: null,
-        state: 'ISSUED',
-        amount_paid: Amount.from(10),
-        amount_issued: Amount.from(10),
-        updated_at: null,
-      },
-      { source: 'poll', persistedQuote: completeQuote },
-    );
-
-    expect(recordWatchedMintQuoteSnapshot).not.toHaveBeenCalled();
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
-    await watcher.stop();
-  });
-
   it('acquires one subscription per quote when many pending operations share it', async () => {
     const operations = Array.from({ length: 101 }, (_, index) => ({
       ...makeBolt12Operation(),
@@ -1530,4 +1503,201 @@ describe('MintOperationWatcherService', () => {
     await watcher.stop();
     expect(unsubscribe).toHaveBeenCalledTimes(subscribe.mock.calls.length);
   });
+});
+
+describe('Mint Operation Watcher polling', () => {
+  const mintUrl = 'https://mint.test';
+  const pubkey = '02'.padEnd(66, '1');
+  let watcher: MintOperationWatcherService;
+  let subscriptions: SubscriptionManager;
+
+  function snapshot(quote: string, key?: string) {
+    return cashuNormalizedBolt11Fixture({
+      quote,
+      request: `lnbc1${quote}`,
+      amount: Amount.from(10),
+      unit: 'sat',
+      expiry: null,
+      state: 'PAID',
+      pubkey: key,
+    });
+  }
+
+  async function setup({ batch = true, intervalMs = 60_000 } = {}) {
+    const repo = new MemoryRepositories();
+    await repo.mintRepository.addNewMint({
+      mintUrl,
+      name: 'Test Mint',
+      trusted: true,
+      createdAt: 1,
+      updatedAt: Math.floor(Date.now() / 1000),
+      mintInfo: {
+        ...testMintInfo,
+        nuts: {
+          ...testMintInfo.nuts,
+          ...(batch ? { '29': { methods: ['bolt11'], max_batch_size: 10 } } : {}),
+        },
+      },
+    });
+    const seedQuote = async (id: string, key?: string) => {
+      const quote = mintQuoteFromBolt11Fixture(mintUrl, {
+        ...snapshot(id, key),
+        state: 'UNPAID',
+        amount_paid: Amount.zero(),
+      });
+      await repo.mintQuoteRepository.upsertMintQuote(quote);
+      return quote;
+    };
+    const eventBus = new EventBus<CoreEvents>();
+    const mintService = createMintServiceForMetadata(repo, undefined, eventBus);
+    const single = mock(async (_url: string, _method: string, id: string) => snapshot(id));
+    const checkBatch = mock(async (_url: string, _method: string, ids: string[]) =>
+      ids.map((id) => snapshot(id)),
+    );
+    const mintAdapter = Object.assign(new MintAdapter(new MintRequestProvider()), {
+      checkMintQuote: single,
+      checkMintQuoteBatch: checkBatch,
+    });
+    const quoteLifecycle = new QuoteLifecycle({
+      mintHandlerProvider: new MintHandlerProvider({
+        bolt11: new MintBolt11Handler({} as KeyRingService),
+      }),
+      meltHandlerProvider: new MeltHandlerProvider(),
+      mintQuoteRepository: repo.mintQuoteRepository,
+      meltQuoteRepository: repo.meltQuoteRepository,
+      proofRepository: repo.proofRepository,
+      withMintQuoteTransaction: (fn) => repo.withTransaction((tx) => fn(tx.mintQuoteRepository)),
+      walletService: {} as WalletService,
+      mintService,
+      mintAdapter,
+      eventBus,
+    });
+    subscriptions = new SubscriptionManager({
+      mintAdapter,
+      mintQuoteBatchCapabilities: mintService,
+      options: { fastPollingIntervalMs: intervalMs },
+    });
+    watcher = new MintOperationWatcherService(
+      subscriptions,
+      mintService,
+      {} as MintOperationService,
+      quoteLifecycle,
+      eventBus,
+      undefined,
+      { watchExistingPendingOnStart: false },
+    );
+    const updates: MintQuote[] = [];
+    const storedAtUpdate: Promise<MintQuote | null>[] = [];
+    eventBus.on('mint-quote:updated', ({ quote }) => {
+      updates.push(quote);
+      storedAtUpdate.push(repo.mintQuoteRepository.getMintQuoteById(quote));
+    });
+    return { seedQuote, quoteLifecycle, checkBatch, single, updates, storedAtUpdate };
+  }
+
+  afterEach(async () => {
+    await watcher.stop();
+    subscriptions.dispose();
+  });
+
+  it.each([
+    [true, undefined, ''],
+    [false, undefined, ''],
+    [true, '', undefined],
+    [false, '', undefined],
+    [true, pubkey, pubkey],
+    [false, pubkey, pubkey],
+  ] as const)(
+    'commits paid quotes before publishing (batch %j, local key %j, remote key %j)',
+    async (batch, local, remote) => {
+      const { seedQuote, checkBatch, single, updates, storedAtUpdate } = await setup({ batch });
+      await seedQuote('a', local);
+      const paid = snapshot('a', remote);
+      checkBatch.mockResolvedValueOnce([paid]);
+      single.mockResolvedValueOnce(paid);
+      await watcher.start();
+      await waitFor(() => updates.length === 1);
+
+      expect(updates[0]).toMatchObject({
+        quoteId: 'a',
+        state: 'PAID',
+        amountPaid: Amount.from(10),
+        amountIssued: Amount.zero(),
+      });
+      expect(await Promise.all(storedAtUpdate)).toEqual(updates);
+      expect(checkBatch).toHaveBeenCalledTimes(batch ? 1 : 0);
+      expect(single).toHaveBeenCalledTimes(batch ? 0 : 1);
+    },
+  );
+
+  it('commits each watched quote from one reordered NUT-29 response', async () => {
+    const { seedQuote, checkBatch, single, updates, storedAtUpdate } = await setup();
+    await seedQuote('a');
+    await seedQuote('b', pubkey);
+    checkBatch.mockResolvedValueOnce([snapshot('b', pubkey), snapshot('a')]);
+    await watcher.start();
+    await waitFor(() => updates.length === 2);
+
+    expect(checkBatch.mock.calls).toEqual([[mintUrl, 'bolt11', ['a', 'b']]]);
+    expect(single).not.toHaveBeenCalled();
+    expect(updates.map((q) => q.quoteId).sort()).toEqual(['a', 'b']);
+    expect(await Promise.all(storedAtUpdate)).toEqual(updates);
+  });
+
+  it('completes an explicit check while a watcher batch is in flight', async () => {
+    const { seedQuote, quoteLifecycle, checkBatch, single, updates } = await setup();
+    await seedQuote('a');
+    await seedQuote('b');
+    const release = deferred();
+    checkBatch.mockImplementationOnce(async () => {
+      await release.promise;
+      return [snapshot('a'), snapshot('b')];
+    });
+    await watcher.start();
+    await waitFor(() => checkBatch.mock.calls.length === 1);
+    try {
+      await seedQuote('explicit');
+      const refreshed = await quoteLifecycle.refreshMintQuote(mintUrl, 'bolt11', 'explicit');
+      expect(refreshed).toMatchObject({ quoteId: 'explicit', state: 'PAID' });
+      expect(single.mock.calls).toEqual([[mintUrl, 'bolt11', 'explicit']]);
+      expect(checkBatch.mock.calls).toEqual([[mintUrl, 'bolt11', ['a', 'b']]]);
+      expect(updates.map((q) => q.quoteId)).toEqual(['explicit']);
+    } finally {
+      release.resolve();
+    }
+    await waitFor(() => updates.length === 3);
+  });
+
+  it.each([
+    ['conflicting identity', { request: 'different-request' }],
+    ['over-issued accounting', { amount_issued: Amount.from(11) }],
+  ] as const)(
+    'ignores %s without downgrading the next NUT-29 batch',
+    async (_reason, overrides) => {
+      const { seedQuote, quoteLifecycle, checkBatch, single, updates } = await setup({
+        intervalMs: 5,
+      });
+      const original = await seedQuote('a');
+      await seedQuote('b');
+      const release = deferred();
+      checkBatch
+        .mockResolvedValueOnce([{ ...snapshot('a'), ...overrides }, snapshot('b')])
+        .mockImplementationOnce(async () => {
+          await release.promise;
+          return [snapshot('a'), snapshot('b')];
+        });
+      await watcher.start();
+      try {
+        await waitFor(() => checkBatch.mock.calls.length === 2 && updates.length >= 1);
+        expect(updates.map((q) => q.quoteId)).toEqual(['b']);
+        expect(await quoteLifecycle.getMintQuote(mintUrl, 'bolt11', 'a')).toEqual(original);
+        expect(checkBatch.mock.calls[1]).toEqual([mintUrl, 'bolt11', ['a', 'b']]);
+        expect(single).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+      }
+      await waitFor(() => updates.length === 2);
+      expect(updates[1]).toMatchObject({ quoteId: 'a', state: 'PAID' });
+    },
+  );
 });

@@ -7,11 +7,12 @@ Simplify subscription transport architecture by replacing `RealTimeTransport`, `
 Breaking / behavioral changes:
 
 - Remove internal transport abstractions (`RealTimeTransport`, `HybridTransport`, `WsConnectionManager`, `PollingTransport`) and `SubscriptionManager.addCallback()` / `removeCallback()` / `forMintQuoteWatcher()`.
-- Change `SubscriptionManager` constructor to accept `{ mintAdapter, wsFactory?, mintQuotePolling?, logger?, options? }` instead of `(wsFactoryOrManager, mintAdapter, ...)`.
+- Change `SubscriptionManager` constructor to accept `{ mintAdapter, wsFactory?, mintQuoteBatchCapabilities?, logger?, options? }` instead of `(wsFactoryOrManager, mintAdapter, ...)`.
 - Add `SubscriptionManager.subscribeBatch()` for filter-level retirement (`removeFilter()`), replacing the watcher-only mutable-set side-channel and enabling `ProofStateWatcherService` to retire spent proofs from partial batches.
 - Normalize mint URLs consistently across all `SubscriptionManager` entry points (`subscribe`, `subscribeBatch`, `unsubscribe`, `closeMint`) and reject unsupported `SubscriptionKind` values with an error instead of emitting a synthetic JSON-RPC error frame.
 - Remove transport-level observation deduplication from `SubscriptionManager` so every valid WebSocket notification and poll snapshot is delivered to subscribers; `QuoteLifecycle` and the watchers own idempotency and change detection against persisted state.
 - Permanently close `SubscriptionManager` on `Manager.dispose()` so subsequent `subscribe()` / `subscribeBatch()` calls reject rather than reopening sockets or pollers.
 - Close idle per-mint transport channels (socket and poller) once the mint's last subscription unsubscribes and any in-flight poll completes.
 - Clamp armed slow-polling deadlines to `fastPollingIntervalMs` on live WebSocket close/error so fallback polling activates promptly.
-- Fix an unbounded `unsubscribedByMint` memory leak in polling, fix single-quote mint polling retry on error, fix JSON-RPC `id` correlation in hybrid mode, and avoid double-persisting mint quotes already persisted by `QuoteLifecycle.checkMintQuotesForPolling()`.
+- Fix an unbounded `unsubscribedByMint` memory leak in polling, retry failed single-quote mint polls at the configured interval, and fix JSON-RPC `id` correlation in hybrid mode.
+- Deliver only the observation payload to subscription callbacks. The Mint Operation Watcher records each polled or WebSocket quote before publishing `mint-quote:updated`. Conflicts with stored quote identity and invalid issuance accounting leave NUT-29 batching enabled.

@@ -1,28 +1,24 @@
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, NetworkError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
-import { MintPoller, type MintPollerObservationMeta } from '../../infra/MintPoller.ts';
+import { MintPoller } from '../../infra/MintPoller.ts';
+import { MintQuoteBatchPoller } from '../../infra/MintQuoteBatchPoller.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
-import type { QuoteIdentity } from '../../models/QuoteIdentity.ts';
 import type { MintMethod } from '../../operations/mint/MintMethodHandler.ts';
-import type {
-  MintQuotePollingOperation,
-  MintQuotePollingResult,
-} from '../../quotes/MintQuotePolling.ts';
-import { mintQuoteFromBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
+import { cashuNormalizedBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
 
 const mintUrl = 'https://mint.example.com';
 
-function failedPollingResult(quoteIds: readonly string[]): MintQuotePollingResult {
-  return {
-    outcomes: quoteIds.map((quoteId) => ({
-      status: 'failed',
-      identity: { mintUrl, quoteId },
-      failure: { category: 'network', error: new Error('offline') },
-    })),
-    responseFailures: [],
-  };
+function paidQuote(quote: string) {
+  return cashuNormalizedBolt11Fixture({
+    quote,
+    request: `lnbc1${quote}`,
+    amount: Amount.from(10),
+    unit: 'sat',
+    expiry: null,
+    state: 'PAID',
+  });
 }
 
 const createMockMintAdapter = (): MintAdapter =>
@@ -41,8 +37,7 @@ describe('MintPoller scheduler wake-ups', () => {
   let timers: Map<Timer, { callback: () => void; delay: number }>;
   let restoreClock: () => void;
   let poller: MintPoller;
-  let polling: MintQuotePollingOperation;
-  const check = mock(async () => ({ outcomes: [], responseFailures: [] }));
+  const check = mock(async (_url: string, _method: MintMethod, id: string) => paidQuote(id));
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   beforeEach(() => {
@@ -66,16 +61,13 @@ describe('MintPoller scheduler wake-ups', () => {
       timeoutSpy.mockRestore();
       clearSpy.mockRestore();
     };
-    check.mockReset();
-    check.mockImplementation(async () => ({ outcomes: [], responseFailures: [] }));
-    polling = { getMintQuotePollingLimit: mock(async () => 1), checkMintQuotesForPolling: check };
+    check.mockClear();
     poller = new MintPoller(
       mintUrl,
-      createMockMintAdapter(),
+      Object.assign(createMockMintAdapter(), { checkMintQuote: check }),
       { onObservation: () => {} },
       { intervalMs: 20 },
       new NullLogger(),
-      polling,
     );
   });
 
@@ -205,7 +197,7 @@ describe('MintPoller scheduler wake-ups', () => {
       await new Promise<void>((resolve) => {
         finish = resolve;
       });
-      return { outcomes: [], responseFailures: [] };
+      return paidQuote('quote');
     });
     poller.addSubscription('sub', 'bolt11_mint_quote', ['quote']);
     await settle();
@@ -217,61 +209,51 @@ describe('MintPoller scheduler wake-ups', () => {
 });
 
 describe('MintPoller mint quote batching & proof state batching', () => {
+  function createBatchPoller(
+    getLimit: () => Promise<number>,
+    checkBatch: (ids: string[]) => Promise<MintQuoteBolt11Response[]>,
+    onObservation: (subId: string, payload: unknown) => void = () => {},
+  ) {
+    const adapter = Object.assign(createMockMintAdapter(), {
+      checkMintQuoteBatch: (_url: string, _method: MintMethod, ids: string[]) => checkBatch(ids),
+    });
+    const batchPoller = new MintQuoteBatchPoller(adapter, {
+      getNut29MintQuoteCheckLimit: getLimit,
+      supportsNut29MintQuoteCheck: async () => true,
+    });
+    return new MintPoller(
+      mintUrl,
+      adapter,
+      { onObservation },
+      { intervalMs: 1 },
+      undefined,
+      batchPoller,
+    );
+  }
+
   it.each(['bolt11', 'bolt12', 'onchain'] as const)(
     'batches advertised %s interests up to the limit and caps at 100',
     async (method) => {
-      const calls: string[][] = [];
-      let poller!: MintPoller;
-      const polling: MintQuotePollingOperation = {
-        getMintQuotePollingLimit: mock(async () => 200),
-        checkMintQuotesForPolling: mock(
-          async (_method: MintMethod, identities: readonly QuoteIdentity[]) => {
-            calls.push(identities.map(({ quoteId }) => quoteId));
-            poller.close();
-            return failedPollingResult(identities.map(({ quoteId }) => quoteId));
-          },
-        ),
-      };
-      poller = new MintPoller(
-        mintUrl,
-        createMockMintAdapter(),
-        { onObservation: () => {} },
-        { intervalMs: 1 },
-        new NullLogger(),
-        polling,
-      );
+      const checkBatch = mock(async (_ids: string[]) => {
+        poller.close();
+        return [];
+      });
+      const poller = createBatchPoller(async () => 200, checkBatch);
       const quoteIds = Array.from({ length: 101 }, (_, idx) => `quote-${idx}`);
       poller.addSubscription('batch', `${method}_mint_quote`, quoteIds);
-      await waitFor(() => calls.length === 1);
-      expect(calls[0]).toEqual(quoteIds.slice(0, 100));
+      await waitFor(() => checkBatch.mock.calls.length === 1);
+      expect(checkBatch).toHaveBeenCalledWith(quoteIds.slice(0, 100));
     },
   );
 
   it('rotates requeued interests fairly and recovers when polling-limit resolution fails', async () => {
     const calls: string[][] = [];
-    const getMintQuotePollingLimit = mock(async () => {
-      if (getMintQuotePollingLimit.mock.calls.length === 1) throw new Error('metadata offline');
-      return 2;
+    const getLimit = mock(async () => 2).mockRejectedValueOnce(new Error('metadata offline'));
+    const poller = createBatchPoller(getLimit, async (ids) => {
+      calls.push(ids);
+      if (calls.length === 3) poller.close();
+      throw new NetworkError('offline');
     });
-    let poller!: MintPoller;
-    const polling: MintQuotePollingOperation = {
-      getMintQuotePollingLimit,
-      checkMintQuotesForPolling: mock(
-        async (_method: MintMethod, identities: readonly QuoteIdentity[]) => {
-          calls.push(identities.map(({ quoteId }) => quoteId));
-          if (calls.length === 3) poller.close();
-          return failedPollingResult(identities.map(({ quoteId }) => quoteId));
-        },
-      ),
-    };
-    poller = new MintPoller(
-      mintUrl,
-      createMockMintAdapter(),
-      { onObservation: () => {} },
-      { intervalMs: 1 },
-      new NullLogger(),
-      polling,
-    );
     poller.addSubscription('fair', 'bolt11_mint_quote', ['quote-a', 'quote-b', 'quote-c']);
     await waitFor(() => calls.length === 3);
 
@@ -282,51 +264,19 @@ describe('MintPoller mint quote batching & proof state batching', () => {
     ]);
   });
 
-  it('retires an in-flight subscription without delivering or repolling it, passing persistedQuote for siblings', async () => {
+  it('retires an in-flight subscription and delivers only the active sibling snapshot', async () => {
     const calls: string[][] = [];
-    const observed: Array<{ subId: string; payload: unknown; meta?: MintPollerObservationMeta }> =
-      [];
-    let resolveFirst!: () => void;
-    const firstCheck = new Promise<void>((resolve) => {
-      resolveFirst = resolve;
-    });
-    let poller!: MintPoller;
-    const polling: MintQuotePollingOperation = {
-      getMintQuotePollingLimit: mock(async () => 2),
-      checkMintQuotesForPolling: mock(
-        async (_method: MintMethod, identities: readonly QuoteIdentity[]) => {
-          calls.push(identities.map(({ quoteId }) => quoteId));
-          if (calls.length === 1) await firstCheck;
-          if (calls.length === 2) poller.close();
-          return {
-            outcomes: identities.map(({ mintUrl: idMintUrl, quoteId }) => ({
-              status: 'updated' as const,
-              identity: { mintUrl: idMintUrl, quoteId },
-              quote: mintQuoteFromBolt11Fixture(idMintUrl, {
-                quote: quoteId,
-                request: `lnbc1${quoteId}`,
-                amount: Amount.from(10),
-                unit: 'sat',
-                expiry: null,
-                state: 'PAID',
-              }),
-            })),
-            responseFailures: [],
-          };
-        },
-      ),
-    };
-    poller = new MintPoller(
-      mintUrl,
-      createMockMintAdapter(),
-      {
-        onObservation: (subId, payload, meta) => {
-          observed.push({ subId, payload, meta });
-        },
+    const observed = mock((_subId: string, _payload: unknown) => {});
+    const firstCheck = Promise.withResolvers<void>();
+    const poller = createBatchPoller(
+      async () => 2,
+      async (ids) => {
+        calls.push(ids);
+        if (calls.length === 1) await firstCheck.promise;
+        else poller.close();
+        return ids.map(paidQuote);
       },
-      { intervalMs: 1 },
-      new NullLogger(),
-      polling,
+      observed,
     );
 
     poller.addSubscription('removed-sub', 'bolt11_mint_quote', ['quote-a']);
@@ -334,13 +284,11 @@ describe('MintPoller mint quote batching & proof state batching', () => {
     await waitFor(() => calls.length === 1);
 
     poller.removeSubscription('removed-sub');
-    resolveFirst();
+    firstCheck.resolve();
     await waitFor(() => calls.length === 2);
 
     expect(calls).toEqual([['quote-a', 'quote-b'], ['quote-b']]);
-    expect(observed.some((entry) => entry.subId === 'removed-sub')).toBe(false);
-    expect(observed[0]?.subId).toBe('sibling-sub');
-    expect(observed[0]?.meta?.persistedQuote?.quoteId).toBe('quote-b');
+    expect(observed.mock.calls).toEqual([['sibling-sub', paidQuote('quote-b')]]);
   });
 
   it('caps proof state batches at 100 unique Ys and stops polling individually removed Ys', async () => {

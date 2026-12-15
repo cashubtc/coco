@@ -5,6 +5,7 @@ import type { WebSocketEvent, WebSocketLike } from '../../infra/MintWsClient.ts'
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import { NullLogger, type Logger } from '../../logging/index.ts';
+import { cashuNormalizedBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
 
 class ControlledSocket implements WebSocketLike {
@@ -223,20 +224,66 @@ describe('SubscriptionManager', () => {
       }),
     );
 
-    const received: unknown[] = [];
+    const received = mock((_payload: unknown) => {});
     const { unsubscribe } = await manager.subscribe(
       mintUrl,
       'bolt11_mint_quote',
       ['quote1'],
-      (payload) => {
-        received.push(payload);
-      },
+      received,
     );
 
-    await waitFor(() => received.length === 1);
-    expect(received[0]).toBe(normalized);
+    await waitFor(() => received.mock.calls.length === 1);
+    expect(received.mock.calls).toEqual([[normalized]]);
     expect(checkMintQuote).toHaveBeenCalledTimes(1);
     await unsubscribe();
+  });
+
+  it('keeps a NUT-29 downgrade across channels until the mint metadata is refreshed', async () => {
+    const snapshot = (quote: string) =>
+      cashuNormalizedBolt11Fixture({
+        quote,
+        request: `lnbc1${quote}`,
+        amount: Amount.from(10),
+        unit: 'sat',
+        expiry: null,
+        state: 'PAID',
+      });
+    const batch = mock(async (_url: string, _method: string, ids: string[]) =>
+      ids.map(snapshot),
+    ).mockResolvedValueOnce([snapshot('a')]);
+    const single = mock(async (_url: string, _method: string, id: string) => snapshot(id));
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: Object.assign(createMockMintAdapter(), {
+          checkMintQuoteBatch: batch,
+          checkMintQuote: single,
+        }),
+        mintQuoteBatchCapabilities: {
+          supportsNut29MintQuoteCheck: async () => true,
+          getNut29MintQuoteCheckLimit: async () => 2,
+        },
+      }),
+    );
+    const ids = ['a', 'b'];
+    const received = mock((_payload: unknown) => {});
+    const subscribe = () => manager.subscribe(mintUrl, 'bolt11_mint_quote', ids, received);
+    await subscribe();
+    // The incomplete batch delivers its valid observation and disables future batches.
+    await waitFor(() => received.mock.calls.length === 1);
+    expect(received.mock.calls).toEqual([[snapshot('a')]]);
+    manager.closeMint(mintUrl);
+    await subscribe();
+    await waitFor(() => received.mock.calls.length === 2);
+    expect(single).toHaveBeenCalledWith(mintUrl, 'bolt11', 'a');
+    manager.closeMint(mintUrl);
+
+    manager.clearMintQuoteBatchUnavailable(mintUrl + '/');
+    await subscribe();
+    await waitFor(() => received.mock.calls.length === 4);
+    expect(batch.mock.calls).toEqual([
+      [mintUrl, 'bolt11', ids],
+      [mintUrl, 'bolt11', ids],
+    ]);
   });
 
   it('delivers melt polling updates including PAID change, fee_options, and DLEQ additions', async () => {

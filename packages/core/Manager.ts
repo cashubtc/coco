@@ -516,6 +516,9 @@ export class Manager {
     };
     this.eventBus.on('auth-session:updated', clearWalletCache);
     this.eventBus.on('auth-session:deleted', clearWalletCache);
+    this.eventBus.on('mint:metadata-refreshed', ({ mintUrl }) =>
+      this.subscriptions.clearMintQuoteBatchUnavailable(mintUrl),
+    );
   }
 
   /** Retire all owners before awaiting any one acquisition or unsubscribe. */
@@ -794,7 +797,7 @@ export class Manager {
     return new SubscriptionManager({
       mintAdapter: this.mintAdapter,
       wsFactory: webSocketFactory ?? defaultFactory,
-      mintQuotePolling: this.quoteLifecycle,
+      mintQuoteBatchCapabilities: this.mintService,
       logger: wsLogger,
       options: {
         slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
@@ -960,10 +963,6 @@ export class Manager {
       bolt12: new MintBolt12Handler(keyRingService),
     });
     const quoteLifecycle = new QuoteLifecycle({
-      // QuoteLifecycle's polling trust check defers to the session's Mint Operation Watcher,
-      // when one was selected at initialization.
-      hasMintRecoveryInterest: (method, identity) =>
-        this.mintOperationWatcher?.hasRecoveryInterest({ ...identity, method }) ?? false,
       mintHandlerProvider,
       meltHandlerProvider,
       mintQuoteRepository: repositories.mintQuoteRepository,
