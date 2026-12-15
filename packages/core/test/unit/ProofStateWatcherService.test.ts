@@ -1,7 +1,9 @@
 import { Amount, type ProofState } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { ProofStateWatcherService } from '../../services/watchers/ProofStateWatcherService.ts';
-import type { SubscriptionCallback, SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import type { MintAdapter } from '../../infra/MintAdapter.ts';
+import { type SubscriptionCallback, SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import { waitFor } from '../waitFor.ts';
 import type { CoreProof } from '../../types.ts';
 import { buildYHexMapsForSecrets } from '../../utils.ts';
 import { createSendEnvironment } from '../fixtures/SendEnvironment.ts';
@@ -33,10 +35,22 @@ async function harness(startup = false) {
     for (const y of filters) callbacks.set(y, cb);
     subscribed.resolve();
     await acquire?.();
-    return { subId: 'proofs', unsubscribe };
+    const remaining = new Set(filters);
+    let stopping: Promise<void> | undefined;
+    return {
+      subId: 'proofs',
+      unsubscribe,
+      removeFilter: async (filter: string) => {
+        remaining.delete(filter);
+        if (remaining.size === 0) {
+          stopping ??= unsubscribe();
+          await stopping;
+        }
+      },
+    };
   });
   const watcher = new ProofStateWatcherService(
-    { subscribe } as unknown as SubscriptionManager,
+    { subscribeBatch: subscribe } as unknown as SubscriptionManager,
     env.repositories.mintRepository,
     env.service,
     env.eventBus,
@@ -544,5 +558,365 @@ describe('Proof watcher with real Send coordination', () => {
     expect(await h.stateOf('first')).toBe('spent');
     expect(await h.stateOf('last')).toBe('inflight');
     expect((await h.service.getOperation('send'))?.state).toBe('pending');
+  });
+
+  it('retries a failed SPENT proof application on the next polling turn in polling-only mode', async () => {
+    const env = await createSendEnvironment();
+    const proofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'retry-secret',
+        C: 'C-retry-secret',
+        state: 'inflight',
+        usedByOperationId: 'send-retry',
+      },
+    ];
+    await env.repositories.proofRepository.saveProofs(mintUrl, proofs);
+    await env.repositories.sendOperationRepository.create(pendingSend('send-retry', proofs));
+
+    let applyAttempts = 0;
+    const originalApply = env.service.applyProofStateObservation.bind(env.service);
+    env.service.applyProofStateObservation = async (...args) => {
+      applyAttempts++;
+      if (applyAttempts === 1) throw new Error('transient repository failure');
+      return originalApply(...args);
+    };
+
+    const subs = new SubscriptionManager({
+      mintAdapter: {
+        checkProofStates: mock(async (_url: string, ys: string[]) =>
+          ys.map((Y) => ({ Y, state: 'SPENT' as const })),
+        ),
+      } as unknown as MintAdapter,
+      options: { fastPollingIntervalMs: 5 },
+      logger: env.logger,
+    });
+    let finalized = false;
+    env.eventBus.on('send:finalized', ({ operationId }) => {
+      if (operationId === 'send-retry') finalized = true;
+    });
+    const watcher = new ProofStateWatcherService(
+      subs,
+      env.repositories.mintRepository,
+      env.service,
+      env.eventBus,
+      env.logger,
+      { watchExistingInflightOnStart: false },
+    );
+    watchers.push(watcher);
+    try {
+      await watcher.start();
+      await watcher.watchProof(mintUrl, ['retry-secret']);
+      await waitFor(() => finalized, 2000);
+      expect((await env.service.getOperation('send-retry'))?.state).toBe('finalized');
+      expect(applyAttempts).toBe(2);
+    } finally {
+      await watcher.stop();
+      subs.closeAll();
+    }
+  });
+
+  it('does not reinstall a proof finalized while removing stale filters during acquisition', async () => {
+    const env = await createSendEnvironment();
+    const firstProofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'first-secret',
+        C: 'C-first',
+        state: 'inflight',
+        usedByOperationId: 'send-1',
+      },
+    ];
+    const secondProofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'second-secret',
+        C: 'C-second',
+        state: 'inflight',
+        usedByOperationId: 'send-2',
+      },
+    ];
+    await env.repositories.proofRepository.saveProofs(mintUrl, [...firstProofs, ...secondProofs]);
+    await env.repositories.sendOperationRepository.create(pendingSend('send-1', firstProofs));
+    await env.repositories.sendOperationRepository.create(pendingSend('send-2', secondProofs));
+
+    const subscribeEntered = deferred();
+    const subscribeRelease = deferred();
+    const removingFirst = deferred();
+    const releaseRemoveFirst = deferred();
+    const removedFilters: string[] = [];
+    const subscribeBatch = mock(
+      async (_url: string, _kind: string, _filters: readonly string[]) => {
+        subscribeEntered.resolve();
+        await subscribeRelease.promise;
+        return {
+          subId: 'batch-1',
+          unsubscribe: mock(async () => {}),
+          removeFilter: mock(async (y: string) => {
+            removedFilters.push(y);
+            if (y === yOf('first-secret')) {
+              removingFirst.resolve();
+              await releaseRemoveFirst.promise;
+            }
+          }),
+        };
+      },
+    );
+
+    const watcher = new ProofStateWatcherService(
+      { subscribeBatch } as unknown as SubscriptionManager,
+      env.repositories.mintRepository,
+      env.service,
+      env.eventBus,
+      env.logger,
+      { watchExistingInflightOnStart: false },
+    );
+    watchers.push(watcher);
+    await watcher.start();
+
+    const watching = watcher.watchProof(mintUrl, ['first-secret', 'second-secret']);
+    await subscribeEntered.promise;
+    // Retire first Send before subscribeBatch resolves.
+    env.eventBus.emit('send:finalized', {
+      mintUrl,
+      operationId: 'send-1',
+      operation: pendingSend('send-1', firstProofs) as never,
+    });
+    subscribeRelease.resolve();
+    await removingFirst.promise;
+
+    // Retire second Send while acquireProofWatch is yielded removing first-secret's stale filter.
+    env.eventBus.emit('send:finalized', {
+      mintUrl,
+      operationId: 'send-2',
+      operation: pendingSend('send-2', secondProofs) as never,
+    });
+    releaseRemoveFirst.resolve();
+    await watching;
+
+    expect(removedFilters).toContain(yOf('first-secret'));
+    expect(removedFilters).toContain(yOf('second-secret'));
+  });
+
+  it('retries SPENT after a failed write when a witnessed SPENT poll overlaps the first write', async () => {
+    const env = await createSendEnvironment();
+    const proofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'inflight-retry-secret',
+        C: 'C-inflight-retry',
+        state: 'inflight',
+        usedByOperationId: 'send-inflight-retry',
+      },
+    ];
+    await env.repositories.proofRepository.saveProofs(mintUrl, proofs);
+    await env.repositories.sendOperationRepository.create(
+      pendingSend('send-inflight-retry', proofs),
+    );
+
+    const firstWriteStarted = deferred();
+    const releaseFirstWrite = deferred();
+    let applyAttempts = 0;
+    const origApply = env.service.applyProofStateObservation.bind(env.service);
+    env.service.applyProofStateObservation = async (opId, secrets) => {
+      applyAttempts++;
+      if (applyAttempts === 1) {
+        firstWriteStarted.resolve();
+        await releaseFirstWrite.promise;
+        throw new Error('transient storage failure');
+      }
+      return origApply(opId, secrets);
+    };
+
+    const listeners = new Map<string, Set<(evt: any) => void>>();
+    const socket = {
+      send: mock((_data: string) => {}),
+      close: mock(() => {}),
+      addEventListener(type: string, listener: (evt: any) => void) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: (evt: any) => void) {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    const pollGate = deferred();
+    let polls = 0;
+    const subs = new SubscriptionManager({
+      mintAdapter: {
+        checkProofStates: mock(async (_url: string, ys: string[]) => {
+          await pollGate.promise;
+          polls++;
+          return ys.map((Y) => ({ Y, state: 'SPENT', witness: '{"signatures":["sig"]}' }));
+        }),
+      } as unknown as MintAdapter,
+      wsFactory: () => socket,
+      options: { fastPollingIntervalMs: 5, slowPollingIntervalMs: 5 },
+      logger: env.logger,
+    });
+
+    let finalized = false;
+    env.eventBus.on('send:finalized', ({ operationId }) => {
+      if (operationId === 'send-inflight-retry') finalized = true;
+    });
+
+    const watcher = new ProofStateWatcherService(
+      subs,
+      env.repositories.mintRepository,
+      env.service,
+      env.eventBus,
+      env.logger,
+      { watchExistingInflightOnStart: false },
+    );
+    watchers.push(watcher);
+    try {
+      await watcher.start();
+      await watcher.watchProof(mintUrl, ['inflight-retry-secret']);
+      for (const listener of listeners.get('open') ?? []) listener({ type: 'open' });
+      const subscribeCall = socket.send.mock.calls.find(
+        ([raw]: [string]) => JSON.parse(raw).method === 'subscribe',
+      );
+      const subId = JSON.parse(subscribeCall![0]).params.subId as string;
+
+      // WS SPENT (no witness) starts the first write and pauses in flight.
+      for (const listener of listeners.get('message') ?? []) {
+        listener({
+          data: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'subscribe',
+            params: { subId, payload: { Y: yOf('inflight-retry-secret'), state: 'SPENT' } },
+          }),
+        });
+      }
+      await firstWriteStarted.promise;
+
+      // While write #1 is in flight, the watcher retains repeated SPENT evidence from polling.
+      pollGate.resolve();
+      await waitFor(() => polls >= 2, 1000);
+
+      // Fail write #1; the retained evidence must retry and finalize the Send.
+      releaseFirstWrite.resolve();
+      await waitFor(() => finalized, 2000);
+      expect(applyAttempts).toBe(2);
+      expect((await env.service.getOperation('send-inflight-retry'))?.state).toBe('finalized');
+    } finally {
+      await watcher.stop();
+      subs.dispose();
+    }
+  });
+
+  it('does not unsubscribe a replacement proof watch during stale-filter cleanup of an old acquisition', async () => {
+    const env = await createSendEnvironment();
+    const firstProofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'old-first-secret',
+        C: 'C-old-first',
+        state: 'inflight',
+        usedByOperationId: 'send-old-1',
+      },
+    ];
+    const secondProofs: CoreProof[] = [
+      {
+        id: testMintKeysetId(),
+        mintUrl,
+        unit: 'sat',
+        amount: Amount.from(1),
+        secret: 'shared-second-secret',
+        C: 'C-shared-second',
+        state: 'inflight',
+        usedByOperationId: 'send-old-2',
+      },
+    ];
+    await env.repositories.proofRepository.saveProofs(mintUrl, [...firstProofs, ...secondProofs]);
+    await env.repositories.sendOperationRepository.create(pendingSend('send-old-1', firstProofs));
+    await env.repositories.sendOperationRepository.create(pendingSend('send-old-2', secondProofs));
+
+    const firstSubEntered = deferred();
+    const releaseFirstSub = deferred();
+    const removingStaleFirst = deferred();
+    const releaseRemovingStaleFirst = deferred();
+    const oldRemoved: string[] = [];
+    const replacementRemoved: string[] = [];
+    let batchCount = 0;
+
+    const subscribeBatch = mock(
+      async (_url: string, _kind: string, _filters: readonly string[]) => {
+        batchCount++;
+        if (batchCount === 1) {
+          firstSubEntered.resolve();
+          await releaseFirstSub.promise;
+          return {
+            subId: 'batch-old',
+            unsubscribe: mock(async () => {}),
+            removeFilter: mock(async (y: string) => {
+              oldRemoved.push(y);
+              if (y === yOf('old-first-secret')) {
+                removingStaleFirst.resolve();
+                await releaseRemovingStaleFirst.promise;
+              }
+            }),
+          };
+        }
+        return {
+          subId: 'batch-replacement',
+          unsubscribe: mock(async () => {}),
+          removeFilter: mock(async (y: string) => {
+            replacementRemoved.push(y);
+          }),
+        };
+      },
+    );
+
+    const watcher = new ProofStateWatcherService(
+      { subscribeBatch } as unknown as SubscriptionManager,
+      env.repositories.mintRepository,
+      env.service,
+      env.eventBus,
+      env.logger,
+      { watchExistingInflightOnStart: false },
+    );
+    watchers.push(watcher);
+    await watcher.start();
+
+    const oldWatch = watcher.watchProof(mintUrl, ['old-first-secret', 'shared-second-secret']);
+    await firstSubEntered.promise;
+    // Finalize send-old-1 before subscribeBatch #1 resolves so old-first-secret becomes stale.
+    env.eventBus.emit('send:finalized', {
+      mintUrl,
+      operationId: 'send-old-1',
+      operation: pendingSend('send-old-1', firstProofs) as never,
+    });
+    releaseFirstSub.resolve();
+    await removingStaleFirst.promise;
+
+    // While old acquisition yields removing old-first-secret, untrust and re-watch shared-second-secret.
+    const cleanup = watcher.stopWatchingMint(mintUrl);
+    await watcher.watchProof(mintUrl, ['shared-second-secret']);
+    expect(batchCount).toBe(2);
+
+    // Let old acquisition finish; it must NOT unsubscribe batch-replacement!
+    releaseRemovingStaleFirst.resolve();
+    await Promise.all([oldWatch, cleanup]);
+
+    expect(replacementRemoved).toEqual([]);
+    expect(oldRemoved).toContain(yOf('old-first-secret'));
+    expect(oldRemoved).toContain(yOf('shared-second-secret'));
   });
 });

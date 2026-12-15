@@ -272,17 +272,17 @@ describe('SendOperationService', () => {
       const finalized = Promise.withResolvers<void>();
       const unsubscribe = mock(async () => {});
       const subscriptions = {
-        subscribe: async (
+        subscribeBatch: async (
           _mintUrl: string,
           _kind: string,
-          filters: string[],
+          filters: readonly string[],
           callback: SubscriptionCallback<{ Y: string; state: 'SPENT' }>,
         ) => {
           // The mint can report SPENT before local subscription setup has returned.
           const payload = { Y: filters[0]!, state: 'SPENT' as const };
           await Promise.all([callback(payload), callback(payload)]);
           await acquired.promise;
-          return { subId: 'event-order-sub', unsubscribe };
+          return { subId: 'event-order-sub', unsubscribe, removeFilter: unsubscribe };
         },
       };
       const watcher = new ProofStateWatcherService(

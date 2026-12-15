@@ -24,8 +24,9 @@ compatibility state. When both counters are absent on a fixed quote of amount A,
 BOLT12 and on-chain notifications require both counters and a quote-lock pubkey. Coco drops
 incomplete frames before delivery. [Legacy BOLT11 schema](https://github.com/cashubtc/nuts/blob/2a431f673e/23.md#mint-quote) · [BOLT12](https://github.com/cashubtc/nuts/blob/main/25.md#mint-quote) · [On-chain](https://github.com/cashubtc/nuts/blob/main/30.md#mint-quote)
 
-Coco suppresses identical Quote Observations per subscribed quote across both transports. A newer
-`updated_at` reaches the callback even if accounting is unchanged. The watcher persists that time
-silently and emits `mint-quote:updated` for meaningful changes. The integration tests hold polling
-while exercising live frames. They use a fixed USD BOLT12 offer because the pinned CDK fake wallet
-reports `Cannot convert units` for an amountless USD offer. [Integration tests](../../test/integration/MintQuoteNotifications.test.ts)
+The subscription transport delivers every valid Quote Observation from WebSocket and polling
+without transport-level deduplication. `QuoteLifecycle` and the watchers own idempotency and
+change detection against persisted state: a newer `updated_at` with unchanged accounting persists
+silently, and `mint-quote:updated` emits only for meaningful changes. The integration tests hold
+polling while exercising live frames. They use a fixed USD BOLT12 offer because the pinned CDK fake
+wallet reports `Cannot convert units` for an amountless USD offer. [Integration tests](../../test/integration/MintQuoteNotifications.test.ts)

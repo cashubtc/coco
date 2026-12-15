@@ -1,10 +1,6 @@
 import type { ProofState } from '@cashu/cashu-ts';
 import type { EventBus, CoreEvents } from '@core/events';
-import {
-  includeRepeatedSpent,
-  type SubscriptionManager,
-  type UnsubscribeHandler,
-} from '@core/infra/SubscriptionManager.ts';
+import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import type { MintService } from '../MintService';
 import type {
@@ -231,25 +227,25 @@ export class ProofStateWatcherService {
 
     const { yHexBySecret } = buildYHexMapsForSecrets(active.map((watch) => watch.secret));
     const byY = new Map(active.map((watch) => [yHexBySecret.get(watch.secret)!, watch]));
-    const { unsubscribe } = await this.subs.subscribe<ProofStateNotification>(
+    const subscription = await this.subs.subscribeBatch<ProofStateNotification>(
       mintUrl,
       'proof_state',
       [...byY.keys()],
-      includeRepeatedSpent<ProofStateNotification>(({ Y, state }) => {
+      ({ Y, state }) => {
         const watch = byY.get(Y);
         if (state === 'SPENT' && watch) this.runIfActive(() => this.observeSpent(watch));
-      }),
+      },
     );
 
-    // Notifications can retire any subset of the batch before subscribe returns.
-    const remaining = active.filter((watch) => this.isCurrent(watch));
-    if (!remaining.length) return unsubscribe();
-    let count = remaining.length;
-    for (const watch of remaining) {
-      watch.release = async () => {
-        if (--count === 0) await unsubscribe();
-      };
+    // A watch can retire during acquisition. Install every live release before awaiting
+    // stale filter cleanup so a concurrent retirement can release its own filter.
+    const stale: string[] = [];
+    for (const [y, watch] of byY) {
+      if (this.isCurrent(watch)) watch.release = () => subscription.removeFilter(y);
+      else stale.push(y);
     }
+    if (stale.length === byY.size) return subscription.unsubscribe();
+    await Promise.all(stale.map((y) => subscription.removeFilter(y)));
   }
 
   private async observeSpent(watch: ProofWatch): Promise<void> {

@@ -1013,15 +1013,30 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     return subscription;
   }
 
-  it('retains overlapping SPENT evidence after a failed write while deduplicating public notifications', async () => {
-    const subscription = await watchPendingSend(['first', 'last']);
+  it('delivers repeated SPENT observations to a subscriber sharing a single proof watch', async () => {
+    const subscription = await watchPendingSend(['shared']);
+    const y = buildYHexMapsForSecrets(['shared']).yHexBySecret.get('shared')!;
     const observed: string[] = [];
-    coco.subscriptions.addCallback<{ Y: string; state: string }>(
-      subscription.params.subId,
+    const handle = await coco.subscriptions.subscribe<{ Y: string; state: string }>(
+      mintUrl,
+      'proof_state',
+      [y],
       ({ Y, state }) => {
         if (state === 'SPENT') observed.push(Y);
       },
     );
+    expect(handle.subId).toBe(subscription.params.subId);
+    const finalized = deferred();
+    coco.once('send:finalized', () => finalized.resolve());
+    notifySpent(subscription, 'shared');
+    notifySpent(subscription, 'shared');
+    await finalized.promise;
+    expect(observed).toEqual([y, y]);
+    await handle.unsubscribe();
+  });
+
+  it('retains overlapping SPENT evidence after a failed write and finalizes once', async () => {
+    const subscription = await watchPendingSend(['first', 'last']);
     const finalized = deferred();
     const completions: string[] = [];
     coco.on('send:finalized', ({ operationId }) => {
@@ -1043,8 +1058,6 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     notifySpent(subscription, 'last');
     resume.resolve();
     await finalized.promise;
-    expect(observed).toHaveLength(2);
-    expect(new Set(observed).size).toBe(2);
     expect(completions).toEqual(['pending-send']);
     expect((await coco.ops.send.get('pending-send'))?.state).toBe('finalized');
     for (const secret of ['first', 'last'])

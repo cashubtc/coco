@@ -17,7 +17,6 @@ import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { PollingTransport } from '../../infra/PollingTransport.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { MintSwapOperation } from '../../operations/mintSwap/MintSwapOperation.ts';
@@ -172,15 +171,13 @@ describe('Mint Swap real runtime boundaries', () => {
       Manager.prototype as unknown as Runtime,
       'createSubscriptionManager',
     ).mockImplementation(function (this: Runtime) {
-      return new SubscriptionManager(
-        new PollingTransport(
-          this.mintAdapter,
-          { intervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000 },
-          undefined,
-          this.quoteLifecycle,
-        ),
-        this.mintAdapter,
-      );
+      return new SubscriptionManager({
+        mintAdapter: this.mintAdapter,
+        mintQuotePolling: this.quoteLifecycle,
+        options: {
+          fastPollingIntervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000,
+        },
+      });
     });
     if (!initialize) {
       sourceState = 'PAID';

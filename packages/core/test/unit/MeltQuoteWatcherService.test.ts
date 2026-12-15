@@ -3,10 +3,12 @@ import {
   type MeltQuoteBolt11Response,
   type MeltQuoteOnchainResponse,
 } from '@cashu/cashu-ts';
-import { beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock, spyOn, type Mock } from 'bun:test';
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
-import type { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import type { MintAdapter } from '../../infra/MintAdapter.ts';
+import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
+import { waitFor } from '../waitFor.ts';
 import type { Logger } from '../../logging/Logger.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
 import type { MeltQuote } from '../../models/MeltQuote.ts';
@@ -1159,5 +1161,157 @@ describe('MeltQuoteWatcherService', () => {
     expect(subscribe).toHaveBeenCalledTimes(2);
     await watcher.stop();
     expect(unsubscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops polling an expired canonical unpaid melt quote in polling-only mode', async () => {
+    let now = 5_000;
+    const expiry = 10; // expires at 10_000 ms
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => now);
+    let polls = 0;
+    const subs = new SubscriptionManager({
+      mintAdapter: {
+        checkMeltQuote: mock(async () => {
+          polls++;
+          return {
+            quote: quoteId,
+            request: 'lnbc1test',
+            amount: Amount.from(10),
+            unit: 'sat',
+            fee_reserve: Amount.from(1),
+            expiry,
+            state: 'UNPAID' as const,
+            payment_preimage: null,
+          };
+        }),
+      } as unknown as MintAdapter,
+      options: { fastPollingIntervalMs: 5 },
+      logger: new NullLogger(),
+    });
+    const recordMeltQuoteObservation = mock(async (quote: MeltQuote) => quote);
+    const watcher = new MeltQuoteWatcherService(
+      subs,
+      { isTrustedMint: mock(async () => true) } as unknown as MintService,
+      makeQuoteLifecycle({
+        getPendingMeltQuotes: mock(async () => [makeBolt11Quote({ expiry, state: 'UNPAID' })]),
+        recordMeltQuoteObservation,
+      }),
+      bus,
+      new NullLogger(),
+      { watchExistingPendingQuotesOnStart: true },
+    );
+
+    try {
+      await watcher.start();
+      await waitFor(() => recordMeltQuoteObservation.mock.calls.length >= 1, 1000);
+
+      // Cross expiry while mint continues returning unchanged UNPAID; watcher retires on next poll.
+      const callsBeforeExpiry = recordMeltQuoteObservation.mock.calls.length;
+      now = 10_000;
+      await waitFor(() => recordMeltQuoteObservation.mock.calls.length > callsBeforeExpiry, 1000);
+      const pollsAtRetirement = polls;
+      // Advance mocked wall clock past the next 5ms deadline so an unretired poller would fire.
+      now = 10_020;
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(polls).toBe(pollsAtRetirement);
+    } finally {
+      await watcher.stop();
+      subs.dispose();
+      dateSpy.mockRestore();
+    }
+  });
+
+  it('does not let an incomplete WS PAID frame suppress a subsequent valid PAID poll', async () => {
+    const bus = new EventBus<CoreEvents>();
+    const expiry = Math.floor(Date.now() / 1000) + 3600;
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+    let polls = 0;
+    const listeners = new Map<string, Set<(evt: any) => void>>();
+    const socket = {
+      send: mock((_data: string) => {}),
+      close: mock(() => {}),
+      addEventListener(type: string, listener: (evt: any) => void) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: (evt: any) => void) {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    const subs = new SubscriptionManager({
+      mintAdapter: {
+        checkMeltQuote: mock(async () => {
+          await pollGate;
+          polls++;
+          return {
+            quote: quoteId,
+            request: 'lnbc1test',
+            amount: Amount.from(10),
+            unit: 'sat',
+            fee_reserve: Amount.from(1),
+            expiry,
+            state: 'PAID' as const,
+            payment_preimage: 'preimage-1',
+            change: [],
+          };
+        }),
+      } as unknown as MintAdapter,
+      wsFactory: () => socket,
+      options: { fastPollingIntervalMs: 5, slowPollingIntervalMs: 5 },
+      logger: new NullLogger(),
+    });
+    const observedStates: string[] = [];
+    const recordMeltQuoteObservation = mock(async (quote: MeltQuote) => {
+      observedStates.push(quote.state);
+      return quote;
+    });
+    const watcher = new MeltQuoteWatcherService(
+      subs,
+      { isTrustedMint: mock(async () => true) } as unknown as MintService,
+      makeQuoteLifecycle({
+        getPendingMeltQuotes: mock(async () => [makeBolt11Quote({ expiry, state: 'PENDING' })]),
+        recordMeltQuoteObservation,
+      }),
+      bus,
+      new NullLogger(),
+      { watchExistingPendingQuotesOnStart: true },
+    );
+
+    try {
+      await watcher.start();
+      for (const listener of listeners.get('open') ?? []) listener({ type: 'open' });
+      const subscribeCall = socket.send.mock.calls.find(
+        ([raw]: [string]) => JSON.parse(raw).method === 'subscribe',
+      );
+      const subId = JSON.parse(subscribeCall![0]).params.subId as string;
+
+      // Deliver an incomplete WS PAID frame (missing request), which the watcher must reject.
+      for (const listener of listeners.get('message') ?? []) {
+        listener({
+          data: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'subscribe',
+            params: {
+              subId,
+              payload: { quote: quoteId, state: 'PAID', expiry, payment_preimage: 'preimage-1' },
+            },
+          }),
+        });
+      }
+      await Promise.resolve();
+      expect(observedStates).toEqual([]);
+
+      // Complete HTTP PAID poll must still reach the watcher and persist PAID.
+      releasePoll();
+      await waitFor(() => observedStates.includes('PAID'), 1000);
+      expect(polls).toBeGreaterThanOrEqual(1);
+      expect(observedStates).toEqual(['PAID']);
+    } finally {
+      await watcher.stop();
+      subs.dispose();
+    }
   });
 });

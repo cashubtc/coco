@@ -240,7 +240,7 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     },
   );
 
-  it('deduplicates proof and melt states per identifier on hybrid subscriptions', async () => {
+  it('delivers all matching proof and melt observations while filtering out foreign identifiers', async () => {
     await start();
     const proofs: string[] = [];
     const melts: string[] = [];
@@ -267,12 +267,12 @@ describe('Manager.ensureSubscriptions networking repair', () => {
       sockets[0]!.emit('message', {
         data: JSON.stringify({ jsonrpc: '2.0', method: 'subscribe', params: { subId, payload } }),
       });
-    for (const Y of ['a', 'b', 'a']) notify(proof.subId, { Y, state: 'SPENT' });
+    for (const Y of ['a', 'b', 'a', 'foreign']) notify(proof.subId, { Y, state: 'SPENT' });
     notify(proof.subId, { Y: 'a', state: 'PENDING' });
     notify(melt.subId, { quote: 'q', state: 'PAID', expiry: null });
-    notify(melt.subId, { quote: 'q', state: 'PAID', expiry: 0 });
+    notify(melt.subId, { quote: 'foreign', state: 'PAID', expiry: 0 });
     notify(melt.subId, { quote: 'q', state: 'PAID', expiry: 7 });
-    expect(proofs).toEqual(['a SPENT', 'b SPENT', 'a PENDING']);
+    expect(proofs).toEqual(['a SPENT', 'b SPENT', 'a SPENT', 'a PENDING']);
     expect(melts).toEqual(['PAID', 'PAID']);
   });
 
@@ -502,7 +502,7 @@ describe('Manager.ensureSubscriptions networking repair', () => {
     await first.unsubscribe();
     await repair;
     sockets[1]!.emit('open');
-    sockets[1]!.notify(second.subId);
+    sockets[1]!.notify(second.subId, 'SPENT', 'shared');
     expect(firstPayloads).toEqual([]);
     expect(secondPayloads).toHaveLength(1);
     expect(sockets[1]!.requests.map((r) => r.method)).toEqual(['subscribe']);
