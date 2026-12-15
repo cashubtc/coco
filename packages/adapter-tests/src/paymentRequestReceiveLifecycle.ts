@@ -30,6 +30,16 @@ function afterDeliveryRecorded(
   };
 }
 
+function pauseAfterDelivery(repositories: Repositories, operationId: string) {
+  const recorded = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  afterDeliveryRecorded(repositories, operationId, () => {
+    recorded.resolve();
+    return resume.promise;
+  });
+  return { recorded: recorded.promise, resume: resume.resolve };
+}
+
 export function runPaymentRequestReceiveLifecycleTests(
   options: IntegrationTestOptions,
   runner: IntegrationTestRunner,
@@ -48,9 +58,10 @@ export function runPaymentRequestReceiveLifecycleTests(
     const seed = crypto.getRandomValues(new Uint8Array(64));
     const open = async (
       handler?: TransportHandler | ((ingest: IngestPayload) => TransportHandler),
+      repo = repositories,
     ) => {
       const manager = await initializeCoco({
-        repo: repositories,
+        repo,
         seedGetter: async () => {
           await beforeSeedRead?.();
           return seed;
@@ -84,6 +95,34 @@ export function runPaymentRequestReceiveLifecycleTests(
       return manager;
     };
     return { open, repositories };
+  }
+
+  // Interleave the other session only after a real root read has released the adapter's gate.
+  async function createPreflightRace() {
+    const { open, repositories } = await createWallet();
+    const writer = await open();
+    await writer.mint.addMint(mintUrl, { trusted: true });
+    const attempts = repositories.paymentRequestReceiveAttemptRepository;
+    const reads: typeof attempts = Object.create(attempts);
+    let writes = 0;
+    const reader = await open(undefined, {
+      ...repositories,
+      init: () => repositories.init(),
+      paymentRequestReceiveAttemptRepository: reads,
+      withTransaction: (work) => {
+        writes++;
+        return repositories.withTransaction(work);
+      },
+    });
+    writes = 0;
+    return {
+      incoming: reader.paymentRequests.incoming,
+      other: writer.paymentRequests.incoming,
+      wallet: reader.wallet,
+      attempts,
+      reads,
+      readerWrites: () => writes,
+    };
   }
 
   async function fundedPayload() {
@@ -389,12 +428,32 @@ export function runPaymentRequestReceiveLifecycleTests(
         const settled = await incoming.ingestPayload(first);
         const active = reuseId ? await incoming.create(request) : original;
 
-        const [replay, fresh] = await Promise.all([
-          incoming.ingestPayload(first),
-          incoming.ingestPayload(second),
-        ]);
-        expect(replay.attempt.id).toBe(settled.attempt.id);
-        expect(replay.operation.id).toBe(original.id);
+        const transaction = repositories.withTransaction.bind(repositories);
+        let writes = 0;
+        repositories.withTransaction = (work) => {
+          writes++;
+          return transaction(work);
+        };
+        const pause = pauseAfterDelivery(repositories, active.id);
+        const payment = reuseId
+          ? incoming.ingestPayload(second)
+          : incoming.claimPayload(active.id, second);
+        try {
+          await Promise.race([pause.recorded, payment]);
+          expect(incoming.diagnostics.isLocked(active.id)).toBe(true);
+          expect(writes).toBe(1);
+          const replay = await incoming.ingestPayload(first);
+          expect(replay.attempt.id).toBe(settled.attempt.id);
+          expect(replay.operation.id).toBe(original.id);
+          const directReplay = await incoming.claimPayload(original.id, first);
+          expect(directReplay.attempt.id).toBe(settled.attempt.id);
+          expect(writes).toBe(1);
+        } finally {
+          repositories.withTransaction = transaction;
+          pause.resume();
+          await payment;
+        }
+        const fresh = await payment;
         expect(fresh.operation.id).toBe(active.id);
         expect(fresh.attempt.state).toBe('finalized');
         const attempts =
@@ -457,22 +516,17 @@ export function runPaymentRequestReceiveLifecycleTests(
       await first.mint.addMint(mintUrl, { trusted: true });
       const incoming = second.paymentRequests.incoming;
       const request = await incoming.create({ requestId: valid.id, amount: 7, unit });
-      const recorded = Promise.withResolvers<void>();
-      const validate = Promise.withResolvers<void>();
-      afterDeliveryRecorded(repositories, request.id, () => {
-        recorded.resolve();
-        return validate.promise;
-      });
+      const pause = pauseAfterDelivery(repositories, request.id);
       const wrong = first.paymentRequests.incoming.ingestPayload({
         ...valid,
         unit: unit === 'sat' ? 'usd' : 'sat',
       });
       const source = { transport: 'post' as const, transportMessageId: 'valid-payment' };
       try {
-        await Promise.race([recorded.promise, wrong]);
+        await Promise.race([pause.recorded, wrong]);
         await expect(incoming.ingestPayload(valid, source)).rejects.toThrow('already in progress');
       } finally {
-        validate.resolve();
+        pause.resume();
         await wrong;
       }
       const rejected = await wrong;
@@ -502,12 +556,7 @@ export function runPaymentRequestReceiveLifecycleTests(
       const incoming = other.paymentRequests.incoming;
       const request = await incoming.create({ requestId: firstPayload.id, amount: 7, unit });
       const source = { transport: 'post' as const, transportMessageId: 'first-payment' };
-      const prepared = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      first.on('receive-op:prepared', async () => {
-        prepared.resolve();
-        await resume.promise;
-      });
+      const pause = pauseAfterDelivery(repositories, request.id);
       let submissions = 0;
       const originalFetch = globalThis.fetch;
       globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
@@ -517,14 +566,15 @@ export function runPaymentRequestReceiveLifecycleTests(
       try {
         const claim = first.paymentRequests.incoming.claimPayload(request.id, firstPayload, source);
         try {
-          await Promise.race([prepared.promise, claim]);
+          await Promise.race([pause.recorded, claim]);
+          expect(first.paymentRequests.incoming.diagnostics.isLocked(request.id)).toBe(true);
           await expect(incoming.ingestPayload(firstPayload)).rejects.toThrow('already in progress');
           await expect(incoming.ingestPayload(otherPayload, source)).rejects.toThrow(
             'belongs to a different payload',
           );
           await expect(incoming.ingestPayload(otherPayload)).rejects.toThrow('already in progress');
         } finally {
-          resume.resolve();
+          pause.resume();
           await claim;
         }
         const paid = await claim;
@@ -555,6 +605,99 @@ export function runPaymentRequestReceiveLifecycleTests(
       } finally {
         globalThis.fetch = originalFetch;
       }
+    }, 30000);
+
+    it('returns a duplicate when another session completes the request during preflight', async () => {
+      const payload = await fundedPayload();
+      const { incoming, other, wallet, attempts, reads, readerWrites } =
+        await createPreflightRace();
+      const request = await other.create({ requestId: payload.id, amount: 7, unit });
+      let settledId: string | undefined;
+      reads.getByRequestIdAndPayloadHash = async (...args) => {
+        const existing = await attempts.getByRequestIdAndPayloadHash(...args);
+        if (!existing) settledId = (await other.ingestPayload(payload)).attempt.id;
+        return existing;
+      };
+
+      const replay = await incoming.ingestPayload(payload);
+      expect(replay.attempt.id).toBe(settledId);
+      expect(replay.attempt.state).toBe('finalized');
+      expect(replay.operation.state).toBe('completed');
+      expect(readerWrites()).toBe(0);
+      expect(await attempts.getByRequestOperationId(request.id)).toHaveLength(1);
+      expect(
+        (await wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
+      ).toBe(true);
+    }, 30000);
+
+    for (const method of ['ingestPayload', 'claimPayload'] as const) {
+      it(`rejects a message ID bound to a different payment during preflight (${method})`, async () => {
+        const payload = await fundedPayload();
+        const competing = await fundedPayload();
+        const { incoming, other, wallet, attempts, reads, readerWrites } =
+          await createPreflightRace();
+        const request = await other.create({
+          requestId: payload.id,
+          amount: 7,
+          unit,
+          singleUse: false,
+        });
+        const source = { transport: 'post' as const, transportMessageId: 'one' };
+        reads.getByTransportMessageId = async (messageId) => {
+          const existing = await attempts.getByTransportMessageId(messageId);
+          if (!existing) {
+            await other.ingestPayload(competing, source);
+            await other.ingestPayload(payload, { ...source, transportMessageId: 'two' });
+          }
+          return existing;
+        };
+
+        const replay =
+          method === 'ingestPayload'
+            ? incoming.ingestPayload(payload, source)
+            : incoming.claimPayload(request.id, payload, source);
+        await expect(replay).rejects.toThrow('belongs to a different payload');
+        expect(readerWrites()).toBe(0);
+        expect(await attempts.getByRequestOperationId(request.id)).toHaveLength(2);
+        expect(
+          (await wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(14)),
+        ).toBe(true);
+      }, 30000);
+    }
+
+    it('rechecks a reused request ID when acceptance starts after preflight', async () => {
+      const payload = await fundedPayload();
+      const { open, repositories } = await createWallet();
+      const receiver = await open();
+      const other = await open();
+      await receiver.mint.addMint(mintUrl, { trusted: true });
+      const incoming = receiver.paymentRequests.incoming;
+      const request = { requestId: payload.id, amount: 7, unit };
+      const original = await incoming.create(request);
+      const transaction = repositories.withTransaction.bind(repositories);
+      let replacementId: string | undefined;
+      let originalLocked = false;
+      repositories.withTransaction = async (work) => {
+        repositories.withTransaction = transaction;
+        originalLocked = incoming.diagnostics.isLocked(original.id);
+        await other.paymentRequests.incoming.cancel(original.id);
+        const replacement = await other.paymentRequests.incoming.create(request);
+        replacementId = replacement.id;
+        return transaction(work);
+      };
+      const paid = await incoming.ingestPayload(payload);
+      expect(originalLocked).toBe(true);
+      expect(incoming.diagnostics.isLocked(original.id)).toBe(false);
+      expect(paid.operation.id).toBe(replacementId);
+      expect(paid.attempt.state).toBe('finalized');
+      expect(
+        await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+          original.id,
+        ),
+      ).toHaveLength(0);
+      expect(
+        (await receiver.wallet.balances.total({ units: [unit] })).spendable.equals(Amount.from(7)),
+      ).toBe(true);
     }, 30000);
 
     it('returns a permanent rejection and accepts the payload after the request ID is reused', async () => {
