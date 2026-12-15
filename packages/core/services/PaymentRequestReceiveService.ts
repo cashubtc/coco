@@ -22,8 +22,11 @@ import {
 } from '../models/Error';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import {
+  locateDelivery,
+  type PaymentRequestDelivery,
+} from '../operations/paymentRequestReceive/PaymentRequestReceiveQueries.ts';
+import {
   acceptPaymentRequestDelivery,
-  type AcceptDeliveryInput,
   cancelAfterActivationFailure,
   cancelPaymentRequestReceive,
   createPaymentRequestReceive,
@@ -306,42 +309,54 @@ export class PaymentRequestReceiveService {
       payload,
       source: source && { ...source },
       payloadHash: this.hashPayload(payload),
-      grossAmount: sumProofs(payload.proofs),
-      attemptId: generateSubId(),
-      now: Date.now(),
     });
     const activating = payload.id ? this.activating.get(payload.id) : undefined;
     activating?.add(acceptance);
-    const { result, release } = await acceptance.finally(() => activating?.delete(acceptance));
+    const result = await acceptance.finally(() => activating?.delete(acceptance));
+    if (result.kind === 'stored') return this.resultForAttempt(result.operation, result.attempt);
     try {
-      if (result.kind === 'stored')
-        return await this.resultForAttempt(result.operation, result.attempt);
       return await this.claimAcceptedDelivery(result.operation, result.attempt, payload);
     } finally {
-      release?.();
+      result.release();
     }
   }
 
-  private async acceptDelivery(input: AcceptDeliveryInput) {
-    // A stored replay needs no session lock. For a new delivery, resolve again under
-    // the requested lock in the transaction that actually records the attempt.
-    let operationId: string | undefined;
-    for (;;) {
-      const release = operationId === undefined ? undefined : await this.lock.acquire(operationId);
+  private async acceptDelivery(input: PaymentRequestDelivery) {
+    const { operation, existing } = await locateDelivery(
+      {
+        paymentRequestReceiveOperations: this.operationRepository,
+        paymentRequestReceiveAttempts: this.attemptRepository,
+      },
+      input,
+    );
+    if (existing) return { kind: 'stored' as const, operation, attempt: existing };
+
+    const delivery = {
+      ...input,
+      grossAmount: sumProofs(input.payload.proofs),
+      attemptId: generateSubId(),
+      now: Date.now(),
+    };
+    // A public ID can be cancelled and reused after preflight. Follow one replacement,
+    // then let the transport retry if the target keeps changing.
+    let targetOperationId = operation.id;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const release = await this.lock.acquire(targetOperationId);
       try {
-        const lockedOperationId = operationId;
+        const candidate = { ...delivery, expectedOperationId: targetOperationId };
         const result = await this.transactionRunner.run((tx) =>
-          tx.perform(acceptPaymentRequestDelivery, { ...input, lockedOperationId }),
+          tx.perform(acceptPaymentRequestDelivery, candidate),
         );
-        if (result.kind === 'accepted') return { result, release };
-        release?.();
-        if (result.kind !== 'lock') return { result };
-        operationId = result.operationId;
+        if (result.kind === 'accepted') return { ...result, release };
+        release();
+        if (result.kind === 'stored') return result;
+        targetOperationId = result.operationId;
       } catch (error) {
-        release?.();
+        release();
         throw error;
       }
     }
+    throw new OperationInProgressError(targetOperationId);
   }
 
   async recoverPendingAttempts(): Promise<void> {
