@@ -232,6 +232,35 @@ export function runPaymentRequestReceiveLifecycleTests(
       expect(requests[0]?.error).toBe('Activation failed');
     });
 
+    it('rejects an ID-less direct claim during activation of a generated request', async () => {
+      const payload = await fundedPayload();
+      const { open } = await createWallet();
+      let claim: Awaited<ReturnType<IngestPayload>> | undefined;
+      const receiver = await open({
+        type: 'post',
+        async activate(operation) {
+          claim = await receiver.paymentRequests.incoming.claimPayload(operation.id, {
+            ...payload,
+            id: undefined,
+          });
+          throw new Error('Activation interrupted');
+        },
+        deactivate() {},
+      });
+      await receiver.mint.addMint(mintUrl, { trusted: true });
+      const incoming = receiver.paymentRequests.incoming;
+      await expect(incoming.create({ amount: 7, unit, transport: post })).rejects.toThrow(
+        'Activation interrupted',
+      );
+      expect(claim?.operation.requestId).toBeDefined();
+      expect(claim?.attempt.state).toBe('rejected');
+      expect(claim?.attempt.error).toContain('payload id does not match');
+      expect((await incoming.list())[0]?.state).toBe('cancelled');
+      expect((await receiver.wallet.balances.total({ units: [unit] })).spendable.isZero()).toBe(
+        true,
+      );
+    }, 30000);
+
     for (const singleUse of [true, false]) {
       it(`preserves payment received during failed activation (singleUse=${singleUse})`, async () => {
         const payload = await fundedPayload();

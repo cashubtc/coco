@@ -212,7 +212,7 @@ export class PaymentRequestReceiveService {
       const deliveries = new Set<Promise<unknown>>();
       this.activating.set(requestId, deliveries);
       try {
-        await this.activateTransport(operation);
+        await this.activateTransport(operation).finally(() => this.activating.delete(requestId));
         return (await this.operationRepository.getById(operation.id)) ?? operation;
       } catch (error) {
         // A transport can start ingestion and throw before acceptance commits. Wait only for
@@ -238,8 +238,6 @@ export class PaymentRequestReceiveService {
           });
         }
         throw error;
-      } finally {
-        this.activating.delete(requestId);
       }
     } finally {
       releaseCreateLock();

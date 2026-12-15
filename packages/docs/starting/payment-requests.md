@@ -201,6 +201,9 @@ await coco.paymentRequests.incoming.create({
 });
 ```
 
+Coco assigns a request ID at creation. The payload must include that ID even
+when you call `claimPayload()` with the local operation ID.
+
 Coco snapshots the payload when ingestion starts and records the delivery before
 starting the Receive Operation. Recovery uses this snapshot even if the caller
 later changes a proof witness. Replaying a settled payment returns the original
