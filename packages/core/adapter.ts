@@ -54,8 +54,10 @@ export {
   reconcileKeysetKeypairs,
   DerivationIndexExhaustedError,
   KeysetKeysConflictError,
+  MintUrlMigrationConflictError,
   QuoteIdentityConflictError,
 } from './models/index.ts';
+export type { MintUrlMigrationConflict } from './models/index.ts';
 export type {
   MeltMethod,
   MeltMethodData,
@@ -144,3 +146,32 @@ export {
   MintSwapIdentityConflictError,
   type MintSwapIdentityKind,
 } from './operations/mintSwap/MintSwapErrors.ts';
+export {
+  assertNoMintUrlMigrationConflicts,
+  normalizeMintsJsonArray,
+  normalizeMintSwapRecordJson,
+  normalizeTokenJsonMintUrl,
+  reconcileAuthSessionRows,
+  reconcileCanonicalMintQuoteRows,
+  reconcileCounterRows,
+  reconcileKeysetRows,
+  reconcileLegacyMintQuoteRows,
+  reconcileMeltQuoteRows,
+  reconcileMintRows,
+  reconcileProofRows,
+  reconcileSendHistoryRows,
+  tryNormalizePersistedMintUrl,
+} from './repositories/mintUrlMigration.ts';
+export type {
+  MigratableAuthSessionRow,
+  MigratableCanonicalMintQuoteRow,
+  MigratableCounterRow,
+  MigratableKeysetRow,
+  MigratableLegacyMintQuoteRow,
+  MigratableMeltQuoteRow,
+  MigratableMintRow,
+  MigratableProofRow,
+  MigratableSendHistoryRow,
+  NormalizeJsonResult,
+  ReconcileResult,
+} from './repositories/mintUrlMigration.ts';

@@ -35,6 +35,18 @@ describe('normalizeMintUrl', () => {
     it('should handle root path trailing slash', () => {
       expect(normalizeMintUrl('https://mint.example.com/')).toBe('https://mint.example.com');
     });
+
+    it('should remove multiple trailing slashes from root URL', () => {
+      expect(normalizeMintUrl('https://mint.example.com//')).toBe('https://mint.example.com');
+      expect(normalizeMintUrl('https://mint.example.com///')).toBe('https://mint.example.com');
+    });
+
+    it('should remove multiple trailing slashes from URL with path', () => {
+      expect(normalizeMintUrl('https://mint.example.com/v1//')).toBe('https://mint.example.com/v1');
+      expect(normalizeMintUrl('https://mint.example.com/v1///')).toBe(
+        'https://mint.example.com/v1',
+      );
+    });
   });
 
   describe('hostname case normalization', () => {
@@ -150,6 +162,26 @@ describe('normalizeMintUrl', () => {
       for (const url of urls) {
         const normalized = normalizeMintUrl(url);
         expect(normalizeMintUrl(normalized)).toBe(normalized);
+      }
+    });
+
+    it('should be idempotent for URLs with multiple slashes', () => {
+      const urls = [
+        'https://mint.example.com//',
+        'https://mint.example.com///',
+        'https://mint.example.com/v1//',
+        'https://mint.example.com/v1///',
+        'https://mint.example.com//path///',
+        'https://mint.example.com/a/..//',
+        'https://mint.example.com/a/.///',
+        'https://MINT.EXAMPLE.COM:443///',
+      ];
+
+      for (const url of urls) {
+        const once = normalizeMintUrl(url);
+        const twice = normalizeMintUrl(once);
+        expect(twice).toBe(once);
+        expect(once.endsWith('/')).toBe(false);
       }
     });
   });

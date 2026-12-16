@@ -261,3 +261,42 @@ export class BatchMintAdmissionError extends Error {
     this.name = 'BatchMintAdmissionError';
   }
 }
+
+/**
+ * Describes a persisted mint URL collision (or malformed URL) that cannot be
+ * reconciled automatically during the canonical mint URL migration.
+ */
+export interface MintUrlMigrationConflict {
+  readonly table: string;
+  readonly canonicalMintUrl: string;
+  readonly sourceMintUrls: readonly string[];
+  readonly key: string;
+  readonly reason: string;
+}
+
+/**
+ * Thrown when migrating persisted mint URLs to canonical form encounters one or
+ * more collisions that require manual user resolution. The enclosing migration
+ * transaction is rolled back so no partial writes remain.
+ */
+export class MintUrlMigrationConflictError extends Error {
+  readonly conflicts: readonly MintUrlMigrationConflict[];
+
+  constructor(conflicts: readonly MintUrlMigrationConflict[], message?: string) {
+    const summary = conflicts
+      .map(
+        (conflict) =>
+          `${conflict.table} (${conflict.key}) [${conflict.sourceMintUrls.join(', ')} -> ${conflict.canonicalMintUrl}]: ${conflict.reason}`,
+      )
+      .join('; ');
+    super(
+      message ??
+        `Mint URL normalization migration found ${conflicts.length} conflict(s) requiring manual resolution: ${summary}`,
+    );
+    this.name = 'MintUrlMigrationConflictError';
+    this.conflicts = conflicts.map((conflict) => ({
+      ...conflict,
+      sourceMintUrls: [...conflict.sourceMintUrls],
+    }));
+  }
+}

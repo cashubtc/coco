@@ -1,5 +1,6 @@
 import { normalizeMintUrl } from '@cashu/coco-core/adapter';
 import type { SqlDatabase } from './index.ts';
+import { canonicalizePersistedMintUrls } from './mintUrlMigration.ts';
 
 export interface Migration {
   id: string;
@@ -1653,6 +1654,10 @@ const MIGRATIONS: readonly Migration[] = [
   {
     id: '046_keyset_final_expiry',
     sql: `ALTER TABLE coco_cashu_keysets ADD COLUMN finalExpiry INTEGER`,
+  },
+  {
+    id: '047_canonicalize_mint_urls',
+    run: canonicalizePersistedMintUrls,
   },
 ];
 
