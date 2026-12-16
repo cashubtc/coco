@@ -2637,14 +2637,14 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
       it('records Mint watcher observations without advancing while its processor is disabled', async () => {
         await withSession(
           async (manager) => {
-            const operation = await prepareMintOperation(manager, mintUrl, 40, testUnit);
+            // The watcher can observe payment while the operation is still being prepared.
             const observed = waitForEvent<{ quote: MintQuote }>(
               manager,
               'mint-quote:updated',
-              ({ quote }) => quote.quoteId === operation.quoteId && isMintQuoteReady(quote),
+              ({ quote }) => isMintQuoteReady(quote),
             );
-
-            await observed;
+            const operation = await prepareMintOperation(manager, mintUrl, 40, testUnit);
+            expect((await observed).quote.quoteId).toBe(operation.quoteId);
             await manager.dispose();
 
             expect((await manager.ops.mint.get(operation.id))?.state).toBe('pending');
