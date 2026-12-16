@@ -16,7 +16,9 @@ import {
 
 export type { UnsubscribeHandler };
 
-export type SubscriptionCallback<TPayload = unknown> = (payload: TPayload) => void | Promise<void>;
+export type SubscriptionCallback<TPayload = unknown> = (
+  payload: TPayload extends MintMethodQuoteSnapshot ? Readonly<TPayload> : TPayload,
+) => void | Promise<void>;
 
 export interface SubscriptionHandle {
   subId: string;
@@ -208,7 +210,8 @@ class MintSubscriptionChannel {
           ? (payload as MintMethodQuoteSnapshot<DefaultSupportedMintQuoteMethod>)
           : normalizeMintQuoteNotification(mintMethod, payload);
       if (!quote || quote.method !== mintMethod || !active.filters.has(quote.quote)) return;
-      deliveredPayload = quote;
+      // Callbacks share this snapshot, including watchers that finish validation asynchronously.
+      deliveredPayload = Object.freeze(quote);
     } else if (payload && typeof payload === 'object') {
       const key =
         active.kind === 'proof_state'
@@ -269,7 +272,7 @@ export class SubscriptionManager {
     this.mintQuoteBatchPoller.clearBatchUnavailable(mintUrl);
   }
 
-  /** Mint quote callbacks receive normalized accounting over both WebSocket and polling. */
+  /** Mint quote callbacks receive frozen, normalized snapshots over WebSocket and polling. */
   async subscribe<TPayload = unknown, K extends SubscriptionKind = SubscriptionKind>(
     mintUrl: string,
     kind: K,
@@ -318,6 +321,7 @@ export class SubscriptionManager {
 
   /**
    * Subscribe to a batch of filters that can retire individually via `removeFilter()`.
+   * Mint quote callbacks receive the same frozen snapshots as `subscribe()`.
    * Single-filter batches reuse standard shared subscriptions; multi-filter batches are
    * exclusive so shrinking them never disturbs sibling callers.
    */

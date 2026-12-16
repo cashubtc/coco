@@ -1134,12 +1134,19 @@ describe('Mint Swap real runtime boundaries', () => {
     });
     env.destinationCheck.mockClear();
     env.setDestinationState('ISSUED');
-    await manager.mint.untrustMint(destinationMintUrl);
-    expect(destination!.closed).toBe(true);
-    expect(sourceRecovery.closed).toBe(false);
-    expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    // Let the recovery socket open before the completed HTTP quote retires its watch.
+    const response = Promise.withResolvers<MintQuoteBolt11Response>();
+    env.destinationCheck.mockReturnValueOnce(response.promise);
+    try {
+      await manager.mint.untrustMint(destinationMintUrl);
+      expect(destination!.closed).toBe(true);
+      expect(sourceRecovery.closed).toBe(false);
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+      sockets.get(destinationMintUrl)![1]!.emit('open');
+    } finally {
+      response.resolve(env.destinationResponse());
+    }
     const destinationRecovery = sockets.get(destinationMintUrl)![1]!;
-    destinationRecovery.emit('open');
     expect(destinationRecovery.requests.map((r) => r.params)).toEqual([
       expect.objectContaining({ kind: 'bolt11_mint_quote', filters: ['destination-quote'] }),
     ]);

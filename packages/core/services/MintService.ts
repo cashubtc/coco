@@ -338,33 +338,9 @@ export class MintService {
   }
 
   /**
-   * Returns whether a mint advertises NUT-29 mint quote checks for a payment method.
-   *
-   * When NUT-29 omits its optional method list, enabled NUT-04 method metadata is
-   * used as the source of supported mint methods. Missing or malformed metadata
-   * returns `false`; mint-info refresh failures propagate unchanged.
-   */
-  async supportsNut29MintQuoteCheck(mintUrl: string, method: string): Promise<boolean> {
-    const mintInfo = await this.getMintInfo(normalizeMintUrl(mintUrl));
-    return supportsNut29MintQuoteCheckFromInfo(mintInfo, method);
-  }
-
-  /**
-   * Returns the bounded NUT-29 mint quote check limit for one polling group.
-   *
-   * Unsupported methods and malformed advertised limits use one quote per polling
-   * opportunity. An omitted limit uses Coco's protocol safety cap of 100.
-   */
-  async getNut29MintQuoteCheckLimit(mintUrl: string, method: string): Promise<number> {
-    const mintInfo = await this.getMintInfo(normalizeMintUrl(mintUrl));
-    if (!supportsNut29MintQuoteCheckFromInfo(mintInfo, method)) return 1;
-    return getNut29BatchSizeLimit(mintInfo);
-  }
-
-  /**
-   * Returns the safety-capped NUT-29 batch mint limit for a payment method, or `0` when the mint
-   * does not advertise NUT-29 for it. NUT-29 shares its method list and `max_batch_size` between
-   * quote checks and batch minting. Malformed limits return `1`, which admits no batch.
+   * NUT-29 shares its methods and batch limit between quote checks and batch minting.
+   * If the method list is absent, use enabled NUT-04 methods. Zero means unsupported.
+   * A malformed limit yields one, which still permits a single quote on the batch endpoint.
    */
   async getNut29BatchMintLimit(mintUrl: string, method: string): Promise<number> {
     const mintInfo = await this.getMintInfo(normalizeMintUrl(mintUrl));

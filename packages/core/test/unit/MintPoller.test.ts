@@ -218,8 +218,7 @@ describe('MintPoller mint quote batching & proof state batching', () => {
       checkMintQuoteBatch: (_url: string, _method: MintMethod, ids: string[]) => checkBatch(ids),
     });
     const batchPoller = new MintQuoteBatchPoller(adapter, {
-      getNut29MintQuoteCheckLimit: getLimit,
-      supportsNut29MintQuoteCheck: async () => true,
+      getNut29BatchMintLimit: getLimit,
     });
     return new MintPoller(
       mintUrl,

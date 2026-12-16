@@ -1,5 +1,4 @@
 import { Amount, type MintQuoteBaseResponse, type MintQuoteState } from '@cashu/cashu-ts';
-import { normalizeUnit } from '../amounts.ts';
 import type { Logger } from '../logging/Logger.ts';
 import {
   HttpResponseError,
@@ -7,14 +6,21 @@ import {
   MintQuoteValidationError,
   NetworkError,
 } from '../models/Error.ts';
+import { deriveBolt11MintQuoteState } from '../models/MintQuote.ts';
 import type { MintMethod, MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 import { hasSameMintQuoteOwnership } from '../quotes/MintQuoteOwnership.ts';
 import { normalizeMintUrl } from '../utils.ts';
 import type { MintAdapter } from './MintAdapter.ts';
+import { normalizeMintQuoteBase } from './MintQuoteNotification.ts';
 
 export interface MintQuoteBatchCapabilities {
-  supportsNut29MintQuoteCheck(mintUrl: string, method: MintMethod): Promise<boolean>;
-  getNut29MintQuoteCheckLimit(mintUrl: string, method: MintMethod): Promise<number>;
+  /** Zero means unsupported. A limit of one still uses the NUT-29 endpoint. */
+  getNut29BatchMintLimit(mintUrl: string, method: MintMethod): Promise<number>;
+}
+
+export interface MintQuotePoll {
+  readonly limit: number;
+  poll(quoteIds: readonly string[]): Promise<MintQuotePollResult>;
 }
 
 export type MintQuotePollFailureCategory =
@@ -60,10 +66,25 @@ export class MintQuoteBatchPoller {
     private readonly logger?: Logger,
   ) {}
 
-  async getPollingLimit(mintUrl: string, method: MintMethod): Promise<number> {
+  /** Resolve the endpoint and size together, before the scheduler selects live interests. */
+  async preparePoll(mintUrl: string, method: MintMethod): Promise<MintQuotePoll> {
     const url = normalizeMintUrl(mintUrl);
-    if (this.isBatchUnavailable(url, method)) return 1;
-    return this.capabilities?.getNut29MintQuoteCheckLimit(url, method) ?? 1;
+    let batchLimit = 0;
+    if (this.capabilities && !this.isBatchUnavailable(url, method)) {
+      try {
+        batchLimit = await this.capabilities.getNut29BatchMintLimit(url, method);
+      } catch (error) {
+        // A metadata failure says nothing about the endpoint. Rotate one interest and retry later.
+        return {
+          limit: 1,
+          poll: async (ids) => failedSelection(ids, classifyFailure(error), error),
+        };
+      }
+    }
+    return {
+      limit: Math.max(1, Math.min(100, Math.floor(batchLimit))),
+      poll: (ids) => this.pollMintQuotes(url, method, ids, batchLimit > 0),
+    };
   }
 
   clearBatchUnavailable(mintUrl: string): void {
@@ -86,14 +107,14 @@ export class MintQuoteBatchPoller {
   }
 
   /** Returns one outcome per selected ID in selection order, without retrying or splitting a batch. */
-  async pollMintQuotes(
-    mintUrl: string,
+  private async pollMintQuotes(
+    url: string,
     method: MintMethod,
     quoteIds: readonly string[],
+    useBatch: boolean,
   ): Promise<MintQuotePollResult> {
     if (!quoteIds.length) return { outcomes: [], responseFailures: [] };
 
-    const url = normalizeMintUrl(mintUrl);
     if (method !== 'bolt11' && method !== 'bolt12' && method !== 'onchain') {
       return failedSelection(
         quoteIds,
@@ -110,17 +131,6 @@ export class MintQuoteBatchPoller {
       );
     }
 
-    let useBatch: boolean;
-    try {
-      useBatch =
-        !this.isBatchUnavailable(url, method) &&
-        (this.capabilities
-          ? await this.capabilities.supportsNut29MintQuoteCheck(url, method)
-          : false);
-    } catch (error) {
-      // A metadata failure says nothing about the batch endpoint.
-      return failedSelection(quoteIds, classifyFailure(error), error);
-    }
     if (!useBatch && quoteIds.length > 1) {
       return failedSelection(
         quoteIds,
@@ -300,33 +310,25 @@ function resolveCandidates(
     });
   }
   responseFailures.push(...invalid);
-  return { status: 'updated', quoteId, snapshot: first.snapshot };
+  // Compare the reported states for conflicting duplicates before projecting BOLT11 accounting.
+  const { snapshot } = first;
+  if ('state' in snapshot) {
+    snapshot.state = deriveBolt11MintQuoteState(snapshot.amount_paid, snapshot.amount_issued);
+  }
+  return { status: 'updated', quoteId, snapshot };
 }
 
 type PollingSnapshot = MintQuoteBaseResponse & { amount?: Amount | null; state?: MintQuoteState };
 
 /** Check the adapter's wire fields without deciding whether the accounting can be applied. */
 function normalizeSnapshot(method: MintMethod, snapshot: PollingSnapshot): MintMethodQuoteSnapshot {
-  if (
-    (snapshot.method !== undefined && snapshot.method !== method) ||
-    typeof snapshot.request !== 'string' ||
-    !snapshot.request ||
-    typeof snapshot.unit !== 'string' ||
-    !snapshot.unit.trim() ||
-    (snapshot.expiry != null && !Number.isSafeInteger(snapshot.expiry)) ||
-    (snapshot.updated_at != null && !Number.isSafeInteger(snapshot.updated_at)) ||
-    (snapshot.pubkey != null && typeof snapshot.pubkey !== 'string') ||
-    snapshot.amount_paid == null ||
-    snapshot.amount_issued == null
-  ) {
+  const fields = normalizeMintQuoteBase(method, snapshot);
+  if (!fields || snapshot.amount_paid == null || snapshot.amount_issued == null) {
     throw new MintQuoteValidationError(`${method} mint quote has invalid base fields`);
   }
 
   const base = {
-    ...snapshot,
-    method,
-    pubkey: snapshot.pubkey ?? undefined,
-    updated_at: snapshot.updated_at ?? null,
+    ...fields,
     amount_paid: Amount.from(snapshot.amount_paid),
     amount_issued: Amount.from(snapshot.amount_issued),
   };
@@ -358,7 +360,7 @@ function sameSnapshot(method: MintMethod, left: PollingSnapshot, right: PollingS
   return (
     left.quote === right.quote &&
     left.request === right.request &&
-    normalizeUnit(left.unit) === normalizeUnit(right.unit) &&
+    left.unit === right.unit &&
     left.expiry === right.expiry &&
     left.updated_at === right.updated_at &&
     hasSameMintQuoteOwnership(method, left.pubkey, right.pubkey) &&

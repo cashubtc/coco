@@ -1,6 +1,6 @@
 import type { Logger } from '../logging/Logger.ts';
 import type { MintAdapter } from './MintAdapter.ts';
-import { MintQuoteBatchPoller } from './MintQuoteBatchPoller.ts';
+import { MintQuoteBatchPoller, type MintQuotePoll } from './MintQuoteBatchPoller.ts';
 import {
   mintQuoteMethodForKind,
   type QuoteSubscriptionKind,
@@ -245,10 +245,10 @@ export class MintPoller {
     let opportunity: PollTask[] = [task];
 
     try {
-      opportunity = await this.selectOpportunity(task);
-      // Batch-limit discovery can yield while a subscription retires.
-      opportunity = opportunity.filter((candidate) => this.isTaskActive(candidate));
-      if (opportunity.length > 0) await this.performOpportunity(opportunity);
+      const mintQuotePoll = await this.prepareMintQuotePoll(task);
+      // Subscriptions may retire during discovery. Select live filters and dispatch without yielding.
+      opportunity = this.selectOpportunity(task, mintQuotePoll);
+      if (opportunity.length > 0) await this.performOpportunity(opportunity, mintQuotePoll);
       this.requeueOpportunity(opportunity);
     } catch (err) {
       this.logger?.error('Polling task error', { mintUrl: this.mintUrl, err });
@@ -263,17 +263,19 @@ export class MintPoller {
     }
   }
 
-  private async selectOpportunity(first: PollTask): Promise<PollTask[]> {
-    if (first.kind === 'proof_state') return [first];
-    const method = mintQuoteMethodForKind(first.kind);
-    if (!method) return [first];
+  private async prepareMintQuotePoll(task: PollTask): Promise<MintQuotePoll | undefined> {
+    if (task.kind === 'proof_state') return;
+    const method = mintQuoteMethodForKind(task.kind);
+    if (method) return this.mintQuoteBatchPoller.preparePoll(this.mintUrl, method);
+  }
 
-    const advertisedLimit = await this.mintQuoteBatchPoller.getPollingLimit(this.mintUrl, method);
-    const limit = Math.max(1, Math.min(100, Math.floor(advertisedLimit)));
-    if (limit === 1) return [first];
+  private selectOpportunity(first: PollTask, mintQuotePoll?: MintQuotePoll): PollTask[] {
+    const selected = this.isTaskActive(first) ? [first] : [];
+    if (!mintQuotePoll || first.kind === 'proof_state') return selected;
+    const { limit } = mintQuotePoll;
+    if (limit === 1 && selected.length) return selected;
 
-    const selected: PollTask[] = [first];
-    const selectedQuoteIds = new Set([first.filter]);
+    const selectedQuoteIds = new Set(selected.length ? [first.filter] : []);
     const remaining: PollTask[] = [];
     for (const candidate of this.queue) {
       if (!this.isTaskActive(candidate)) continue;
@@ -312,20 +314,22 @@ export class MintPoller {
     }
   }
 
-  private async performOpportunity(opportunity: PollTask[]): Promise<void> {
+  private async performOpportunity(
+    opportunity: PollTask[],
+    mintQuotePoll?: MintQuotePoll,
+  ): Promise<void> {
     const first = opportunity[0]!;
     if (first.kind === 'proof_state') {
       await this.pollProofBatch();
       return;
     }
 
-    const method = mintQuoteMethodForKind(first.kind);
-    if (method) {
+    if (mintQuotePoll) {
       const quoteTasks = opportunity.filter(
         (task): task is QuotePollTask => task.kind !== 'proof_state',
       );
       const quoteIds = Array.from(new Set(quoteTasks.map((task) => task.filter)));
-      const result = await this.mintQuoteBatchPoller.pollMintQuotes(this.mintUrl, method, quoteIds);
+      const result = await mintQuotePoll.poll(quoteIds);
       if (this.closed) return;
 
       const outcomesByQuoteId = new Map(

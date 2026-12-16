@@ -7,11 +7,28 @@ import type { WebSocketEvent, WebSocketLike } from '../../infra/MintWsClient.ts'
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import { NullLogger, type Logger } from '../../logging/index.ts';
+import type { MintMethodQuoteSnapshot } from '../../operations/mint/MintMethodHandler.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { testMintInfo } from '../fixtures/MintMetadata.ts';
 import { createMintServiceForMetadata } from '../fixtures/MintMetadataRefresh.ts';
 import { cashuNormalizedBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
+
+function assertMintQuoteSnapshotsAreReadonly(manager: SubscriptionManager): void {
+  void manager.subscribe('https://mint.test', 'bolt11_mint_quote', ['a'], (quote) => {
+    // @ts-expect-error All subscribers share a frozen quote.
+    quote.amount_issued = quote.amount_paid;
+  });
+  void manager.subscribeBatch<MintMethodQuoteSnapshot<'bolt12'>>(
+    'https://mint.test',
+    'bolt12_mint_quote',
+    ['a', 'b'],
+    (quote) => {
+      // @ts-expect-error Explicit snapshot types have the same read-only contract.
+      quote.request = '[redacted]';
+    },
+  );
+}
 
 class ControlledSocket implements WebSocketLike {
   readonly sent: WsRequest[] = [];
