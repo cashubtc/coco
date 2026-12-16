@@ -530,11 +530,16 @@ In non-browser environments, provide a `webSocketFactory` through
 `initializeCoco`. App code should not need transport
 internals.
 
-Mint quote callbacks from `manager.subscriptions.subscribe` receive the same accounting over
-WebSocket and polling. For BOLT11, BOLT12 and on-chain quotes, `amount_paid`, `amount_issued`
-and any numeric quote `amount` are cashu-ts `Amount` values. For example, use
-`quote.amount_paid.isZero()` when migrating a BOLT12 or on-chain callback from numeric comparison.
-A complete legacy BOLT11 quote supplies its counters through its fixed amount and state.
+Mint quote callbacks from `manager.subscriptions.subscribe` and `subscribeBatch` receive frozen
+snapshots over both WebSocket and polling. Subscribers and watchers can share a snapshot. To
+redact a field, make a copy with `{ ...quote, request: '[redacted]' }`.
+
+For BOLT11, BOLT12 and on-chain quotes, Coco trims and lowercases `unit`. The counters
+`amount_paid` and `amount_issued` and any numeric quote `amount` are cashu-ts `Amount` values.
+For example, use `quote.amount_paid.isZero()` to check for zero. Coco derives BOLT11 `state`
+from the counters even if the mint reports a different state. A legacy BOLT11 quote without
+counters supplies them through its fixed amount and state.
+
 `SubscriptionManager` is a pure transport: it filters observations by active subscription filters
 and delivers every valid WebSocket notification and poll snapshot without transport-level
 deduplication (watchers and `QuoteLifecycle` handle idempotency against persisted state). When the

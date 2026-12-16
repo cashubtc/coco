@@ -1,8 +1,6 @@
 import type { Logger } from '../logging/Logger.ts';
-import type { MintQuote } from '../models/MintQuote.ts';
-import { mintQuoteToMethodSnapshot } from '../models/MintQuote.ts';
-import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 import type { MintAdapter } from './MintAdapter.ts';
+import { MintQuoteBatchPoller, type MintQuotePoll } from './MintQuoteBatchPoller.ts';
 import {
   mintQuoteMethodForKind,
   type QuoteSubscriptionKind,
@@ -17,17 +15,12 @@ type QuotePollTask = {
 
 type PollTask = { kind: 'proof_state' } | QuotePollTask;
 
-export interface MintPollerObservationMeta {
-  /** Present when MintQuotePollingOperation already persisted the canonical quote. */
-  persistedQuote?: MintQuote;
-}
-
 export interface MintPollerOptions {
   intervalMs: number;
 }
 
 export interface MintPollerCallbacks {
-  onObservation: (subId: string, payload: unknown, meta?: MintPollerObservationMeta) => void;
+  onObservation: (subId: string, payload: unknown) => void;
   onIdle?: () => void;
 }
 
@@ -62,7 +55,11 @@ export class MintPoller {
     private readonly callbacks: MintPollerCallbacks,
     options: MintPollerOptions,
     private readonly logger?: Logger,
-    private readonly mintQuotePolling?: MintQuotePollingOperation,
+    private readonly mintQuoteBatchPoller = new MintQuoteBatchPoller(
+      mintAdapter,
+      undefined,
+      logger,
+    ),
   ) {
     this.intervalMs = options.intervalMs;
   }
@@ -248,10 +245,10 @@ export class MintPoller {
     let opportunity: PollTask[] = [task];
 
     try {
-      opportunity = await this.selectOpportunity(task);
-      // Batch-limit discovery can yield while a subscription retires.
-      opportunity = opportunity.filter((candidate) => this.isTaskActive(candidate));
-      if (opportunity.length > 0) await this.performOpportunity(opportunity);
+      const mintQuotePoll = await this.prepareMintQuotePoll(task);
+      // Subscriptions may retire during discovery. Select live filters and dispatch without yielding.
+      opportunity = this.selectOpportunity(task, mintQuotePoll);
+      if (opportunity.length > 0) await this.performOpportunity(opportunity, mintQuotePoll);
       this.requeueOpportunity(opportunity);
     } catch (err) {
       this.logger?.error('Polling task error', { mintUrl: this.mintUrl, err });
@@ -266,20 +263,19 @@ export class MintPoller {
     }
   }
 
-  private async selectOpportunity(first: PollTask): Promise<PollTask[]> {
-    if (first.kind === 'proof_state') return [first];
-    const method = mintQuoteMethodForKind(first.kind);
-    if (!method || !this.mintQuotePolling) return [first];
+  private async prepareMintQuotePoll(task: PollTask): Promise<MintQuotePoll | undefined> {
+    if (task.kind === 'proof_state') return;
+    const method = mintQuoteMethodForKind(task.kind);
+    if (method) return this.mintQuoteBatchPoller.preparePoll(this.mintUrl, method);
+  }
 
-    const advertisedLimit = await this.mintQuotePolling.getMintQuotePollingLimit(
-      this.mintUrl,
-      method,
-    );
-    const limit = Math.max(1, Math.min(100, Math.floor(advertisedLimit)));
-    if (limit === 1) return [first];
+  private selectOpportunity(first: PollTask, mintQuotePoll?: MintQuotePoll): PollTask[] {
+    const selected = this.isTaskActive(first) ? [first] : [];
+    if (!mintQuotePoll || first.kind === 'proof_state') return selected;
+    const { limit } = mintQuotePoll;
+    if (limit === 1 && selected.length) return selected;
 
-    const selected: PollTask[] = [first];
-    const selectedQuoteIds = new Set([first.filter]);
+    const selectedQuoteIds = new Set(selected.length ? [first.filter] : []);
     const remaining: PollTask[] = [];
     for (const candidate of this.queue) {
       if (!this.isTaskActive(candidate)) continue;
@@ -318,49 +314,39 @@ export class MintPoller {
     }
   }
 
-  private async performOpportunity(opportunity: PollTask[]): Promise<void> {
+  private async performOpportunity(
+    opportunity: PollTask[],
+    mintQuotePoll?: MintQuotePoll,
+  ): Promise<void> {
     const first = opportunity[0]!;
     if (first.kind === 'proof_state') {
       await this.pollProofBatch();
       return;
     }
 
-    const method = mintQuoteMethodForKind(first.kind);
-    if (method && this.mintQuotePolling) {
+    if (mintQuotePoll) {
       const quoteTasks = opportunity.filter(
         (task): task is QuotePollTask => task.kind !== 'proof_state',
       );
       const quoteIds = Array.from(new Set(quoteTasks.map((task) => task.filter)));
-      const result = await this.mintQuotePolling.checkMintQuotesForPolling(
-        method,
-        quoteIds.map((quoteId) => ({ mintUrl: this.mintUrl, quoteId })),
-      );
+      const result = await mintQuotePoll.poll(quoteIds);
       if (this.closed) return;
 
       const outcomesByQuoteId = new Map(
-        result.outcomes.map((outcome) => [outcome.identity.quoteId, outcome]),
+        result.outcomes.map((outcome) => [outcome.quoteId, outcome]),
       );
       for (const task of quoteTasks) {
         if (!this.isTaskActive(task)) continue;
         const outcome = outcomesByQuoteId.get(task.filter);
-        if (outcome?.status !== 'updated' || outcome.quote.method !== method) continue;
-        const payload = mintQuoteToMethodSnapshot(outcome.quote);
-        this.callbacks.onObservation(task.subId, payload, { persistedQuote: outcome.quote });
+        if (outcome?.status === 'updated') {
+          this.callbacks.onObservation(task.subId, outcome.snapshot);
+        }
       }
       return;
     }
 
     let payload: unknown;
     switch (first.kind) {
-      case 'bolt11_mint_quote':
-        payload = await this.mintAdapter.checkMintQuote(this.mintUrl, 'bolt11', first.filter);
-        break;
-      case 'onchain_mint_quote':
-        payload = await this.mintAdapter.checkMintQuote(this.mintUrl, 'onchain', first.filter);
-        break;
-      case 'bolt12_mint_quote':
-        payload = await this.mintAdapter.checkMintQuote(this.mintUrl, 'bolt12', first.filter);
-        break;
       case 'bolt11_melt_quote':
         payload = await this.mintAdapter.checkMeltQuote(this.mintUrl, first.filter);
         break;
@@ -371,8 +357,9 @@ export class MintPoller {
         payload = await this.mintAdapter.checkMeltQuoteOnchain(this.mintUrl, first.filter);
         break;
       default: {
-        const exhaustive: never = first;
-        throw new Error(`Unsupported polling task: ${String(exhaustive)}`);
+        // Only mint kinds may remain here, so adding a melt kind requires a case above.
+        const unmappedMintKind: `${string}_mint_quote` = first.kind;
+        throw new Error(`Unsupported polling task: ${unmappedMintKind}`);
       }
     }
     if (!this.isTaskActive(first)) return;

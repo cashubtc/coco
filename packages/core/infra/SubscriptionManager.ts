@@ -1,11 +1,10 @@
 import type { DefaultSupportedMintQuoteMethod } from '../api/QuoteApi.ts';
 import type { Logger } from '../logging/Logger.ts';
-import type { MintQuote } from '../models/MintQuote.ts';
 import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
-import type { MintQuotePollingOperation } from '../quotes/MintQuotePolling.ts';
 import { generateSubId, normalizeMintUrl } from '../utils.ts';
 import type { MintAdapter } from './MintAdapter.ts';
-import { MintPoller, type MintPollerObservationMeta } from './MintPoller.ts';
+import { MintPoller } from './MintPoller.ts';
+import { MintQuoteBatchPoller, type MintQuoteBatchCapabilities } from './MintQuoteBatchPoller.ts';
 import { normalizeMintQuoteNotification } from './MintQuoteNotification.ts';
 import { MintWsClient, type WebSocketFactory } from './MintWsClient.ts';
 import {
@@ -17,15 +16,8 @@ import {
 
 export type { UnsubscribeHandler };
 
-export interface SubscriptionDeliveryMeta {
-  source: 'ws' | 'poll';
-  /** Present when polling through QuoteLifecycle already persisted the canonical quote. */
-  persistedQuote?: MintQuote;
-}
-
 export type SubscriptionCallback<TPayload = unknown> = (
-  payload: TPayload,
-  meta?: SubscriptionDeliveryMeta,
+  payload: TPayload extends MintMethodQuoteSnapshot ? Readonly<TPayload> : TPayload,
 ) => void | Promise<void>;
 
 export interface SubscriptionHandle {
@@ -53,7 +45,7 @@ export interface SubscriptionManagerOptions {
 export interface SubscriptionManagerDeps {
   mintAdapter: MintAdapter;
   wsFactory?: WebSocketFactory;
-  mintQuotePolling?: MintQuotePollingOperation;
+  mintQuoteBatchCapabilities?: MintQuoteBatchCapabilities;
   logger?: Logger;
   options?: SubscriptionManagerOptions;
 }
@@ -106,7 +98,7 @@ class MintSubscriptionChannel {
     private readonly deps: {
       mintAdapter: MintAdapter;
       wsFactory?: WebSocketFactory;
-      mintQuotePolling?: MintQuotePollingOperation;
+      mintQuoteBatchPoller: MintQuoteBatchPoller;
       options: Required<SubscriptionManagerOptions>;
       logger?: Logger;
       onEmptyIdle: () => void;
@@ -116,8 +108,8 @@ class MintSubscriptionChannel {
       mintUrl,
       deps.mintAdapter,
       {
-        onObservation: (subId, payload, meta) => {
-          this.handleObservation(subId, payload, 'poll', meta);
+        onObservation: (subId, payload) => {
+          this.handleObservation(subId, payload, 'poll');
         },
         onIdle: () => {
           if (this.subscriptions.size === 0) deps.onEmptyIdle();
@@ -125,7 +117,7 @@ class MintSubscriptionChannel {
       },
       { intervalMs: deps.options.fastPollingIntervalMs },
       deps.logger,
-      deps.mintQuotePolling,
+      deps.mintQuoteBatchPoller,
     );
 
     if (deps.wsFactory) {
@@ -206,12 +198,7 @@ class MintSubscriptionChannel {
     }
   }
 
-  private handleObservation(
-    subId: string,
-    payload: unknown,
-    source: 'ws' | 'poll',
-    pollMeta?: MintPollerObservationMeta,
-  ): void {
+  private handleObservation(subId: string, payload: unknown, source: 'ws' | 'poll'): void {
     const active = this.subscriptions.get(subId);
     if (!active) return;
 
@@ -223,7 +210,8 @@ class MintSubscriptionChannel {
           ? (payload as MintMethodQuoteSnapshot<DefaultSupportedMintQuoteMethod>)
           : normalizeMintQuoteNotification(mintMethod, payload);
       if (!quote || quote.method !== mintMethod || !active.filters.has(quote.quote)) return;
-      deliveredPayload = quote;
+      // Callbacks share this snapshot, including watchers that finish validation asynchronously.
+      deliveredPayload = Object.freeze(quote);
     } else if (payload && typeof payload === 'object') {
       const key =
         active.kind === 'proof_state'
@@ -232,15 +220,10 @@ class MintSubscriptionChannel {
       if (typeof key === 'string' && key && !active.filters.has(key)) return;
     }
 
-    const meta: SubscriptionDeliveryMeta = {
-      source,
-      ...(pollMeta?.persistedQuote ? { persistedQuote: pollMeta.persistedQuote } : {}),
-    };
-
     for (const reg of [...active.registrations]) {
       if (!reg.cb) continue;
       try {
-        Promise.resolve(reg.cb(deliveredPayload, meta)).catch((err) => {
+        Promise.resolve(reg.cb(deliveredPayload)).catch((err) => {
           this.deps.logger?.error('Subscription callback error', {
             mintUrl: this.mintUrl,
             subId,
@@ -262,7 +245,7 @@ export class SubscriptionManager {
   private readonly channels = new Map<string, MintSubscriptionChannel>();
   private readonly mintAdapter: MintAdapter;
   private readonly wsFactory?: WebSocketFactory;
-  private readonly mintQuotePolling?: MintQuotePollingOperation;
+  private readonly mintQuoteBatchPoller: MintQuoteBatchPoller;
   private readonly logger?: Logger;
   private readonly options: Required<SubscriptionManagerOptions>;
   private repair?: Promise<void>;
@@ -272,7 +255,11 @@ export class SubscriptionManager {
   constructor(deps: SubscriptionManagerDeps) {
     this.mintAdapter = deps.mintAdapter;
     this.wsFactory = deps.wsFactory;
-    this.mintQuotePolling = deps.mintQuotePolling;
+    this.mintQuoteBatchPoller = new MintQuoteBatchPoller(
+      deps.mintAdapter,
+      deps.mintQuoteBatchCapabilities,
+      deps.logger,
+    );
     this.logger = deps.logger;
     this.options = {
       slowPollingIntervalMs: deps.options?.slowPollingIntervalMs ?? 20000,
@@ -280,7 +267,12 @@ export class SubscriptionManager {
     };
   }
 
-  /** Mint quote callbacks receive normalized accounting over both WebSocket and polling. */
+  /** Allow NUT-29 polling again after a committed metadata refresh for this mint. */
+  clearMintQuoteBatchUnavailable(mintUrl: string): void {
+    this.mintQuoteBatchPoller.clearBatchUnavailable(mintUrl);
+  }
+
+  /** Mint quote callbacks receive frozen, normalized snapshots over WebSocket and polling. */
   async subscribe<TPayload = unknown, K extends SubscriptionKind = SubscriptionKind>(
     mintUrl: string,
     kind: K,
@@ -329,6 +321,7 @@ export class SubscriptionManager {
 
   /**
    * Subscribe to a batch of filters that can retire individually via `removeFilter()`.
+   * Mint quote callbacks receive the same frozen snapshots as `subscribe()`.
    * Single-filter batches reuse standard shared subscriptions; multi-filter batches are
    * exclusive so shrinking them never disturbs sibling callers.
    */
@@ -475,7 +468,7 @@ export class SubscriptionManager {
     const created = new MintSubscriptionChannel(mintUrl, {
       mintAdapter: this.mintAdapter,
       wsFactory: this.wsFactory,
-      mintQuotePolling: this.mintQuotePolling,
+      mintQuoteBatchPoller: this.mintQuoteBatchPoller,
       options: this.options,
       logger: this.logger,
       onEmptyIdle: () => {

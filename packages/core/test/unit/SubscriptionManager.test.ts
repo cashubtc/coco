@@ -1,11 +1,34 @@
 import { Amount, JSONInt } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { EventBus } from '../../events/EventBus.ts';
+import type { CoreEvents } from '../../events/types.ts';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
 import type { WebSocketEvent, WebSocketLike } from '../../infra/MintWsClient.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import { NullLogger, type Logger } from '../../logging/index.ts';
+import type { MintMethodQuoteSnapshot } from '../../operations/mint/MintMethodHandler.ts';
+import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
+import { testMintInfo } from '../fixtures/MintMetadata.ts';
+import { createMintServiceForMetadata } from '../fixtures/MintMetadataRefresh.ts';
+import { cashuNormalizedBolt11Fixture } from '../normalizedMintQuoteFixtures.ts';
 import { waitFor } from '../waitFor.ts';
+
+function assertMintQuoteSnapshotsAreReadonly(manager: SubscriptionManager): void {
+  void manager.subscribe('https://mint.test', 'bolt11_mint_quote', ['a'], (quote) => {
+    // @ts-expect-error All subscribers share a frozen quote.
+    quote.amount_issued = quote.amount_paid;
+  });
+  void manager.subscribeBatch<MintMethodQuoteSnapshot<'bolt12'>>(
+    'https://mint.test',
+    'bolt12_mint_quote',
+    ['a', 'b'],
+    (quote) => {
+      // @ts-expect-error Explicit snapshot types have the same read-only contract.
+      quote.request = '[redacted]';
+    },
+  );
+}
 
 class ControlledSocket implements WebSocketLike {
   readonly sent: WsRequest[] = [];
@@ -223,20 +246,86 @@ describe('SubscriptionManager', () => {
       }),
     );
 
-    const received: unknown[] = [];
+    const received = mock((_payload: unknown) => {});
     const { unsubscribe } = await manager.subscribe(
       mintUrl,
       'bolt11_mint_quote',
       ['quote1'],
-      (payload) => {
-        received.push(payload);
-      },
+      received,
     );
 
-    await waitFor(() => received.length === 1);
-    expect(received[0]).toBe(normalized);
+    await waitFor(() => received.mock.calls.length === 1);
+    expect(received.mock.calls).toEqual([[normalized]]);
     expect(checkMintQuote).toHaveBeenCalledTimes(1);
     await unsubscribe();
+  });
+
+  it('keeps a NUT-29 downgrade across channels until a metadata refresh commits', async () => {
+    const snapshot = (quote: string) =>
+      cashuNormalizedBolt11Fixture({
+        quote,
+        request: `lnbc1${quote}`,
+        amount: Amount.from(10),
+        unit: 'sat',
+        expiry: null,
+        state: 'PAID',
+      });
+    const batch = mock(async (_url: string, _method: string, ids: string[]) =>
+      ids.map(snapshot),
+    ).mockResolvedValueOnce([snapshot('a')]);
+    const single = mock(async (_url: string, _method: string, id: string) => snapshot(id));
+    const events = new EventBus<CoreEvents>();
+    const metadata = {
+      mintUrl,
+      mintInfo: {
+        ...testMintInfo,
+        nuts: { ...testMintInfo.nuts, '29': { methods: ['bolt11'], max_batch_size: 2 } },
+      },
+      keysets: [],
+      observedAt: 20,
+    };
+    const fetchMintMetadata = mock(async () => metadata);
+    const service = createMintServiceForMetadata(
+      new MemoryRepositories(),
+      { fetchMintMetadata },
+      events,
+    );
+    const manager = track(
+      new SubscriptionManager({
+        mintAdapter: Object.assign(createMockMintAdapter(), {
+          checkMintQuoteBatch: batch,
+          checkMintQuote: single,
+        }),
+        mintQuoteBatchCapabilities: service,
+      }),
+    );
+    events.on('mint:metadata-refreshed', ({ mintUrl }) =>
+      manager.clearMintQuoteBatchUnavailable(mintUrl),
+    );
+    const ids = ['a', 'b'];
+    const received = mock((_payload: unknown) => {});
+    const subscribe = () => manager.subscribe(mintUrl, 'bolt11_mint_quote', ids, received);
+    await subscribe();
+    // The incomplete batch delivers its valid observation and disables future batches.
+    await waitFor(() => received.mock.calls.length === 1);
+    expect(received.mock.calls).toEqual([[snapshot('a')]]);
+    manager.closeMint(mintUrl);
+    // Neither an older observation nor an unforced timestamp tie clears the downgrade.
+    fetchMintMetadata.mockResolvedValueOnce({ ...metadata, observedAt: 19 });
+    await service.refreshAndCommitIfStale(mintUrl);
+    await service.refreshAndCommitIfStale(mintUrl);
+    await subscribe();
+    await waitFor(() => received.mock.calls.length === 2);
+    expect(single).toHaveBeenCalledWith(mintUrl, 'bolt11', 'a');
+    manager.closeMint(mintUrl);
+
+    await service.updateMintData(mintUrl + '/');
+    await subscribe();
+    await waitFor(() => received.mock.calls.length === 4);
+    expect(batch.mock.calls).toEqual([
+      [mintUrl, 'bolt11', ids],
+      [mintUrl, 'bolt11', ids],
+    ]);
   });
 
   it('delivers melt polling updates including PAID change, fee_options, and DLEQ additions', async () => {

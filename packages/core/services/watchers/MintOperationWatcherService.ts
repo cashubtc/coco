@@ -1,10 +1,6 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type {
-  SubscriptionDeliveryMeta,
-  SubscriptionManager,
-  UnsubscribeHandler,
-} from '@core/infra/SubscriptionManager.ts';
+import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
 import type { MintService } from '../MintService';
 import type {
   MintMethod,
@@ -120,7 +116,6 @@ export class MintOperationWatcherService {
     });
   }
 
-  /** Exact recovery permission used by shared polling as well as watcher admission. */
   hasRecoveryInterest(quote: QuoteWatchIdentity): boolean {
     return this.running && this.interests.hasRecovery(quoteWatchKey(quote));
   }
@@ -400,7 +395,7 @@ export class MintOperationWatcherService {
         first.mintUrl,
         first.subscriptionKind,
         records.map((record) => record.quoteId),
-        async (payload, meta) => {
+        async (payload) => {
           const record = records.find(
             (candidate) =>
               this.current(candidate) &&
@@ -408,7 +403,7 @@ export class MintOperationWatcherService {
                 candidate.quoteId,
           );
           if (record) {
-            await this.own(this.handleSubscriptionPayload(record, payload, meta));
+            await this.own(this.handleSubscriptionPayload(record, payload));
           }
         },
       );
@@ -450,17 +445,14 @@ export class MintOperationWatcherService {
   private async handleSubscriptionPayload(
     record: QuoteWatchRecord,
     payload: MintMethodQuoteSnapshot,
-    meta?: SubscriptionDeliveryMeta,
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
-      const quote =
-        meta?.persistedQuote ??
-        (await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
-          record.mintUrl,
-          record.method,
-          payload,
-        ));
+      const quote = await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
+        record.mintUrl,
+        record.method,
+        payload,
+      );
       if (this.current(record) && assessMintQuoteClaimability(quote).status === 'complete') {
         this.interests.remove(quoteWatchKey(record), canonicalQuoteOwner);
         await this.stopWatching(toKey(record.mintUrl, record.method, record.quoteId));

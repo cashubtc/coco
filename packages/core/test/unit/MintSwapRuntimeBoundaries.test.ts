@@ -37,6 +37,7 @@ type Runtime = {
   meltOperationService: MeltOperationService;
   mintOperationService: MintOperationService;
   mintAdapter: MintAdapter;
+  mintService: MintService;
   quoteLifecycle: QuoteLifecycle;
   walletService: WalletService;
   mintSwapOperationService: MintSwapOperationService;
@@ -173,7 +174,7 @@ describe('Mint Swap real runtime boundaries', () => {
     ).mockImplementation(function (this: Runtime) {
       return new SubscriptionManager({
         mintAdapter: this.mintAdapter,
-        mintQuotePolling: this.quoteLifecycle,
+        mintQuoteBatchCapabilities: this.mintService,
         options: {
           fastPollingIntervalMs: selection.subscriptions?.fastPollingIntervalMs ?? 60_000,
         },
@@ -1127,12 +1128,25 @@ describe('Mint Swap real runtime boundaries', () => {
     expect(sourceRecovery.requests.map((r) => r.params)).toEqual([
       expect.objectContaining({ kind: 'bolt11_melt_quote', filters: ['source-quote'] }),
     ]);
-    await manager.mint.untrustMint(destinationMintUrl);
-    expect(destination!.closed).toBe(true);
-    expect(sourceRecovery.closed).toBe(false);
-    expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+    const issued = deferred();
+    manager.on('mint-quote:updated', ({ quote }) => {
+      if (quote.quoteId === 'destination-quote' && quote.amountIssued.equals(8)) issued.resolve();
+    });
+    env.destinationCheck.mockClear();
+    env.setDestinationState('ISSUED');
+    // Let the recovery socket open before the completed HTTP quote retires its watch.
+    const response = Promise.withResolvers<MintQuoteBolt11Response>();
+    env.destinationCheck.mockReturnValueOnce(response.promise);
+    try {
+      await manager.mint.untrustMint(destinationMintUrl);
+      expect(destination!.closed).toBe(true);
+      expect(sourceRecovery.closed).toBe(false);
+      expect(sockets.get(destinationMintUrl)).toHaveLength(2);
+      sockets.get(destinationMintUrl)![1]!.emit('open');
+    } finally {
+      response.resolve(env.destinationResponse());
+    }
     const destinationRecovery = sockets.get(destinationMintUrl)![1]!;
-    destinationRecovery.emit('open');
     expect(destinationRecovery.requests.map((r) => r.params)).toEqual([
       expect.objectContaining({ kind: 'bolt11_mint_quote', filters: ['destination-quote'] }),
     ]);
@@ -1149,25 +1163,16 @@ describe('Mint Swap real runtime boundaries', () => {
         quote: env.destinationResponse('unrelated'),
       }),
     ).rejects.toThrow('not trusted');
-    env.setDestinationState('PAID');
-    const { quoteLifecycle } = manager as unknown as Runtime;
-    const observed = await quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-      { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
-      { mintUrl: destinationMintUrl, quoteId: 'unrelated' },
+    await within(issued.promise);
+    expect(env.destinationCheck.mock.calls).toEqual([
+      [destinationMintUrl, 'bolt11', 'destination-quote'],
     ]);
     expect(
-      observed.outcomes.find((value) => value.identity.quoteId === 'destination-quote')?.status,
-    ).toBe('updated');
-    expect(observed.outcomes.find((value) => value.identity.quoteId === 'unrelated')?.status).toBe(
-      'failed',
-    );
+      await manager.quotes.mint.get({ mintUrl: destinationMintUrl, quoteId: 'unrelated' }),
+    ).toMatchObject({ state: 'UNPAID' });
     expect(await manager.mint.isTrustedMint(destinationMintUrl)).toBe(false);
     await manager.dispose();
-    await expect(
-      quoteLifecycle.checkMintQuotesForPolling('bolt11', [
-        { mintUrl: destinationMintUrl, quoteId: 'destination-quote' },
-      ]),
-    ).rejects.toThrow('not trusted');
+    expect(destinationRecovery.closed).toBe(true);
   });
 
   it('advances from watcher-committed destination accounting without another parent quote check', async () => {
