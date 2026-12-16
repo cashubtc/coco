@@ -119,6 +119,7 @@ describe('nightly release preparation with the installed Changesets CLI', () => 
       'indexeddb',
       'sqlite3',
       'sqlite-bun',
+      'postgres',
       'expo-sqlite',
       'adapter-tests',
     ];

@@ -1,0 +1,41 @@
+{
+  "name": "@cashu/coco-postgres",
+  "version": "2.0.1",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cashubtc/coco",
+    "directory": "packages/postgres"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "devDependencies": {
+    "@cashu/coco-adapter-tests": "2.0.1",
+    "@types/node": "^25.0.9",
+    "pg": "^8.16.0",
+    "@types/pg": "^8.15.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {},
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "@cashu/cashu-ts": "5.0.0-rc.13",
+    "@cashu/coco-core": "2.0.1",
+    "typescript": "^5"
+  },
+  "sideEffects": false
+}
