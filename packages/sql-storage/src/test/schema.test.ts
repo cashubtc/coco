@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { initializeCoco } from '@cashu/coco-core';
+import { initializeCoco, MintUrlMigrationConflictError } from '@cashu/coco-core';
 import { SqlStorageRepositories } from '../repositories.ts';
 import {
   ensureSchemaUpTo,
@@ -61,6 +61,7 @@ const EXPECTED_MIGRATION_IDS = [
   '044_receive_operation_revision',
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
+  '047_canonicalize_mint_urls',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1535,4 +1536,266 @@ describe('Receive revision migration', () => {
       }
     });
   }
+});
+
+describe('047_canonicalize_mint_urls migration', () => {
+  itWithDatabase(
+    'wires all tables, SQL field mappings, PK merges, and JSON rewrites through planMintUrlMigration',
+    async (db) => {
+      await ensureSchemaUpTo(db, '047_canonicalize_mint_urls');
+
+      const rawMint = 'https://MINT.EXAMPLE.COM:443///';
+      const canonicalMint = 'https://mint.example.com';
+      const rawInterior = 'https://mint.other.com//v1///';
+      const canonicalInterior = 'https://mint.other.com//v1';
+
+      // Colliding mints (exercises SQL trusted 0/1 mapping + PK delete/insert)
+      await db.run(
+        `INSERT INTO coco_cashu_mints (mintUrl, name, mintInfo, createdAt, updatedAt, trusted)
+         VALUES (?, 'Old', '{}', 100, 200, 1), (?, 'Fresh', '{}', 150, 500, 0)`,
+        [canonicalMint, rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_keysets (mintUrl, id, keypairs, active, feePpk, updatedAt, unit, finalExpiry)
+         VALUES (?, 'ks1', '{"1":"02aa"}', 1, 0, 200, 'sat', NULL)`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_counters (mintUrl, keysetId, counter)
+         VALUES (?, 'ks1', 5), (?, 'ks1', 12)`,
+        [canonicalMint, rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_auth_sessions (mintUrl, accessToken, refreshToken, expiresAt, scope, batPoolJson)
+         VALUES (?, 'tok', 'ref', 500, 'mint', NULL)`,
+        [rawMint],
+      );
+      // Exercises SQL witnessJson mapping + PK delete/insert merge
+      await db.run(
+        `INSERT INTO coco_cashu_proofs (mintUrl, id, unit, amount, secret, C, witnessJson, state, createdAt)
+         VALUES (?, 'ks1', 'sat', '8', 'sec-1', '02c1', '{"signatures":["s"]}', 'ready', 100),
+                (?, 'ks1', 'sat', '8', 'sec-1', '02c1', NULL, 'spent', 120)`,
+        [rawMint, canonicalMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_mint_quotes (mintUrl, quote, state, request, amount, unit, expiry, pubkey)
+         VALUES (?, 'lq-1', 'UNPAID', 'lnbc1', '10', 'sat', 999, NULL)`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_canonical_mint_quotes (
+           mintUrl, method, quoteId, state, request, amount, unit, expiry, pubkey,
+           quoteDataJson, amountPaid, amountIssued, reusable, createdAt, updatedAt
+         ) VALUES (?, 'bolt11', 'mq-1', 'PAID', 'lnbc2', '20', 'sat', 999, NULL, '{}', '20', '0', 0, 100, 200)`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_melt_quotes (
+           mintUrl, method, quoteId, state, request, amount, unit, expiry, fee_reserve,
+           fee_options_json, changeJson, createdAt, updatedAt
+         ) VALUES (?, 'bolt11', 'mlq-1', 'UNPAID', 'lnbc3', '15', 'sat', 999, '1', '[{"fee_index":0}]', '[]', 100, 200)`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_send_operations (
+           id, mintUrl, amount, unit, state, createdAt, updatedAt, method, methodDataJson, tokenJson
+         ) VALUES ('send-1', ?, '8', 'sat', 'pending', 100, 200, 'default', '{}', ?)`,
+        [rawMint, JSON.stringify({ mint: rawMint, proofs: [], unit: 'sat' })],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_receive_operations (
+           id, mintUrl, amount, state, createdAt, updatedAt, inputProofsJson, unit
+         ) VALUES ('recv-1', ?, '8', 'init', 100, 200, '[]', 'sat')`,
+        [rawInterior],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_melt_operations (
+           id, mintUrl, state, createdAt, updatedAt, method, methodDataJson, quoteId, unit
+         ) VALUES ('melt-1', ?, 'init', 100, 200, 'bolt11', '{}', 'mlq-1', 'sat')`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_mint_operations (
+           id, mintUrl, quoteId, state, createdAt, updatedAt, method, methodDataJson
+         ) VALUES ('mint-op-1', ?, 'mq-1', 'pending', 100, 200, 'bolt11', '{}')`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_batch_mint_operations (
+           id, mintUrl, method, unit, state, createdAt, updatedAt, outputDataJson
+         ) VALUES ('batch-1', ?, 'bolt11', 'sat', 'executing', 100, 200, '{}')`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_batch_mint_members (
+           operationId, ordinal, mintUrl, quoteId, amount, request
+         ) VALUES ('batch-1', 0, ?, 'mq-1', '20', 'lnbc2')`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_mint_swap_operations (
+           id, state, revision, createdAt, updatedAt,
+           sourceQuoteMintUrl, sourceQuoteMethod, sourceQuoteId,
+           destinationQuoteMintUrl, destinationQuoteMethod, destinationQuoteId,
+           sourceOperationId, destinationOperationId, recordJson
+         ) VALUES (
+           'swap-1', 'preparing', 0, 100, 200,
+           ?, 'bolt11', 'mlq-1',
+           ?, 'bolt11', 'mq-dest',
+           'melt-1', 'mint-op-2', ?
+         )`,
+        [
+          rawMint,
+          rawInterior,
+          JSON.stringify({
+            id: 'swap-1',
+            sourceMintUrl: rawMint,
+            destinationMintUrl: rawInterior,
+            sourceQuote: { mintUrl: rawMint, method: 'bolt11', quoteId: 'mlq-1' },
+            destinationQuote: { mintUrl: rawInterior, method: 'bolt11', quoteId: 'mq-dest' },
+          }),
+        ],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_payment_request_receive_operations (
+           id, encodedRequest, state, transport, amount, unit, mintsJson, singleUse, createdAt, updatedAt
+         ) VALUES ('pr-1', 'creqA...', 'active', 'inband', '10', 'sat', ?, 1, 100, 200)`,
+        [JSON.stringify([rawMint, `${canonicalMint}/`, rawInterior])],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_payment_request_receive_attempts (
+           id, requestOperationId, transport, payloadHash, mintUrl, unit, grossAmount, state, createdAt, updatedAt
+         ) VALUES ('att-1', 'pr-1', 'inband', 'hash-1', ?, 'sat', '10', 'received', 100, 200)`,
+        [rawMint],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_history (mintUrl, type, unit, amount, createdAt, state, tokenJson, operationId)
+         VALUES (?, 'send', 'sat', '8', 1000, 'pending', ?, 'send-1'),
+                (?, 'send', 'sat', '8', 1000, 'pending', ?, 'send-1')`,
+        [
+          canonicalMint,
+          JSON.stringify({ mint: canonicalMint, proofs: [], unit: 'sat' }),
+          rawMint,
+          JSON.stringify({ mint: rawMint, proofs: [], unit: 'sat' }),
+        ],
+      );
+
+      await ensureSchemaUpTo(db);
+
+      expect(await db.all('SELECT mintUrl, trusted, updatedAt FROM coco_cashu_mints')).toEqual([
+        { mintUrl: canonicalMint, trusted: 0, updatedAt: 0 },
+      ]);
+      expect(await db.all('SELECT mintUrl, counter FROM coco_cashu_counters')).toEqual([
+        { mintUrl: canonicalMint, counter: 12 },
+      ]);
+      expect(await db.all('SELECT mintUrl, state, witnessJson FROM coco_cashu_proofs')).toEqual([
+        { mintUrl: canonicalMint, state: 'spent', witnessJson: '{"signatures":["s"]}' },
+      ]);
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_keysets')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_auth_sessions')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_mint_quotes')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_canonical_mint_quotes')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(
+        await db.get('SELECT mintUrl, fee_options_json, changeJson FROM coco_cashu_melt_quotes'),
+      ).toEqual({
+        mintUrl: canonicalMint,
+        fee_options_json: '[{"fee_index":0}]',
+        changeJson: '[]',
+      });
+
+      const sendOp = await db.get<{ mintUrl: string; tokenJson: string }>(
+        'SELECT mintUrl, tokenJson FROM coco_cashu_send_operations WHERE id = ?',
+        ['send-1'],
+      );
+      expect(sendOp?.mintUrl).toBe(canonicalMint);
+      expect(JSON.parse(sendOp!.tokenJson).mint).toBe(canonicalMint);
+
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_receive_operations')).toEqual({
+        mintUrl: canonicalInterior,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_melt_operations')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_mint_operations')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_batch_mint_operations')).toEqual({
+        mintUrl: canonicalMint,
+      });
+      expect(await db.get('SELECT mintUrl FROM coco_cashu_batch_mint_members')).toEqual({
+        mintUrl: canonicalMint,
+      });
+
+      const swap = await db.get<{
+        sourceQuoteMintUrl: string;
+        destinationQuoteMintUrl: string;
+        recordJson: string;
+      }>(
+        'SELECT sourceQuoteMintUrl, destinationQuoteMintUrl, recordJson FROM coco_cashu_mint_swap_operations WHERE id = ?',
+        ['swap-1'],
+      );
+      expect(swap?.sourceQuoteMintUrl).toBe(canonicalMint);
+      expect(swap?.destinationQuoteMintUrl).toBe(canonicalInterior);
+      expect(JSON.parse(swap!.recordJson)).toMatchObject({
+        sourceMintUrl: canonicalMint,
+        destinationMintUrl: canonicalInterior,
+      });
+
+      const prOp = await db.get<{ mintsJson: string }>(
+        'SELECT mintsJson FROM coco_cashu_payment_request_receive_operations WHERE id = ?',
+        ['pr-1'],
+      );
+      expect(JSON.parse(prOp!.mintsJson)).toEqual([canonicalMint, canonicalInterior]);
+      expect(
+        await db.get('SELECT mintUrl FROM coco_cashu_payment_request_receive_attempts'),
+      ).toEqual({ mintUrl: canonicalMint });
+      expect(await db.all('SELECT mintUrl, operationId FROM coco_cashu_history')).toEqual([
+        { mintUrl: canonicalMint, operationId: 'send-1' },
+      ]);
+    },
+  );
+
+  itWithDatabase(
+    'rolls back atomically and leaves 047 unrecorded when planMintUrlMigration throws a conflict',
+    async (db) => {
+      await ensureSchemaUpTo(db, '047_canonicalize_mint_urls');
+
+      const canonical = 'https://mint.example.com';
+      const variant = 'https://mint.example.com///';
+
+      await db.run(
+        `INSERT INTO coco_cashu_mints (mintUrl, name, mintInfo, createdAt, updatedAt, trusted)
+         VALUES (?, 'A', '{}', 100, 200, 1), (?, 'B', '{}', 100, 300, 1)`,
+        [canonical, variant],
+      );
+      await db.run(
+        `INSERT INTO coco_cashu_proofs (mintUrl, id, unit, amount, secret, C, state, createdAt)
+         VALUES (?, 'ks1', 'sat', '32', 'secret-1', '02c', 'inflight', 100),
+                (?, 'ks1', 'sat', '32', 'secret-1', '02c', 'ready', 100)`,
+        [canonical, variant],
+      );
+
+      let caught: unknown;
+      try {
+        await ensureSchemaUpTo(db);
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(MintUrlMigrationConflictError);
+      const mintUrls = (
+        await db.all<{ mintUrl: string }>('SELECT mintUrl FROM coco_cashu_mints ORDER BY mintUrl')
+      ).map((r) => r.mintUrl);
+      expect(mintUrls).toEqual([canonical, variant]);
+      expect(await getMigrationIds(db)).not.toContain('047_canonicalize_mint_urls');
+    },
+  );
 });

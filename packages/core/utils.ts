@@ -455,7 +455,7 @@ export function buildYHexMapsForSecrets(secrets: string[]): {
 
 /**
  * Normalize a mint URL to prevent duplicates from variations like:
- * - Trailing slashes: https://mint.com/ -> https://mint.com
+ * - Trailing slashes (including repeated trailing slashes): https://mint.com/// -> https://mint.com
  * - Case differences in hostname: https://MINT.com -> https://mint.com
  * - Default ports: https://mint.com:443 -> https://mint.com
  * - Redundant path segments: https://mint.com/./path -> https://mint.com/path
@@ -472,18 +472,10 @@ export function normalizeMintUrl(mintUrl: string): string {
     url.port = '';
   }
 
-  // Build normalized URL without trailing slash
-  let normalized = `${url.protocol}//${url.host}${url.pathname}`;
-
-  // Remove trailing slash (but keep root path as just the origin)
-  if (normalized.endsWith('/') && url.pathname !== '/') {
-    normalized = normalized.slice(0, -1);
-  } else if (url.pathname === '/') {
-    // For root path, remove the trailing slash entirely
-    normalized = `${url.protocol}//${url.host}`;
-  }
-
-  return normalized;
+  // Strip all trailing slashes so repeated trailing slashes normalize idempotently
+  // while preserving interior path slashes.
+  const pathname = url.pathname.replace(/\/+$/, '');
+  return `${url.protocol}//${url.host}${pathname}`;
 }
 
 export function isValidToken(token: Token): void {
