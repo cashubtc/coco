@@ -91,6 +91,12 @@ export interface PaymentRequestReceiveClaimResult {
   receiveOperation?: ReceiveOperation;
 }
 
+interface IncomingPayload {
+  payload: ParsedPaymentRequestPayload;
+  payloadHash: string;
+  legacyPayloadHash?: string;
+}
+
 export class PaymentRequestReceiveService {
   private readonly lock = new OperationIdLock();
 
@@ -274,9 +280,22 @@ export class PaymentRequestReceiveService {
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
     const operation = await this.requireOperation(operationOrId);
-    const releaseLock = await this.lock.acquire(operation.id);
+    const { payload, rawMint } = this.parsePayload(payloadInput);
+    return this.claimIncomingPayload(
+      operation.id,
+      this.hashIncomingPayload(payload, rawMint),
+      source,
+    );
+  }
+
+  private async claimIncomingPayload(
+    operationId: string,
+    incoming: IncomingPayload,
+    source?: PaymentRequestReceiveSource,
+  ): Promise<PaymentRequestReceiveClaimResult> {
+    const releaseLock = await this.lock.acquire(operationId);
     try {
-      return await this.claimPayloadLocked(operation.id, payloadInput, source);
+      return await this.claimPayloadLocked(operationId, incoming, source);
     } finally {
       releaseLock();
     }
@@ -286,55 +305,45 @@ export class PaymentRequestReceiveService {
     payloadInput: PaymentRequestPayload | string,
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
-    const payload = this.parsePayload(payloadInput);
-    if (!payload.id) {
+    const { payload, rawMint } = this.parsePayload(payloadInput);
+    const requestId = payload.id;
+    if (!requestId) {
       throw new PaymentRequestError('Payment request payload id is required for ingestion');
     }
 
-    const payloadHash = this.hashPayload(payload);
-    if (source?.transportMessageId) {
-      const existingByMessage = await this.attemptRepository.getByTransportMessageId(
-        source.transportMessageId,
-      );
-      if (existingByMessage) {
-        if (existingByMessage.payloadHash !== payloadHash) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to a different payload`,
-          );
-        }
-        return this.resultForStoredAttempt(existingByMessage);
-      }
+    const incoming = this.hashIncomingPayload(payload, rawMint);
+    const existingByMessage = await this.findMessageAttempt(incoming, source?.transportMessageId);
+    if (existingByMessage) {
+      return this.resultForStoredAttempt(existingByMessage);
     }
 
-    const existingByRequestPayload = await this.attemptRepository.getByRequestIdAndPayloadHash(
-      payload.id,
-      payloadHash,
+    const existingByRequestPayload = await this.findPayloadAttempt(incoming, (hash) =>
+      this.attemptRepository.getByRequestIdAndPayloadHash(requestId, hash),
     );
     if (existingByRequestPayload?.state === 'finalized') {
       return this.resultForStoredAttempt(existingByRequestPayload);
     }
 
-    const candidates = await this.operationRepository.getActiveByRequestId(payload.id);
+    const candidates = await this.operationRepository.getActiveByRequestId(requestId);
     if (candidates.length === 0) {
       if (existingByRequestPayload) {
         return this.resultForStoredAttempt(existingByRequestPayload);
       }
-      throw new PaymentRequestError(`No active payment request found for id ${payload.id}`);
+      throw new PaymentRequestError(`No active payment request found for id ${requestId}`);
     }
     if (candidates.length > 1) {
-      throw new PaymentRequestError(`Multiple active payment requests found for id ${payload.id}`);
+      throw new PaymentRequestError(`Multiple active payment requests found for id ${requestId}`);
     }
 
     const operation = candidates[0]!;
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
+    const existingByPayload = await this.findPayloadAttempt(incoming, (hash) =>
+      this.attemptRepository.getByPayloadHash(operation.id, hash),
     );
     if (existingByPayload) {
       return this.resultForAttempt(operation, existingByPayload);
     }
 
-    return this.claimPayload(operation, payload, source);
+    return this.claimIncomingPayload(operation.id, incoming, source);
   }
 
   async recoverPendingAttempts(): Promise<void> {
@@ -575,9 +584,14 @@ export class PaymentRequestReceiveService {
         : attempt;
 
     try {
-      const payload = this.parsePayload(storedPayload);
-      const payloadHash = this.hashPayload(payload);
-      if (payloadHash !== currentAttempt.payloadHash) {
+      const { payload } = this.parsePayload(storedPayload);
+      // The persisted mint was already normalized once when the attempt was hashed.
+      const matches =
+        this.hashPayload(payload) === currentAttempt.payloadHash ||
+        (storedPayload.mint !== payload.mint &&
+          this.hashPayload({ ...payload, mint: storedPayload.mint }) ===
+            currentAttempt.payloadHash);
+      if (!matches) {
         await this.rejectAttempt(currentAttempt, 'Stored payment request payload hash mismatch');
         return;
       }
@@ -669,37 +683,62 @@ export class PaymentRequestReceiveService {
     }
   }
 
+  private async findMessageAttempt(
+    incoming: IncomingPayload,
+    messageId?: string,
+    operationId?: string,
+  ): Promise<PaymentRequestReceiveAttempt | null> {
+    if (!messageId) return null;
+    const attempt = await this.attemptRepository.getByTransportMessageId(messageId);
+    if (!attempt) return null;
+    if (operationId !== undefined && attempt.requestOperationId !== operationId) {
+      throw new PaymentRequestError(
+        `Transport message ${messageId} belongs to another payment request receive operation`,
+      );
+    }
+
+    const { payload, payloadHash, legacyPayloadHash } = incoming;
+    // A redelivery can keep the message ID but correct a formerly doubled trailing slash.
+    if (
+      attempt.payloadHash !== payloadHash &&
+      attempt.payloadHash !== legacyPayloadHash &&
+      attempt.payloadHash !== this.hashPayload({ ...payload, mint: `${payload.mint}/` })
+    ) {
+      throw new PaymentRequestError(
+        `Transport message ${messageId} belongs to a different payload`,
+      );
+    }
+    return attempt;
+  }
+
+  private async findPayloadAttempt(
+    { payloadHash, legacyPayloadHash }: IncomingPayload,
+    lookup: (hash: string) => Promise<PaymentRequestReceiveAttempt | null>,
+  ): Promise<PaymentRequestReceiveAttempt | null> {
+    const attempt = await lookup(payloadHash);
+    return attempt === null && legacyPayloadHash !== undefined
+      ? lookup(legacyPayloadHash)
+      : attempt;
+  }
+
   private async claimPayloadLocked(
     operationId: string,
-    payloadInput: PaymentRequestPayload | string,
+    incoming: IncomingPayload,
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
     const operation = await this.requireOperation(operationId);
-    const payload = this.parsePayload(payloadInput);
-    const payloadHash = this.hashPayload(payload);
-    if (source?.transportMessageId) {
-      const existingByMessage = await this.attemptRepository.getByTransportMessageId(
-        source.transportMessageId,
-      );
-      if (existingByMessage) {
-        if (existingByMessage.requestOperationId !== operation.id) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to another ` +
-              'payment request receive operation',
-          );
-        }
-        if (existingByMessage.payloadHash !== payloadHash) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to a different payload`,
-          );
-        }
-        return this.resultForAttempt(operation, existingByMessage);
-      }
+    const { payload, payloadHash } = incoming;
+    const existingByMessage = await this.findMessageAttempt(
+      incoming,
+      source?.transportMessageId,
+      operation.id,
+    );
+    if (existingByMessage) {
+      return this.resultForAttempt(operation, existingByMessage);
     }
 
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
+    const existingByPayload = await this.findPayloadAttempt(incoming, (hash) =>
+      this.attemptRepository.getByPayloadHash(operation.id, hash),
     );
     if (existingByPayload) {
       return this.resultForAttempt(operation, existingByPayload);
@@ -907,7 +946,38 @@ export class PaymentRequestReceiveService {
     }
   }
 
-  private parsePayload(payloadInput: PaymentRequestPayload | string): ParsedPaymentRequestPayload {
+  // Older payload hashes used the URL after stripping only one trailing slash, including at root.
+  private legacyNormalizeMintUrl(mintUrl: string): string {
+    const url = new URL(mintUrl);
+    if (
+      (url.protocol === 'https:' && url.port === '443') ||
+      (url.protocol === 'http:' && url.port === '80')
+    ) {
+      url.port = '';
+    }
+    const normalized = `${url.protocol}//${url.host}${url.pathname}`;
+    return normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+  }
+
+  private hashIncomingPayload(
+    payload: ParsedPaymentRequestPayload,
+    rawMint: string,
+  ): IncomingPayload {
+    const legacyMint = this.legacyNormalizeMintUrl(rawMint);
+    return {
+      payload,
+      payloadHash: this.hashPayload(payload),
+      legacyPayloadHash:
+        legacyMint !== payload.mint
+          ? this.hashPayload({ ...payload, mint: legacyMint })
+          : undefined,
+    };
+  }
+
+  private parsePayload(payloadInput: PaymentRequestPayload | string): {
+    payload: ParsedPaymentRequestPayload;
+    rawMint: string;
+  } {
     const raw =
       typeof payloadInput === 'string'
         ? (JSONInt.parse(payloadInput) as Partial<PaymentRequestPayload>)
@@ -930,11 +1000,14 @@ export class PaymentRequestReceiveService {
       amount: Amount.from(proof.amount),
     }));
     return {
-      id: raw.id,
-      memo: raw.memo,
-      mint: normalizeMintUrl(raw.mint),
-      unit: normalizeUnit(raw.unit, { defaultUnit: DEFAULT_UNIT }),
-      proofs,
+      rawMint: raw.mint,
+      payload: {
+        id: raw.id,
+        memo: raw.memo,
+        mint: normalizeMintUrl(raw.mint),
+        unit: normalizeUnit(raw.unit, { defaultUnit: DEFAULT_UNIT }),
+        proofs,
+      },
     };
   }
 
