@@ -5,6 +5,7 @@ import {
   normalizeMintsJsonArray,
   normalizeMintSwapRecordJson,
   normalizeTokenJsonMintUrl,
+  planMintUrlMigration,
   reconcileAuthSessionRows,
   reconcileCanonicalMintQuoteRows,
   reconcileCounterRows,
@@ -550,6 +551,103 @@ describe('mintUrlMigration reconciliation rules', () => {
           },
         ]),
       ).toThrow(MintUrlMigrationConflictError);
+    });
+  });
+
+  describe('planMintUrlMigration', () => {
+    function emptySnapshot() {
+      return {
+        mints: [],
+        keysets: [],
+        counters: [],
+        authSessions: [],
+        proofs: [],
+        legacyMintQuotes: [],
+        canonicalMintQuotes: [],
+        meltQuotes: [],
+        history: [],
+        sendOperations: [],
+        meltOperations: [],
+        receiveOperations: [],
+        mintOperations: [],
+        batchMintOperations: [],
+        batchMintMembers: [],
+        mintSwapOperations: [],
+        paymentRequestReceiveOperations: [],
+        paymentRequestReceiveAttempts: [],
+      };
+    }
+
+    it('produces empty mutations when all persisted URLs are already canonical', () => {
+      const plan = planMintUrlMigration({
+        ...emptySnapshot(),
+        mints: [
+          {
+            mintUrl: canonical,
+            name: 'Mint',
+            mintInfo: '{}',
+            trusted: true,
+            createdAt: 1,
+            updatedAt: 2,
+          },
+        ],
+        counters: [{ mintUrl: canonical, keysetId: 'ks1', counter: 3 }],
+      });
+
+      expect(plan.mints).toEqual([]);
+      expect(plan.counters).toEqual([]);
+    });
+
+    it('aggregates tricky conflicts across multiple tables before throwing', () => {
+      let caught: unknown;
+      try {
+        planMintUrlMigration({
+          ...emptySnapshot(),
+          meltOperations: [
+            { id: 'm1', mintUrl: canonical, quoteId: 'q1' },
+            { id: 'm2', mintUrl: `${canonical}///`, quoteId: 'q1' },
+          ],
+          batchMintMembers: [
+            { operationId: 'b1', ordinal: 0, mintUrl: canonical, quoteId: 'bq1' },
+            { operationId: 'b1', ordinal: 1, mintUrl: `${canonical}/`, quoteId: 'bq1' },
+          ],
+          mintSwapOperations: [
+            {
+              id: 's1',
+              sourceQuoteMintUrl: canonical,
+              sourceQuoteMethod: 'bolt11',
+              sourceQuoteId: 'sq1',
+              destinationQuoteMintUrl: 'https://dest.example.com',
+              destinationQuoteMethod: 'bolt11',
+              destinationQuoteId: 'dq1',
+              recordJson: '{}',
+            },
+            {
+              id: 's2',
+              sourceQuoteMintUrl: `${canonical}//`,
+              sourceQuoteMethod: 'bolt11',
+              sourceQuoteId: 'sq1',
+              destinationQuoteMintUrl: 'https://dest.example.com///',
+              destinationQuoteMethod: 'bolt11',
+              destinationQuoteId: 'dq1',
+              recordJson: '{}',
+            },
+          ],
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(MintUrlMigrationConflictError);
+      const conflictTables = (caught as MintUrlMigrationConflictError).conflicts
+        .map((c) => c.table)
+        .sort();
+      expect(conflictTables).toEqual([
+        'coco_cashu_batch_mint_members',
+        'coco_cashu_melt_operations',
+        'coco_cashu_mint_swap_operations',
+        'coco_cashu_mint_swap_operations',
+      ]);
     });
   });
 });

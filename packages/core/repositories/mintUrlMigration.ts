@@ -128,6 +128,99 @@ export interface MigratableSendHistoryRow {
   operationId: string | null;
 }
 
+export interface MigratableSimpleMintUrlRow {
+  id: string;
+  mintUrl: string;
+}
+
+export interface MigratableSendOperationRow {
+  id: string;
+  mintUrl: string;
+  tokenJson: string | null;
+}
+
+export interface MigratableMeltOperationRow {
+  id: string;
+  mintUrl: string;
+  quoteId: string | null;
+}
+
+export interface MigratableBatchMintMemberRow {
+  operationId: string;
+  ordinal: number;
+  mintUrl: string;
+  quoteId: string;
+}
+
+export interface MigratableMintSwapOperationRow {
+  id: string;
+  sourceQuoteMintUrl: string;
+  sourceQuoteMethod: string;
+  sourceQuoteId: string;
+  destinationQuoteMintUrl: string;
+  destinationQuoteMethod: string;
+  destinationQuoteId: string;
+  recordJson: string;
+}
+
+export interface MigratablePaymentRequestReceiveOperationRow {
+  id: string;
+  mintsJson: string;
+}
+
+export interface MintUrlMigrationSnapshot {
+  readonly mints: readonly MigratableMintRow[];
+  readonly keysets: readonly MigratableKeysetRow[];
+  readonly counters: readonly MigratableCounterRow[];
+  readonly authSessions: readonly MigratableAuthSessionRow[];
+  readonly proofs: readonly MigratableProofRow[];
+  readonly legacyMintQuotes: readonly MigratableLegacyMintQuoteRow[];
+  readonly canonicalMintQuotes: readonly MigratableCanonicalMintQuoteRow[];
+  readonly meltQuotes: readonly MigratableMeltQuoteRow[];
+  readonly history: readonly MigratableSendHistoryRow[];
+  readonly sendOperations: readonly MigratableSendOperationRow[];
+  readonly meltOperations: readonly MigratableMeltOperationRow[];
+  readonly receiveOperations: readonly MigratableSimpleMintUrlRow[];
+  readonly mintOperations: readonly MigratableSimpleMintUrlRow[];
+  readonly batchMintOperations: readonly MigratableSimpleMintUrlRow[];
+  readonly batchMintMembers: readonly MigratableBatchMintMemberRow[];
+  readonly mintSwapOperations: readonly MigratableMintSwapOperationRow[];
+  readonly paymentRequestReceiveOperations: readonly MigratablePaymentRequestReceiveOperationRow[];
+  readonly paymentRequestReceiveAttempts: readonly MigratableSimpleMintUrlRow[];
+}
+
+export interface MintUrlMigrationGroupMutation<TRow> {
+  readonly sources: readonly TRow[];
+  readonly merged: TRow;
+}
+
+export interface MintUrlMigrationPlan {
+  readonly mints: readonly MintUrlMigrationGroupMutation<MigratableMintRow>[];
+  readonly keysets: readonly MintUrlMigrationGroupMutation<MigratableKeysetRow>[];
+  readonly counters: readonly MintUrlMigrationGroupMutation<MigratableCounterRow>[];
+  readonly authSessions: readonly MintUrlMigrationGroupMutation<MigratableAuthSessionRow>[];
+  readonly proofs: readonly MintUrlMigrationGroupMutation<MigratableProofRow>[];
+  readonly legacyMintQuotes: readonly MintUrlMigrationGroupMutation<MigratableLegacyMintQuoteRow>[];
+  readonly canonicalMintQuotes: readonly MintUrlMigrationGroupMutation<MigratableCanonicalMintQuoteRow>[];
+  readonly meltQuotes: readonly MintUrlMigrationGroupMutation<MigratableMeltQuoteRow>[];
+  readonly historyDeletes: readonly number[];
+  readonly historyUpdates: readonly { id: number; mintUrl: string; tokenJson: string | null }[];
+  readonly sendOperations: readonly { id: string; mintUrl: string; tokenJson: string | null }[];
+  readonly meltOperations: readonly { id: string; mintUrl: string }[];
+  readonly receiveOperations: readonly { id: string; mintUrl: string }[];
+  readonly mintOperations: readonly { id: string; mintUrl: string }[];
+  readonly batchMintOperations: readonly { id: string; mintUrl: string }[];
+  readonly batchMintMembers: readonly { operationId: string; ordinal: number; mintUrl: string }[];
+  readonly mintSwapOperations: readonly {
+    id: string;
+    sourceQuoteMintUrl: string;
+    destinationQuoteMintUrl: string;
+    recordJson: string;
+  }[];
+  readonly paymentRequestReceiveOperations: readonly { id: string; mintsJson: string }[];
+  readonly paymentRequestReceiveAttempts: readonly { id: string; mintUrl: string }[];
+}
+
 export type NormalizeJsonResult<T> =
   | { ok: true; changed: boolean; value: T }
   | { ok: false; conflict: MintUrlMigrationConflict };
@@ -1222,4 +1315,537 @@ export function assertNoMintUrlMigrationConflicts(
   if (conflicts.length > 0) {
     throw new MintUrlMigrationConflictError(conflicts);
   }
+}
+
+function groupByCanonicalKey<TRow extends { mintUrl: string }>(
+  table: string,
+  rows: readonly TRow[],
+  getKey: (row: TRow) => { conflictKey: string; groupSuffix: string },
+  conflicts: MintUrlMigrationConflict[],
+): Array<{ canonicalMintUrl: string; rows: TRow[] }> {
+  const groups = new Map<string, { canonicalMintUrl: string; rows: TRow[] }>();
+  for (const row of rows) {
+    const { conflictKey, groupSuffix } = getKey(row);
+    const normalized = tryNormalizePersistedMintUrl(table, conflictKey, row.mintUrl);
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+    const groupKey = `${normalized.canonicalMintUrl}\0${groupSuffix}`;
+    const existing = groups.get(groupKey);
+    if (existing) {
+      existing.rows.push(row);
+    } else {
+      groups.set(groupKey, { canonicalMintUrl: normalized.canonicalMintUrl, rows: [row] });
+    }
+  }
+  return Array.from(groups.values());
+}
+
+function planKeyedGroupMutations<TRow extends { mintUrl: string }>(
+  table: string,
+  rows: readonly TRow[],
+  getKey: (row: TRow) => { conflictKey: string; groupSuffix: string },
+  reconcile: (canonicalMintUrl: string, groupRows: readonly TRow[]) => ReconcileResult<TRow>,
+  conflicts: MintUrlMigrationConflict[],
+): MintUrlMigrationGroupMutation<TRow>[] {
+  const mutations: MintUrlMigrationGroupMutation<TRow>[] = [];
+  for (const { canonicalMintUrl, rows: groupRows } of groupByCanonicalKey(
+    table,
+    rows,
+    getKey,
+    conflicts,
+  )) {
+    if (groupRows.length === 1 && groupRows[0]!.mintUrl === canonicalMintUrl) continue;
+    if (groupRows.length === 1) {
+      mutations.push({
+        sources: groupRows,
+        merged: { ...groupRows[0]!, mintUrl: canonicalMintUrl },
+      });
+      continue;
+    }
+    const reconciled = reconcile(canonicalMintUrl, groupRows);
+    if (!reconciled.ok) {
+      conflicts.push(reconciled.conflict);
+      continue;
+    }
+    mutations.push({ sources: groupRows, merged: reconciled.merged });
+  }
+  return mutations;
+}
+
+function planSimpleMintUrlUpdates(
+  table: string,
+  rows: readonly MigratableSimpleMintUrlRow[],
+  conflicts: MintUrlMigrationConflict[],
+): Array<{ id: string; mintUrl: string }> {
+  const updates: Array<{ id: string; mintUrl: string }> = [];
+  for (const row of rows) {
+    const normalized = tryNormalizePersistedMintUrl(table, row.id, row.mintUrl);
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+    if (normalized.canonicalMintUrl !== row.mintUrl) {
+      updates.push({ id: row.id, mintUrl: normalized.canonicalMintUrl });
+    }
+  }
+  return updates;
+}
+
+/**
+ * Plan canonical mint URL migration across all mint-URL-bearing persistence tables.
+ *
+ * Inspects every table in `snapshot`, auto-reconciles safe collisions, collects all
+ * tricky collisions requiring manual user resolution, and throws
+ * `MintUrlMigrationConflictError` before returning if any conflict exists.
+ */
+export function planMintUrlMigration(snapshot: MintUrlMigrationSnapshot): MintUrlMigrationPlan {
+  const conflicts: MintUrlMigrationConflict[] = [];
+
+  // 1. coco_cashu_mints (always auto-reconcilable; updatedAt resets to 0 on collision)
+  const mints = planKeyedGroupMutations(
+    'coco_cashu_mints',
+    snapshot.mints,
+    (row) => ({ conflictKey: row.mintUrl, groupSuffix: '' }),
+    (canonicalMintUrl, rows) => ({ ok: true, merged: reconcileMintRows(canonicalMintUrl, rows) }),
+    conflicts,
+  );
+
+  // 2. coco_cashu_keysets
+  const keysets = planKeyedGroupMutations(
+    'coco_cashu_keysets',
+    snapshot.keysets,
+    (row) => ({ conflictKey: row.id, groupSuffix: row.id }),
+    reconcileKeysetRows,
+    conflicts,
+  );
+
+  // 3. coco_cashu_counters (always auto-reconcilable via MAX per ADR-0019)
+  const counters = planKeyedGroupMutations(
+    'coco_cashu_counters',
+    snapshot.counters,
+    (row) => ({ conflictKey: row.keysetId, groupSuffix: row.keysetId }),
+    (canonicalMintUrl, rows) => ({
+      ok: true,
+      merged: reconcileCounterRows(canonicalMintUrl, rows),
+    }),
+    conflicts,
+  );
+
+  // 4. coco_cashu_auth_sessions
+  const authSessions = planKeyedGroupMutations(
+    'coco_cashu_auth_sessions',
+    snapshot.authSessions,
+    (row) => ({ conflictKey: row.mintUrl, groupSuffix: '' }),
+    reconcileAuthSessionRows,
+    conflicts,
+  );
+
+  // 5. coco_cashu_proofs (conflict key redacts raw proof secret)
+  const proofs = planKeyedGroupMutations(
+    'coco_cashu_proofs',
+    snapshot.proofs,
+    (row) => ({
+      conflictKey: `keyset:${row.id}:amount:${String(row.amount)}`,
+      groupSuffix: row.secret,
+    }),
+    reconcileProofRows,
+    conflicts,
+  );
+
+  // 6. coco_cashu_mint_quotes (legacy)
+  const legacyMintQuotes = planKeyedGroupMutations(
+    'coco_cashu_mint_quotes',
+    snapshot.legacyMintQuotes,
+    (row) => ({ conflictKey: row.quote, groupSuffix: row.quote }),
+    reconcileLegacyMintQuoteRows,
+    conflicts,
+  );
+
+  // 7. coco_cashu_canonical_mint_quotes (unique on (mintUrl, quoteId))
+  const canonicalMintQuotes = planKeyedGroupMutations(
+    'coco_cashu_canonical_mint_quotes',
+    snapshot.canonicalMintQuotes,
+    (row) => ({ conflictKey: row.quoteId, groupSuffix: row.quoteId }),
+    reconcileCanonicalMintQuoteRows,
+    conflicts,
+  );
+
+  // 8. coco_cashu_melt_quotes (unique on (mintUrl, quoteId))
+  const meltQuotes = planKeyedGroupMutations(
+    'coco_cashu_melt_quotes',
+    snapshot.meltQuotes,
+    (row) => ({ conflictKey: row.quoteId, groupSuffix: row.quoteId }),
+    reconcileMeltQuoteRows,
+    conflicts,
+  );
+
+  // 9. coco_cashu_history (send uniqueness on (mintUrl, operationId) + tokenJson.mint)
+  const sendHistoryGroups = new Map<
+    string,
+    { canonicalMintUrl: string; rows: MigratableSendHistoryRow[] }
+  >();
+  const historyDeletes: number[] = [];
+  const historyUpdates: Array<{ id: number; mintUrl: string; tokenJson: string | null }> = [];
+
+  for (const row of snapshot.history) {
+    const normalized = tryNormalizePersistedMintUrl(
+      'coco_cashu_history',
+      String(row.id),
+      row.mintUrl,
+    );
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+
+    if (row.type === 'send' && row.operationId != null) {
+      const groupKey = `${normalized.canonicalMintUrl}\0${row.operationId}`;
+      const existing = sendHistoryGroups.get(groupKey);
+      if (existing) {
+        existing.rows.push(row);
+      } else {
+        sendHistoryGroups.set(groupKey, {
+          canonicalMintUrl: normalized.canonicalMintUrl,
+          rows: [row],
+        });
+      }
+      continue;
+    }
+
+    const tokenRes = normalizeTokenJsonMintUrl('coco_cashu_history', String(row.id), row.tokenJson);
+    if (!tokenRes.ok) {
+      conflicts.push(tokenRes.conflict);
+      continue;
+    }
+    if (normalized.canonicalMintUrl !== row.mintUrl || tokenRes.changed) {
+      historyUpdates.push({
+        id: row.id,
+        mintUrl: normalized.canonicalMintUrl,
+        tokenJson: tokenRes.value,
+      });
+    }
+  }
+
+  for (const { canonicalMintUrl, rows } of sendHistoryGroups.values()) {
+    if (rows.length === 1) {
+      const row = rows[0]!;
+      const tokenRes = normalizeTokenJsonMintUrl(
+        'coco_cashu_history',
+        row.operationId ?? String(row.id),
+        row.tokenJson,
+      );
+      if (!tokenRes.ok) {
+        conflicts.push(tokenRes.conflict);
+        continue;
+      }
+      if (canonicalMintUrl !== row.mintUrl || tokenRes.changed) {
+        historyUpdates.push({
+          id: row.id,
+          mintUrl: canonicalMintUrl,
+          tokenJson: tokenRes.value,
+        });
+      }
+      continue;
+    }
+
+    const reconciled = reconcileSendHistoryRows(canonicalMintUrl, rows);
+    if (!reconciled.ok) {
+      conflicts.push(reconciled.conflict);
+      continue;
+    }
+    for (const row of rows) {
+      if (row.id !== reconciled.merged.id) {
+        historyDeletes.push(row.id);
+      }
+    }
+    historyUpdates.push({
+      id: reconciled.merged.id,
+      mintUrl: reconciled.merged.mintUrl,
+      tokenJson: reconciled.merged.tokenJson,
+    });
+  }
+
+  // 10. coco_cashu_send_operations (mintUrl + tokenJson.mint)
+  const sendOperations: Array<{ id: string; mintUrl: string; tokenJson: string | null }> = [];
+  for (const row of snapshot.sendOperations) {
+    const normalized = tryNormalizePersistedMintUrl(
+      'coco_cashu_send_operations',
+      row.id,
+      row.mintUrl,
+    );
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+    const tokenRes = normalizeTokenJsonMintUrl('coco_cashu_send_operations', row.id, row.tokenJson);
+    if (!tokenRes.ok) {
+      conflicts.push(tokenRes.conflict);
+      continue;
+    }
+    if (normalized.canonicalMintUrl !== row.mintUrl || tokenRes.changed) {
+      sendOperations.push({
+        id: row.id,
+        mintUrl: normalized.canonicalMintUrl,
+        tokenJson: tokenRes.value,
+      });
+    }
+  }
+
+  // 11. coco_cashu_melt_operations (unique on (mintUrl, quoteId) WHERE quoteId IS NOT NULL)
+  const meltOpQuoteGroups = new Map<
+    string,
+    { canonicalMintUrl: string; quoteId: string; rows: MigratableMeltOperationRow[] }
+  >();
+  const meltOperations: Array<{ id: string; mintUrl: string }> = [];
+  for (const row of snapshot.meltOperations) {
+    const normalized = tryNormalizePersistedMintUrl(
+      'coco_cashu_melt_operations',
+      row.id,
+      row.mintUrl,
+    );
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+    if (row.quoteId != null) {
+      const groupKey = `${normalized.canonicalMintUrl}\0${row.quoteId}`;
+      const existing = meltOpQuoteGroups.get(groupKey);
+      if (existing) {
+        existing.rows.push(row);
+      } else {
+        meltOpQuoteGroups.set(groupKey, {
+          canonicalMintUrl: normalized.canonicalMintUrl,
+          quoteId: row.quoteId,
+          rows: [row],
+        });
+      }
+    }
+    if (normalized.canonicalMintUrl !== row.mintUrl) {
+      meltOperations.push({ id: row.id, mintUrl: normalized.canonicalMintUrl });
+    }
+  }
+  for (const { canonicalMintUrl, quoteId, rows } of meltOpQuoteGroups.values()) {
+    if (rows.length > 1) {
+      conflicts.push({
+        table: 'coco_cashu_melt_operations',
+        canonicalMintUrl,
+        sourceMintUrls: uniqueSortedUrls(rows.map((row) => row.mintUrl)),
+        key: quoteId,
+        reason: `Multiple melt operations (${rows.map((row) => row.id).join(', ')}) reference the same quote`,
+      });
+    }
+  }
+
+  // 12. Simple non-unique operation/attempt tables
+  const receiveOperations = planSimpleMintUrlUpdates(
+    'coco_cashu_receive_operations',
+    snapshot.receiveOperations,
+    conflicts,
+  );
+  const mintOperations = planSimpleMintUrlUpdates(
+    'coco_cashu_mint_operations',
+    snapshot.mintOperations,
+    conflicts,
+  );
+  const batchMintOperations = planSimpleMintUrlUpdates(
+    'coco_cashu_batch_mint_operations',
+    snapshot.batchMintOperations,
+    conflicts,
+  );
+  const paymentRequestReceiveAttempts = planSimpleMintUrlUpdates(
+    'coco_cashu_payment_request_receive_attempts',
+    snapshot.paymentRequestReceiveAttempts,
+    conflicts,
+  );
+
+  // 13. coco_cashu_batch_mint_members (unique on (operationId, mintUrl, quoteId))
+  const batchMemberGroups = new Map<
+    string,
+    {
+      canonicalMintUrl: string;
+      operationId: string;
+      quoteId: string;
+      rows: MigratableBatchMintMemberRow[];
+    }
+  >();
+  const batchMintMembers: Array<{ operationId: string; ordinal: number; mintUrl: string }> = [];
+  for (const row of snapshot.batchMintMembers) {
+    const normalized = tryNormalizePersistedMintUrl(
+      'coco_cashu_batch_mint_members',
+      `${row.operationId}:${row.ordinal}`,
+      row.mintUrl,
+    );
+    if (!normalized.ok) {
+      conflicts.push(normalized.conflict);
+      continue;
+    }
+    const groupKey = `${row.operationId}\0${normalized.canonicalMintUrl}\0${row.quoteId}`;
+    const existing = batchMemberGroups.get(groupKey);
+    if (existing) {
+      existing.rows.push(row);
+    } else {
+      batchMemberGroups.set(groupKey, {
+        canonicalMintUrl: normalized.canonicalMintUrl,
+        operationId: row.operationId,
+        quoteId: row.quoteId,
+        rows: [row],
+      });
+    }
+    if (normalized.canonicalMintUrl !== row.mintUrl) {
+      batchMintMembers.push({
+        operationId: row.operationId,
+        ordinal: row.ordinal,
+        mintUrl: normalized.canonicalMintUrl,
+      });
+    }
+  }
+  for (const { canonicalMintUrl, operationId, quoteId, rows } of batchMemberGroups.values()) {
+    if (rows.length > 1) {
+      conflicts.push({
+        table: 'coco_cashu_batch_mint_members',
+        canonicalMintUrl,
+        sourceMintUrls: uniqueSortedUrls(rows.map((row) => row.mintUrl)),
+        key: `${operationId}:${quoteId}`,
+        reason: 'Duplicate batch mint members reference the same quote',
+      });
+    }
+  }
+
+  // 14. coco_cashu_mint_swap_operations (two unique quote indexes + recordJson)
+  const swapSourceGroups = new Map<
+    string,
+    { canonicalMintUrl: string; key: string; rows: MigratableMintSwapOperationRow[] }
+  >();
+  const swapDestGroups = new Map<
+    string,
+    { canonicalMintUrl: string; key: string; rows: MigratableMintSwapOperationRow[] }
+  >();
+  const mintSwapOperations: Array<{
+    id: string;
+    sourceQuoteMintUrl: string;
+    destinationQuoteMintUrl: string;
+    recordJson: string;
+  }> = [];
+
+  for (const row of snapshot.mintSwapOperations) {
+    const normSource = tryNormalizePersistedMintUrl(
+      'coco_cashu_mint_swap_operations',
+      `${row.id}:source`,
+      row.sourceQuoteMintUrl,
+    );
+    const normDest = tryNormalizePersistedMintUrl(
+      'coco_cashu_mint_swap_operations',
+      `${row.id}:destination`,
+      row.destinationQuoteMintUrl,
+    );
+    const recordRes = normalizeMintSwapRecordJson(row.id, row.recordJson);
+
+    if (!normSource.ok) conflicts.push(normSource.conflict);
+    if (!normDest.ok) conflicts.push(normDest.conflict);
+    if (!recordRes.ok) conflicts.push(recordRes.conflict);
+    if (!normSource.ok || !normDest.ok || !recordRes.ok) continue;
+
+    const srcKey = `${normSource.canonicalMintUrl}\0${row.sourceQuoteMethod}\0${row.sourceQuoteId}`;
+    const srcExisting = swapSourceGroups.get(srcKey);
+    if (srcExisting) {
+      srcExisting.rows.push(row);
+    } else {
+      swapSourceGroups.set(srcKey, {
+        canonicalMintUrl: normSource.canonicalMintUrl,
+        key: `source:${row.sourceQuoteMethod}:${row.sourceQuoteId}`,
+        rows: [row],
+      });
+    }
+
+    const dstKey = `${normDest.canonicalMintUrl}\0${row.destinationQuoteMethod}\0${row.destinationQuoteId}`;
+    const dstExisting = swapDestGroups.get(dstKey);
+    if (dstExisting) {
+      dstExisting.rows.push(row);
+    } else {
+      swapDestGroups.set(dstKey, {
+        canonicalMintUrl: normDest.canonicalMintUrl,
+        key: `destination:${row.destinationQuoteMethod}:${row.destinationQuoteId}`,
+        rows: [row],
+      });
+    }
+
+    if (
+      normSource.canonicalMintUrl !== row.sourceQuoteMintUrl ||
+      normDest.canonicalMintUrl !== row.destinationQuoteMintUrl ||
+      recordRes.changed
+    ) {
+      mintSwapOperations.push({
+        id: row.id,
+        sourceQuoteMintUrl: normSource.canonicalMintUrl,
+        destinationQuoteMintUrl: normDest.canonicalMintUrl,
+        recordJson: recordRes.value,
+      });
+    }
+  }
+
+  for (const { canonicalMintUrl, key, rows } of swapSourceGroups.values()) {
+    if (rows.length > 1) {
+      conflicts.push({
+        table: 'coco_cashu_mint_swap_operations',
+        canonicalMintUrl,
+        sourceMintUrls: uniqueSortedUrls(rows.map((row) => row.sourceQuoteMintUrl)),
+        key,
+        reason: `Multiple mint swap operations (${rows.map((row) => row.id).join(', ')}) reference the same source quote`,
+      });
+    }
+  }
+  for (const { canonicalMintUrl, key, rows } of swapDestGroups.values()) {
+    if (rows.length > 1) {
+      conflicts.push({
+        table: 'coco_cashu_mint_swap_operations',
+        canonicalMintUrl,
+        sourceMintUrls: uniqueSortedUrls(rows.map((row) => row.destinationQuoteMintUrl)),
+        key,
+        reason: `Multiple mint swap operations (${rows.map((row) => row.id).join(', ')}) reference the same destination quote`,
+      });
+    }
+  }
+
+  // 15. coco_cashu_payment_request_receive_operations (mintsJson array)
+  const paymentRequestReceiveOperations: Array<{ id: string; mintsJson: string }> = [];
+  for (const row of snapshot.paymentRequestReceiveOperations) {
+    const res = normalizeMintsJsonArray(
+      'coco_cashu_payment_request_receive_operations',
+      row.id,
+      row.mintsJson,
+    );
+    if (!res.ok) {
+      conflicts.push(res.conflict);
+      continue;
+    }
+    if (res.changed) {
+      paymentRequestReceiveOperations.push({ id: row.id, mintsJson: res.value });
+    }
+  }
+
+  assertNoMintUrlMigrationConflicts(conflicts);
+
+  return {
+    mints,
+    keysets,
+    counters,
+    authSessions,
+    proofs,
+    legacyMintQuotes,
+    canonicalMintQuotes,
+    meltQuotes,
+    historyDeletes,
+    historyUpdates,
+    sendOperations,
+    meltOperations,
+    receiveOperations,
+    mintOperations,
+    batchMintOperations,
+    batchMintMembers,
+    mintSwapOperations,
+    paymentRequestReceiveOperations,
+    paymentRequestReceiveAttempts,
+  };
 }
