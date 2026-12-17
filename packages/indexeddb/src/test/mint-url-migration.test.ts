@@ -12,8 +12,7 @@ const version36Stores = {
   coco_cashu_mint_quotes: '&[mintUrl+quote], state, mintUrl',
   coco_cashu_canonical_mint_quotes:
     '&[mintUrl+method+quoteId], &[mintUrl+quoteId], state, mintUrl, method',
-  coco_cashu_melt_quotes:
-    '&[mintUrl+method+quoteId], &[mintUrl+quoteId], state, mintUrl, method',
+  coco_cashu_melt_quotes: '&[mintUrl+method+quoteId], &[mintUrl+quoteId], state, mintUrl, method',
   coco_cashu_history:
     '++id, mintUrl, type, createdAt, [mintUrl+quoteId+type], [mintUrl+operationId]',
   coco_cashu_keypairs: '&publicKey, createdAt, derivationIndex, [purpose+derivationIndex]',
@@ -168,11 +167,17 @@ describe('IndexedDB v37 mint URL migration wiring', () => {
           updatedAt: 0,
         },
       ]);
-      expect(await repositories.db.table('coco_cashu_proofs').get([canonicalMint, 'sec-1'])).toMatchObject(
-        { mintUrl: canonicalMint, state: 'spent', witness: '{"signatures":["sig"]}' },
-      );
       expect(
-        await repositories.db.table('coco_cashu_melt_quotes').get([canonicalMint, 'bolt11', 'mq-1']),
+        await repositories.db.table('coco_cashu_proofs').get([canonicalMint, 'sec-1']),
+      ).toMatchObject({
+        mintUrl: canonicalMint,
+        state: 'spent',
+        witness: '{"signatures":["sig"]}',
+      });
+      expect(
+        await repositories.db
+          .table('coco_cashu_melt_quotes')
+          .get([canonicalMint, 'bolt11', 'mq-1']),
       ).toMatchObject({
         mintUrl: canonicalMint,
         quote: 'mq-1',
@@ -213,8 +218,22 @@ describe('IndexedDB v37 mint URL migration wiring', () => {
     try {
       await seed.open();
       await seed.table('coco_cashu_mints').bulkAdd([
-        { mintUrl: canonical, name: 'A', mintInfo: '{}', trusted: true, createdAt: 10, updatedAt: 20 },
-        { mintUrl: variant, name: 'B', mintInfo: '{}', trusted: true, createdAt: 10, updatedAt: 30 },
+        {
+          mintUrl: canonical,
+          name: 'A',
+          mintInfo: '{}',
+          trusted: true,
+          createdAt: 10,
+          updatedAt: 20,
+        },
+        {
+          mintUrl: variant,
+          name: 'B',
+          mintInfo: '{}',
+          trusted: true,
+          createdAt: 10,
+          updatedAt: 30,
+        },
       ]);
       await seed.table('coco_cashu_proofs').bulkAdd([
         {

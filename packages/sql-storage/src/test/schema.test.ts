@@ -1682,15 +1682,15 @@ describe('047_canonicalize_mint_urls migration', () => {
 
       await ensureSchemaUpTo(db);
 
-      expect(
-        await db.all('SELECT mintUrl, trusted, updatedAt FROM coco_cashu_mints'),
-      ).toEqual([{ mintUrl: canonicalMint, trusted: 0, updatedAt: 0 }]);
+      expect(await db.all('SELECT mintUrl, trusted, updatedAt FROM coco_cashu_mints')).toEqual([
+        { mintUrl: canonicalMint, trusted: 0, updatedAt: 0 },
+      ]);
       expect(await db.all('SELECT mintUrl, counter FROM coco_cashu_counters')).toEqual([
         { mintUrl: canonicalMint, counter: 12 },
       ]);
-      expect(
-        await db.all('SELECT mintUrl, state, witnessJson FROM coco_cashu_proofs'),
-      ).toEqual([{ mintUrl: canonicalMint, state: 'spent', witnessJson: '{"signatures":["s"]}' }]);
+      expect(await db.all('SELECT mintUrl, state, witnessJson FROM coco_cashu_proofs')).toEqual([
+        { mintUrl: canonicalMint, state: 'spent', witnessJson: '{"signatures":["s"]}' },
+      ]);
       expect(await db.get('SELECT mintUrl FROM coco_cashu_keysets')).toEqual({
         mintUrl: canonicalMint,
       });
@@ -1705,7 +1705,11 @@ describe('047_canonicalize_mint_urls migration', () => {
       });
       expect(
         await db.get('SELECT mintUrl, fee_options_json, changeJson FROM coco_cashu_melt_quotes'),
-      ).toEqual({ mintUrl: canonicalMint, fee_options_json: '[{"fee_index":0}]', changeJson: '[]' });
+      ).toEqual({
+        mintUrl: canonicalMint,
+        fee_options_json: '[{"fee_index":0}]',
+        changeJson: '[]',
+      });
 
       const sendOp = await db.get<{ mintUrl: string; tokenJson: string }>(
         'SELECT mintUrl, tokenJson FROM coco_cashu_send_operations WHERE id = ?',

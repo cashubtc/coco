@@ -152,10 +152,11 @@ export async function canonicalizePersistedMintUrls(db: SqlDatabase): Promise<vo
         source.keysetId,
       ]);
     }
-    await db.run(
-      'INSERT INTO coco_cashu_counters (mintUrl, keysetId, counter) VALUES (?, ?, ?)',
-      [merged.mintUrl, merged.keysetId, merged.counter],
-    );
+    await db.run('INSERT INTO coco_cashu_counters (mintUrl, keysetId, counter) VALUES (?, ?, ?)', [
+      merged.mintUrl,
+      merged.keysetId,
+      merged.counter,
+    ]);
   }
 
   for (const { sources, merged } of plan.authSessions) {
