@@ -34,13 +34,11 @@ const version36Stores = {
     '&[operationId+ordinal], &[operationId+mintUrl+quoteId], operationId, [mintUrl+quoteId]',
 };
 
-describe('IndexedDB v37 mint URL canonicalization migration', () => {
-  it('canonicalizes non-colliding mint URLs across stores and embedded JSON while preserving interior slashes', async () => {
-    const name = `mint-url-migration-clean-${crypto.randomUUID()}`;
+describe('IndexedDB v37 mint URL migration wiring', () => {
+  it('loads Dexie-specific shapes, applies PK merges and in-place updates through planMintUrlMigration', async () => {
+    const name = `mint-url-migration-wire-${crypto.randomUUID()}`;
     const rawMint = 'https://MINT.EXAMPLE.COM:443///';
     const canonicalMint = 'https://mint.example.com';
-    const rawInterior = 'https://mint.other.com//v1///';
-    const canonicalInterior = 'https://mint.other.com//v1';
 
     const seed = new Dexie(name);
     seed.version(36).stores(version36Stores);
@@ -48,13 +46,77 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
 
     try {
       await seed.open();
-      await seed.table('coco_cashu_mints').add({
+      // Exercises boolean `trusted`, PK delete+put merge, and `updatedAt = 0`
+      await seed.table('coco_cashu_mints').bulkAdd([
+        {
+          mintUrl: canonicalMint,
+          name: 'Old',
+          mintInfo: '{}',
+          trusted: true,
+          createdAt: 100,
+          updatedAt: 200,
+        },
+        {
+          mintUrl: rawMint,
+          name: 'Fresh',
+          mintInfo: '{}',
+          trusted: false,
+          createdAt: 150,
+          updatedAt: 400,
+        },
+      ]);
+      // Exercises IDB `witness` field mapping (vs SQL `witnessJson`) + compound PK merge
+      await seed.table('coco_cashu_proofs').bulkAdd([
+        {
+          mintUrl: rawMint,
+          id: 'ks1',
+          unit: 'sat',
+          amount: '8',
+          secret: 'sec-1',
+          C: '02o',
+          witness: '{"signatures":["sig"]}',
+          state: 'ready',
+          createdAt: 90,
+        },
+        {
+          mintUrl: canonicalMint,
+          id: 'ks1',
+          unit: 'sat',
+          amount: '8',
+          secret: 'sec-1',
+          C: '02o',
+          state: 'spent',
+          createdAt: 120,
+        },
+      ]);
+      // Exercises IDB object-typed `fee_options` / `change` and legacy `quote` mirror
+      await seed.table('coco_cashu_melt_quotes').add({
         mintUrl: rawMint,
-        name: 'Mint A',
-        mintInfo: '{}',
-        trusted: true,
-        createdAt: 100,
-        updatedAt: 200,
+        method: 'bolt11',
+        quoteId: 'mq-1',
+        quote: 'mq-1',
+        state: 'UNPAID',
+        request: 'lnbc1',
+        amount: '50',
+        unit: 'sat',
+        expiry: 900,
+        fee_reserve: '2',
+        fee_options: [{ fee_index: 0, fee_reserve: '2', estimated_blocks: 1 }],
+        change: [],
+        createdAt: 10,
+        updatedAt: 20,
+      });
+      // Exercises Dexie `.update()` preserving object-typed `metadata` + normalizing `tokenJson`
+      await seed.table('coco_cashu_history').add({
+        mintUrl: rawMint,
+        type: 'send',
+        unit: 'sat',
+        amount: '8',
+        createdAt: 1000,
+        state: 'pending',
+        tokenJson: JSON.stringify({ mint: rawMint, proofs: [], unit: 'sat' }),
+        metadata: { note: 'keep-me' },
+        operationId: 'send-1',
       });
       await seed.table('coco_cashu_send_operations').add({
         id: 'send-1',
@@ -69,50 +131,7 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
         methodDataJson: '{}',
         tokenJson: JSON.stringify({ mint: rawMint, proofs: [], unit: 'sat' }),
       });
-      await seed.table('coco_cashu_receive_operations').add({
-        id: 'recv-1',
-        mintUrl: rawInterior,
-        unit: 'sat',
-        amount: '8',
-        state: 'init',
-        createdAt: 100,
-        updatedAt: 200,
-        inputProofsJson: '[]',
-      });
-      await seed.table('coco_cashu_mint_swap_operations').add({
-        id: 'swap-1',
-        state: 'preparing',
-        revision: 0,
-        createdAt: 100,
-        updatedAt: 200,
-        sourceQuoteMintUrl: rawMint,
-        sourceQuoteMethod: 'bolt11',
-        sourceQuoteId: 'sq-1',
-        destinationQuoteMintUrl: rawInterior,
-        destinationQuoteMethod: 'bolt11',
-        destinationQuoteId: 'dq-1',
-        sourceOperationId: 'melt-1',
-        destinationOperationId: 'mint-1',
-        recordJson: JSON.stringify({
-          id: 'swap-1',
-          sourceMintUrl: rawMint,
-          destinationMintUrl: rawInterior,
-          sourceQuote: { mintUrl: rawMint, method: 'bolt11', quoteId: 'sq-1' },
-          destinationQuote: { mintUrl: rawInterior, method: 'bolt11', quoteId: 'dq-1' },
-        }),
-      });
-      await seed.table('coco_cashu_payment_request_receive_operations').add({
-        id: 'pr-1',
-        encodedRequest: 'creqA...',
-        state: 'active',
-        transport: 'inband',
-        amount: '10',
-        unit: 'sat',
-        mintsJson: JSON.stringify([rawMint, `${canonicalMint}/`, rawInterior]),
-        singleUse: 1,
-        createdAt: 100,
-        updatedAt: 200,
-      });
+      // Exercises compound key `.update([operationId, ordinal])`
       await seed.table('coco_cashu_batch_mint_operations').add({
         id: 'batch-1',
         mintUrl: rawMint,
@@ -139,148 +158,9 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
       await repositories.init();
       await repositories.db.open();
 
-      const mint = await repositories.mintRepository.findMintByUrl(canonicalMint);
-      expect(mint).toMatchObject({ mintUrl: canonicalMint, trusted: true, updatedAt: 200 });
-
-      const sendRow = await repositories.db.table('coco_cashu_send_operations').get('send-1');
-      expect(sendRow.mintUrl).toBe(canonicalMint);
-      expect(JSON.parse(sendRow.tokenJson).mint).toBe(canonicalMint);
-
-      const recvRow = await repositories.db.table('coco_cashu_receive_operations').get('recv-1');
-      expect(recvRow.mintUrl).toBe(canonicalInterior);
-
-      const swapRow = await repositories.db.table('coco_cashu_mint_swap_operations').get('swap-1');
-      expect(swapRow.sourceQuoteMintUrl).toBe(canonicalMint);
-      expect(swapRow.destinationQuoteMintUrl).toBe(canonicalInterior);
-      expect(JSON.parse(swapRow.recordJson)).toMatchObject({
-        sourceMintUrl: canonicalMint,
-        destinationMintUrl: canonicalInterior,
-        sourceQuote: { mintUrl: canonicalMint },
-        destinationQuote: { mintUrl: canonicalInterior },
-      });
-
-      const prRow = await repositories.db
-        .table('coco_cashu_payment_request_receive_operations')
-        .get('pr-1');
-      expect(JSON.parse(prRow.mintsJson)).toEqual([canonicalMint, canonicalInterior]);
-
-      const memberRow = await repositories.db
-        .table('coco_cashu_batch_mint_members')
-        .get(['batch-1', 0]);
-      expect(memberRow.mintUrl).toBe(canonicalMint);
-    } finally {
-      seed.close();
-      repositories.db.close();
-      await Dexie.delete(name);
-    }
-  });
-
-  it('auto-reconciles easy collisions across mints, counters, proofs, and quotes', async () => {
-    const name = `mint-url-migration-easy-${crypto.randomUUID()}`;
-    const canonical = 'https://mint.example.com';
-    const variant = 'https://mint.example.com//';
-
-    const seed = new Dexie(name);
-    seed.version(36).stores(version36Stores);
-    const repositories = new IndexedDbRepositories({ name });
-
-    try {
-      await seed.open();
-      await seed.table('coco_cashu_mints').bulkAdd([
+      expect(await repositories.mintRepository.getAllMints()).toEqual([
         {
-          mintUrl: canonical,
-          name: 'Old',
-          mintInfo: '{}',
-          trusted: true,
-          createdAt: 100,
-          updatedAt: 200,
-        },
-        {
-          mintUrl: variant,
-          name: 'Fresh',
-          mintInfo: '{}',
-          trusted: false,
-          createdAt: 150,
-          updatedAt: 400,
-        },
-      ]);
-      await seed.table('coco_cashu_counters').bulkAdd([
-        { mintUrl: canonical, keysetId: 'ks1', counter: 11 },
-        { mintUrl: variant, keysetId: 'ks1', counter: 33 },
-      ]);
-      await seed.table('coco_cashu_proofs').bulkAdd([
-        {
-          mintUrl: variant,
-          id: 'ks1',
-          unit: 'sat',
-          amount: '4',
-          secret: 'sec-disjoint',
-          C: '02d',
-          state: 'ready',
-          createdAt: 100,
-        },
-        {
-          mintUrl: variant,
-          id: 'ks1',
-          unit: 'sat',
-          amount: '8',
-          secret: 'sec-overlap',
-          C: '02o',
-          witness: '{"signatures":["sig"]}',
-          state: 'ready',
-          createdAt: 90,
-        },
-        {
-          mintUrl: canonical,
-          id: 'ks1',
-          unit: 'sat',
-          amount: '8',
-          secret: 'sec-overlap',
-          C: '02o',
-          state: 'spent',
-          createdAt: 120,
-        },
-      ]);
-      await seed.table('coco_cashu_melt_quotes').bulkAdd([
-        {
-          mintUrl: variant,
-          method: 'bolt11',
-          quoteId: 'mq1',
-          quote: 'mq1',
-          state: 'PENDING',
-          request: 'lnbc1',
-          amount: '50',
-          unit: 'sat',
-          expiry: 900,
-          fee_reserve: '2',
-          createdAt: 10,
-          updatedAt: 20,
-        },
-        {
-          mintUrl: canonical,
-          method: 'bolt11',
-          quoteId: 'mq1',
-          quote: 'mq1',
-          state: 'PAID',
-          request: 'lnbc1',
-          amount: '50',
-          unit: 'sat',
-          expiry: 900,
-          fee_reserve: '2',
-          payment_preimage: 'preimage-1',
-          createdAt: 15,
-          updatedAt: 50,
-        },
-      ]);
-      seed.close();
-
-      await repositories.init();
-      await repositories.db.open();
-
-      const mints = await repositories.mintRepository.getAllMints();
-      expect(mints).toEqual([
-        {
-          mintUrl: canonical,
+          mintUrl: canonicalMint,
           name: 'Fresh',
           mintInfo: {},
           trusted: false,
@@ -288,32 +168,31 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
           updatedAt: 0,
         },
       ]);
-
-      expect(await repositories.counterRepository.getCounter(canonical, 'ks1')).toEqual({
-        mintUrl: canonical,
-        keysetId: 'ks1',
-        counter: 33,
-      });
-
-      const overlap = await repositories.db
-        .table('coco_cashu_proofs')
-        .get([canonical, 'sec-overlap']);
-      expect(overlap).toMatchObject({
-        mintUrl: canonical,
-        state: 'spent',
-        witness: '{"signatures":["sig"]}',
-      });
-
-      const meltQuote = await repositories.meltQuoteRepository.getMeltQuote(
-        canonical,
-        'bolt11',
-        'mq1',
+      expect(await repositories.db.table('coco_cashu_proofs').get([canonicalMint, 'sec-1'])).toMatchObject(
+        { mintUrl: canonicalMint, state: 'spent', witness: '{"signatures":["sig"]}' },
       );
-      expect(meltQuote).toMatchObject({
-        mintUrl: canonical,
-        state: 'PAID',
-        payment_preimage: 'preimage-1',
+      expect(
+        await repositories.db.table('coco_cashu_melt_quotes').get([canonicalMint, 'bolt11', 'mq-1']),
+      ).toMatchObject({
+        mintUrl: canonicalMint,
+        quote: 'mq-1',
+        fee_options: [{ fee_index: 0, fee_reserve: '2', estimated_blocks: 1 }],
+        change: [],
       });
+      const historyRows = await repositories.db.table('coco_cashu_history').toArray();
+      expect(historyRows).toHaveLength(1);
+      expect(historyRows[0]).toMatchObject({
+        mintUrl: canonicalMint,
+        metadata: { note: 'keep-me' },
+      });
+      expect(JSON.parse(historyRows[0].tokenJson).mint).toBe(canonicalMint);
+
+      const sendRow = await repositories.db.table('coco_cashu_send_operations').get('send-1');
+      expect(sendRow.mintUrl).toBe(canonicalMint);
+      expect(JSON.parse(sendRow.tokenJson).mint).toBe(canonicalMint);
+      expect(
+        await repositories.db.table('coco_cashu_batch_mint_members').get(['batch-1', 0]),
+      ).toMatchObject({ mintUrl: canonicalMint });
     } finally {
       seed.close();
       repositories.db.close();
@@ -321,11 +200,10 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
     }
   });
 
-  it('aborts atomically on tricky collisions without upgrading past v36 or leaking secrets', async () => {
-    const name = `mint-url-migration-tricky-${crypto.randomUUID()}`;
+  it('rolls back the versionchange transaction and stays at v36 on conflict', async () => {
+    const name = `mint-url-migration-rollback-${crypto.randomUUID()}`;
     const canonical = 'https://mint.example.com';
     const variant = 'https://mint.example.com///';
-    const rawSecret = 'do-not-leak-idb-secret';
 
     const seed = new Dexie(name);
     seed.version(36).stores(version36Stores);
@@ -335,22 +213,8 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
     try {
       await seed.open();
       await seed.table('coco_cashu_mints').bulkAdd([
-        {
-          mintUrl: canonical,
-          name: 'A',
-          mintInfo: '{}',
-          trusted: true,
-          createdAt: 10,
-          updatedAt: 20,
-        },
-        {
-          mintUrl: variant,
-          name: 'B',
-          mintInfo: '{}',
-          trusted: true,
-          createdAt: 10,
-          updatedAt: 30,
-        },
+        { mintUrl: canonical, name: 'A', mintInfo: '{}', trusted: true, createdAt: 10, updatedAt: 20 },
+        { mintUrl: variant, name: 'B', mintInfo: '{}', trusted: true, createdAt: 10, updatedAt: 30 },
       ]);
       await seed.table('coco_cashu_proofs').bulkAdd([
         {
@@ -358,7 +222,7 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
           id: 'ks1',
           unit: 'sat',
           amount: '16',
-          secret: rawSecret,
+          secret: 'sec-1',
           C: '02c',
           state: 'inflight',
           createdAt: 100,
@@ -368,7 +232,7 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
           id: 'ks1',
           unit: 'sat',
           amount: '16',
-          secret: rawSecret,
+          secret: 'sec-1',
           C: '02c',
           state: 'ready',
           createdAt: 100,
@@ -389,12 +253,9 @@ describe('IndexedDB v37 mint URL canonicalization migration', () => {
         caught instanceof MintUrlMigrationConflictError
           ? caught
           : (caught as { inner?: unknown })?.inner instanceof MintUrlMigrationConflictError
-            ? ((caught as { inner: MintUrlMigrationConflictError }).inner)
+            ? (caught as { inner: MintUrlMigrationConflictError }).inner
             : null;
       expect(conflictError).toBeInstanceOf(MintUrlMigrationConflictError);
-      expect(conflictError!.message).not.toContain(rawSecret);
-      expect(conflictError!.conflicts).toHaveLength(1);
-      expect(conflictError!.conflicts[0]!.table).toBe('coco_cashu_proofs');
 
       repositories.db.close();
       await reopened.open();
