@@ -8,7 +8,7 @@
 '@cashu/coco-indexeddb': major
 ---
 
-Upgrade `@cashu/cashu-ts` to `5.0.0-rc.13`, pinned exactly in `@cashu/coco-core` and in the
+Upgrade `@cashu/cashu-ts` to `5.0.0-rc.15`, pinned exactly in `@cashu/coco-core` and in the
 `@cashu/cashu-ts` peer dependency of every adapter package. v3 (`02`-prefix) keysets stay closed:
 Coco never holds, selects or stores proofs on them, including after a mint rejects a keyset.
 Mint, melt, send, receive, payment requests, Restore and Sweep behave as before on pre-v3 mints,
@@ -75,3 +75,21 @@ Changes from cashu-ts that reach Coco callers:
 - An OIDC provider whose https discovery document names an http endpoint is refused.
 - Re-exported types: in `MintInfo`, a NUT-04/05 method entry's `method_name`, `min_amount` and
   `max_amount` are optional in the type, and `Proof.dleq` requires `r`.
+
+The following changes apply when upgrading from cashu-ts RC.13 to RC.15.
+
+- Pass an array to `wallet.spendOptions(proofs, options)`. It returns one result per proof in
+  input order. `keyPathHeldBy` identifies who holds the key path and `othersCanSpendAt` gives
+  the earliest known competing spend time in Unix seconds (zero for immediate access). Its
+  absence does not guarantee exclusive control.
+- Await `recoverV3SecretKeys()`. Recovery scans now yield and accept an optional abort signal.
+- Melt refuses spends that reveal a hashlock preimage. Swap the locked proofs first, then melt
+  the resulting proofs.
+- Malformed tokens, payment requests, proof JSON and mint responses now fail more consistently
+  with `CTSError`. Quote checks also reject mismatched responses.
+- NUT-11 rejects tags with a key but no value. Refund keys without a locktime have no effect.
+  Witness normalization drops entries that are not Schnorr signatures.
+- `OIDCAuth` defaults to a five-minute `requestTimeout` for each discovery and token request,
+  including reading the body. Set the timeout in milliseconds or use `Infinity` to disable it.
+- Swap, Mint, Batch Mint and Melt previews can include the mint's NUT-06 `mintPubkey`. When
+  present, the SDK checks it at completion to prevent submitting the preview to a different mint.

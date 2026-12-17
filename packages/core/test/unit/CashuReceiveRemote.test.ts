@@ -1,4 +1,3 @@
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import {
   Amount,
   OutputData,
@@ -8,6 +7,7 @@ import {
   createNewMintKeys,
   hashToCurve,
   pointFromHex,
+  schnorrSignMessage,
   serializeMintKeys,
   type AmountLike,
   type MintKeys,
@@ -17,6 +17,7 @@ import { describe, expect, it } from 'bun:test';
 import { CashuReceiveRemote } from '../../infra/handlers/receive/CashuReceiveRemote.ts';
 import type { MintRequestFn } from '../../infra/MintRequestProvider.ts';
 import type { MintMetadata } from '../../mints/MintMetadata.ts';
+import { createKeyChain } from '../../proofs/KeysetSelection.ts';
 import { serializeOutputData, deserializeOutputData } from '../../utils.ts';
 import { testMintInfo } from '../fixtures/MintMetadata.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
@@ -111,13 +112,15 @@ function environment() {
     keep: OutputData.createDeterministicData(7, new Uint8Array(64).fill(1), 0, keys),
     send: [],
   });
+  const secret = JSON.stringify(['P2PK', { nonce: 'first', data: keys.keys['1'], tags: [] }]);
+  const signature = schnorrSignMessage(secret, mintKeys.privKeys['1']!);
   const inputProofs: Proof[] = [
     {
       id: keys.id,
       amount: Amount.from(2),
-      secret: JSON.stringify(['P2PK', { nonce: 'first', data: keys.keys['1'], tags: [] }]),
+      secret,
       C: keys.keys['1']!,
-      witness: '{"signatures":["persisted"]}',
+      witness: JSON.stringify({ signatures: [signature] }),
     },
     { id: keys.id, amount: Amount.from(4), secret: 'second', C: keys.keys['2']! },
     { id: keys.id, amount: Amount.from(1), secret: 'third', C: keys.keys['1']! },
