@@ -41,7 +41,7 @@ export class BatchMintOpsApi {
   /**
    * Admit, prepare and submit one exact NUT-29 request. Resolves `finalized` on issuance, `failed`
    * on a definitive rejection, or still `executing` when the outcome is ambiguous; recover it later
-   * with `recovery.run()`.
+   * with `refresh(operationId)` or `recovery.run()`.
    */
   execute(input: ExecuteBatchMintInput): Promise<BatchMintOperation> {
     return this.service.execute({
@@ -57,6 +57,15 @@ export class BatchMintOpsApi {
   /** Returns a Batch Mint Operation by ID, or `null` when it does not exist. */
   get(operationId: string): Promise<BatchMintOperation | null> {
     return this.service.getOperation(operationId);
+  }
+
+  /**
+   * Recover one executing batch from saved proofs or exact ordered replay, using Restore only
+   * after a qualifying rejection. Ambiguous outcomes retain the executing batch and reservations.
+   * Terminal batches return without mint I/O. Rejects for an unknown ID.
+   */
+  refresh(operationId: string): Promise<BatchMintOperation> {
+    return this.service.recover(operationId);
   }
 
   /** Lists Batch Mint Operations in any state with a member for this quote. */

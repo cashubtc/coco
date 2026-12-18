@@ -937,7 +937,7 @@ describe('SendOperationService', () => {
     eventBus.on('send:rolled-back', ({ operationId }) => {
       rolledBack.push(operationId);
     });
-    await buildService().recoverPendingOperations();
+    await buildService().repairOperations();
     expect((await sendOpRepo.getById(id))?.state).toBe('rolled_back');
     expect(remote.reclaim).toHaveBeenCalledTimes(2);
     expect(remote.reclaim.mock.calls[1]![1]).toEqual(remote.reclaim.mock.calls[0]![1]);

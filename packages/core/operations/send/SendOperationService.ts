@@ -37,6 +37,7 @@ import type {
   CompleteSendReclaimResult,
   FailSendExecutionResult,
   PrepareSendResult,
+  RecoverLegacyExactSendResult,
   SwapTransportRequest,
 } from './SendTransitionTypes.ts';
 
@@ -78,7 +79,7 @@ import { OperationIdLock } from '../OperationIdLock';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 import type { SendOperationQueries } from './SendOperationQueries.ts';
 import type { SendRemote, SendRemoteSession } from './SendRemote.ts';
-import { canCompleteWithInput } from './SendValidation.ts';
+import { canCompleteWithInput, matchesLegacyP2pkOutputs } from './SendValidation.ts';
 
 /** Informational observation target; applying evidence always rechecks the persisted Send. */
 export interface SendProofObservationTarget {
@@ -180,7 +181,7 @@ export class SendOperationService {
   /** In-memory lock to prevent concurrent operations on the same operation ID */
   private readonly operationIdLock = new OperationIdLock();
   /** Lock for the global recovery process */
-  private recoveryLock: Promise<void> | null = null;
+  private recoveryLock = false;
   /** In-memory lock to serialize proof selection/reservation per mint */
   private readonly mintScopedLock: MintScopedLock;
 
@@ -219,7 +220,7 @@ export class SendOperationService {
    * Check if recovery is currently in progress.
    */
   isRecoveryInProgress(): boolean {
-    return this.recoveryLock !== null;
+    return this.recoveryLock;
   }
 
   /**
@@ -907,28 +908,28 @@ export class SendOperationService {
     };
   }
 
-  /** Recovery entry: take the operation lock, settle, then publish outside the lock. */
-  private async recoverRollingBackOperation(op: SendOperation): Promise<void> {
-    let releaseLock: () => void;
+  /** A concurrent command already owns this attempt. Never replay alongside it. */
+  private async tryAcquireRecoveryLock(op: ExecutingSendOperation | RollingBackSendOperation) {
     try {
-      releaseLock = await this.acquireOperationLock(op.id);
+      return await this.acquireOperationLock(op.id);
     } catch (error) {
       if (!(error instanceof OperationInProgressError)) throw error;
-      this.logger?.debug('Skipping rolling_back Send recovery because it is in progress', {
+      this.logger?.debug('Skipping Send recovery because it is in progress', {
         operationId: op.id,
+        state: op.state,
       });
       return;
     }
+  }
+
+  /** Settle one interrupted reclaim under its operation lock, then publish. */
+  async recoverRollingBackOperation(op: RollingBackSendOperation): Promise<void> {
+    const releaseLock = await this.tryAcquireRecoveryLock(op);
+    if (!releaseLock) return;
     let outcome: SendReclaimOutcome;
     try {
       const latest = await this.operationQueries.getById(op.id);
-      if (!latest || latest.state !== 'rolling_back') {
-        this.logger?.debug('Skipping rolling_back Send recovery because state changed', {
-          operationId: op.id,
-          state: latest?.state,
-        });
-        return;
-      }
+      if (!latest || latest.state !== 'rolling_back') return;
       outcome =
         latest.method === 'default'
           ? await this.resolveInterruptedReclaim(latest, 'Reclaim completed during recovery')
@@ -979,98 +980,68 @@ export class SendOperationService {
     }
   }
 
-  /**
-   * Recover pending operations on startup.
-   * This should be called during initialization.
-   * Throws if recovery is already in progress.
-   */
+  /** Run both passes for explicit family recovery. Concurrent sweeps are rejected. */
   async recoverPendingOperations(): Promise<void> {
     if (this.recoveryLock) {
       throw new Error('Recovery is already in progress');
     }
 
-    let releaseRecoveryLock: () => void;
-    this.recoveryLock = new Promise<void>((resolve) => {
-      releaseRecoveryLock = resolve;
-    });
-
+    this.recoveryLock = true;
     try {
-      let initCount = 0;
-      let executingCount = 0;
-      let pendingCount = 0;
-      let rollingBackCount = 0;
-      let orphanCount = 0;
+      await this.repairOperations();
+      await this.checkPendingOperations();
+    } finally {
+      this.recoveryLock = false;
+    }
+  }
 
-      // 1. Clean up failed init operations
-      const initOps = await this.operationQueries.getByState('init');
-      for (const op of initOps) {
-        await this.recoverInitOperation(op as InitSendOperation);
-        initCount++;
-      }
+  /** Repair interrupted Sends and local bookkeeping without polling waiting recipients. */
+  async repairOperations(): Promise<void> {
+    for (const op of await this.operationQueries.getByState('init')) {
+      if (op.state === 'init') await this.recoverInitOperation(op);
+    }
+    for (const op of await this.operationQueries.getByState('prepared')) {
+      this.logger?.warn('Found stale prepared operation, user can rollback manually', {
+        operationId: op.id,
+      });
+    }
 
-      // 2. Log warnings for prepared operations (leave for user to decide)
-      const preparedOps = await this.operationQueries.getByState('prepared');
-      for (const op of preparedOps) {
-        this.logger?.warn('Found stale prepared operation, user can rollback manually', {
+    // One snapshot keeps swaps recovered to pending out of the local completion pass.
+    for (const op of await this.operationQueries.getPending()) {
+      try {
+        switch (op.state) {
+          case 'executing':
+            await this.recoverExecutingOperation(op);
+            break;
+          case 'rolling_back':
+            await this.recoverRollingBackOperation(op);
+            break;
+          case 'pending':
+            await this.advancePendingOperation(op.id);
+            break;
+        }
+      } catch (error) {
+        this.logger?.error(`Error recovering ${op.state} operation`, {
           operationId: op.id,
+          error: error instanceof Error ? error.message : String(error),
         });
       }
+    }
+    await this.cleanupOrphanedReservations();
+  }
 
-      // 3. Recover executing operations
-      const executingOps = await this.operationQueries.getByState('executing');
-      for (const op of executingOps) {
-        try {
-          await this.recoverExecutingOperation(op as ExecutingSendOperation);
-          executingCount++;
-        } catch (e) {
-          this.logger?.error('Error recovering executing operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
+  /** Check the remaining pending Sends once, including swaps that repair just recovered. */
+  async checkPendingOperations(): Promise<void> {
+    for (const op of await this.operationQueries.getByState('pending')) {
+      if (op.state !== 'pending') continue;
+      try {
+        await this.checkPendingOperation(op);
+      } catch (error) {
+        this.logger?.error('Error checking pending operation', {
+          operationId: op.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-
-      // 4. Check pending operations
-      const pendingOps = await this.operationQueries.getByState('pending');
-      for (const op of pendingOps) {
-        try {
-          await this.checkPendingOperation(op as PendingSendOperation);
-          pendingCount++;
-        } catch (e) {
-          this.logger?.error('Error checking pending operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      // 5. Settle interrupted reclaims from mint evidence
-      const rollingBackOps = await this.operationQueries.getByState('rolling_back');
-      for (const op of rollingBackOps) {
-        try {
-          await this.recoverRollingBackOperation(op);
-        } catch (e) {
-          this.logger?.error('Error recovering rolling_back operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-        rollingBackCount++;
-      }
-
-      // 6. Clean up orphaned proof reservations
-      orphanCount = await this.cleanupOrphanedReservations();
-
-      this.logger?.info('Recovery completed', {
-        initOperations: initCount,
-        executingOperations: executingCount,
-        pendingOperations: pendingCount,
-        rollingBackOperations: rollingBackCount,
-        orphanedReservations: orphanCount,
-      });
-    } finally {
-      this.recoveryLock = null;
-      releaseRecoveryLock!();
     }
   }
 
@@ -1082,6 +1053,7 @@ export class SendOperationService {
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(cleanupLegacySendInit, op.id),
     );
+    if (!result) return;
     if (result.releasedProofSecrets.length > 0) {
       this.eventBus.emit('proofs:released', {
         mintUrl: result.mintUrl,
@@ -1091,26 +1063,28 @@ export class SendOperationService {
     this.logger?.info('Cleaned up failed init operation', { operationId: op.id });
   }
 
-  /**
-   * Recover an executing swap using only its persisted inputs, outputs, and memo.
-   */
-  private async recoverExecutingOperation(op: ExecutingSendOperation): Promise<void> {
-    const latest = await this.operationQueries.getById(op.id);
-    if (!latest || latest.state !== 'executing') {
-      this.logger?.debug('Skipping executing Send recovery because state changed', {
-        operationId: op.id,
-        state: latest?.state,
-      });
-      return;
+  /** Recover just this execution, without checking the resulting token for redemption. */
+  async recoverExecutingOperation(op: ExecutingSendOperation): Promise<void> {
+    const releaseLock = await this.tryAcquireRecoveryLock(op);
+    if (!releaseLock) return;
+    let recovered: RecoverLegacyExactSendResult | undefined;
+    let outcome: SwapExecutionOutcome | undefined;
+    try {
+      const latest = await this.operationQueries.getById(op.id);
+      if (!latest || latest.state !== 'executing') return;
+      if (latest.needsSwap) {
+        outcome = await this.resolveInterruptedSwap(latest);
+      } else {
+        const updatedAt = Date.now();
+        recovered = await this.transactionRunner.run((tx) =>
+          tx.perform(recoverLegacyExactSend, { operationId: latest.id, updatedAt }),
+        );
+      }
+    } finally {
+      releaseLock();
     }
-    if (!latest.needsSwap) {
-      const updatedAt = Date.now();
-      const recovered = await this.transactionRunner.run((tx) =>
-        tx.perform(recoverLegacyExactSend, {
-          operationId: latest.id,
-          updatedAt,
-        }),
-      );
+
+    if (recovered) {
       if (recovered.readyProofSecrets.length > 0) {
         this.eventBus.emit('proofs:state-changed', {
           mintUrl: recovered.operation.mintUrl,
@@ -1119,8 +1093,17 @@ export class SendOperationService {
         });
       }
       this.publishCancelledSend(recovered);
-      return;
+    } else if (outcome?.status === 'PENDING') {
+      this.publishAppliedSwap(outcome.result);
+    } else if (outcome?.status === 'FAILED') {
+      this.publishFailedSwap(outcome.result);
     }
+  }
+
+  /** The caller holds the lock. Only the persisted inputs, outputs and memo can be replayed. */
+  private async resolveInterruptedSwap(
+    latest: ExecutingSendOperation,
+  ): Promise<SwapExecutionOutcome | undefined> {
     if (!latest.outputData) {
       this.logger?.warn('Executing Send lacks a persisted swap request; leaving it for recovery', {
         operationId: latest.id,
@@ -1169,16 +1152,11 @@ export class SendOperationService {
         remote,
         'replay',
       );
-      if (outcome.status === 'FAILED') {
-        this.publishFailedSwap(outcome.result);
-      } else {
-        this.publishAppliedSwap(outcome.result);
-      }
       this.logger?.info('Replayed executing Send from its persisted request', {
         operationId: latest.id,
         result: outcome.status,
       });
-      return;
+      return outcome;
     }
 
     if (!allSpent) {
@@ -1251,22 +1229,16 @@ export class SendOperationService {
         token,
       }),
     );
-    this.publishAppliedSwap(applied);
     this.logger?.info('Restored executing Send outputs from its persisted request', {
       operationId: recoveryOperation.id,
     });
+    return { status: 'PENDING', result: applied };
   }
 
   /**
    * Check a pending operation to see if it should be finalized.
    */
   async checkPendingOperation(op: PendingSendOperation): Promise<void> {
-    const latest = await this.operationQueries.getById(op.id);
-    if (!latest || latest.state !== 'pending') return;
-    return this.checkPersistedSend(latest);
-  }
-
-  private async checkPersistedSend(op: PendingSendOperation): Promise<void> {
     const latest = await this.operationQueries.getById(op.id);
     if (!latest || latest.state !== 'pending') return;
     const sendSecrets = getSendProofSecrets(latest);
@@ -1336,22 +1308,26 @@ export class SendOperationService {
   }
 
   /**
-   * Reassess persisted proof evidence without polling. Legacy tokenless P2PK records wait for
-   * Operation Recovery or a new observation to verify their complete allocation with the mint.
+   * Reassess persisted proof evidence without polling. A missing legacy P2PK output still
+   * requires a full allocation check with the mint during remote recovery.
    * The completion transition rechecks state, exact proofs and ownership in its transaction.
    */
   async advancePendingOperation(operationId: string): Promise<void> {
     const operation = await this.operationQueries.getById(operationId);
     if (!operation || operation.state !== 'pending') return;
-    if (isLegacyTokenlessP2pkSend(operation)) return;
     const secrets = getSendProofSecrets(operation);
     const proofs = await this.proofQueries.getProofsBySecrets(operation.mintUrl, secrets);
     if (
       secrets.length === 0 ||
-      proofs.length !== new Set(secrets).size ||
+      proofs.length !== secrets.length ||
+      new Set(secrets).size !== secrets.length ||
       proofs.some((proof) => proof.state !== 'spent')
     )
       return;
+    if (isLegacyTokenlessP2pkSend(operation)) {
+      const bySecret = new Map(proofs.map((proof) => [proof.secret, proof]));
+      if (!matchesLegacyP2pkOutputs(operation, secrets, bySecret, 'local')) return;
+    }
     const updatedAt = Date.now();
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(completePendingSend, { operationId, updatedAt }),
