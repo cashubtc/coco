@@ -2,6 +2,7 @@ import { JSONInt } from '@cashu/cashu-ts';
 import { initializeCoco, normalizeUnit, type Manager } from '@cashu/coco-core';
 import type { Repositories } from '@cashu/coco-core/adapter';
 import type { IntegrationTestOptions, IntegrationTestRunner } from './integration.ts';
+import { afterDeliveryRecorded } from './paymentRequestReceiveLifecycle.ts';
 
 type Interruption = 'before swap' | 'after swap';
 
@@ -56,6 +57,8 @@ export function runReceiveRecoveryTests(
   const { describe, it, afterEach, expect } = runner;
   const { createRepositories, mintUrl, logger } = options;
   const unit = normalizeUnit(options.customUnit ?? 'sat');
+  const expectedFee = options.customUnit ? '0' : '1';
+  const expectedGross = options.customUnit ? '7' : '8';
   const cleanup: (() => Promise<void>)[] = [];
 
   async function wallet(onConnect?: (repositories: Repositories) => void) {
@@ -152,6 +155,8 @@ export function runReceiveRecoveryTests(
             const child = pending[0]!;
             expect(child.state).toBe('executing');
             if (child.state !== 'executing') throw new Error('Expected an unresolved swap');
+            expect(child.amount.toString()).toBe(expectedGross);
+            expect(child.fee.toString()).toBe(expectedFee);
             expect(wire.swaps).toHaveLength(1);
             const originalSwap = JSONInt.parse(wire.swaps[0]!) as {
               inputs: unknown[];
@@ -164,6 +169,8 @@ export function runReceiveRecoveryTests(
             if (request) {
               const attempt = await attempts.getByReceiveOperationId(child.id);
               expect(attempt?.state).toBe('receiving');
+              expect(attempt?.fee?.toString()).toBe(expectedFee);
+              expect(attempt?.netAmount?.toString()).toBe('7');
               expect(attempt?.requestOperationId).toBe(request.id);
               expect((await incoming.get(request.id))?.state).toBe('active');
             }
@@ -226,6 +233,62 @@ export function runReceiveRecoveryTests(
         }, 30000);
       }
     }
+
+    it('records the child amounts when recovery prepares an accepted delivery', async () => {
+      const token = await payment();
+      const receiver = await wallet();
+      const incoming = receiver.manager.paymentRequests.incoming;
+      const request = await incoming.create({ amount: { amount: 7, unit }, mints: [mintUrl] });
+      const payload = { ...token, unit, id: request.requestId, memo: 'Order' };
+      const source = {
+        transport: 'post' as const,
+        transportMessageId: 'delivery',
+        senderPubkey: 'payer',
+      };
+      afterDeliveryRecorded(receiver.repositories, request.id, () => {
+        throw new Error('Interrupted after acceptance');
+      });
+      await expect(incoming.ingestPayload(payload, source)).rejects.toThrow(
+        'Interrupted after acceptance',
+      );
+
+      // Keep settlement from masking missing accounting on the recovered attempt.
+      const wire = observeMint(mintUrl, 'before swap');
+      try {
+        const { manager, repositories } = await receiver.restart();
+        const [attempt] =
+          await repositories.paymentRequestReceiveAttemptRepository.getByRequestOperationId(
+            request.id,
+          );
+        if (attempt?.state !== 'receiving') throw new Error('Expected an unresolved delivery');
+        const child = await repositories.receiveOperationRepository.getByPaymentRequestAttemptId(
+          attempt.id,
+        );
+        if (child?.state !== 'executing' || child.source?.type !== 'payment-request')
+          throw new Error('Expected the linked payment request Receive');
+        expect(child.id).toBe(attempt.receiveOperationId);
+        expect(child.source.requestOperationId).toBe(request.id);
+        expect(child.source.requestId).toBe(request.requestId);
+        expect(child.source.attemptId).toBe(attempt.id);
+        expect(child.source.transport).toBe(source.transport);
+        expect(child.source.transportMessageId).toBe(source.transportMessageId);
+        expect(child.source.senderPubkey).toBe(source.senderPubkey);
+        expect(child.source.memo).toBe(payload.memo);
+        expect(attempt.grossAmount.toString()).toBe(expectedGross);
+        expect(attempt.fee?.toString()).toBe(expectedFee);
+        expect(attempt.netAmount?.toString()).toBe('7');
+        expect(await spendable(manager)).toBe('0');
+        wire.reconnect();
+        await manager.paymentRequests.incoming.recovery.run();
+        const replay = await manager.paymentRequests.incoming.ingestPayload(payload, source);
+        expect(replay.attempt.id).toBe(attempt.id);
+        expect(replay.attempt.state).toBe('finalized');
+        expect(wire.committed).toBe(1);
+        expect(await spendable(manager)).toBe('7');
+      } finally {
+        wire.dispose();
+      }
+    }, 30000);
 
     for (const blockedOnRestart of [false, true]) {
       const name = blockedOnRestart
@@ -309,6 +372,9 @@ export function runReceiveRecoveryTests(
             const received = await reopened.ops.receive.get(child.id);
             if (received?.state !== 'finalized')
               throw new Error('Expected the original child to finalize');
+            expect(JSONInt.stringify(received.inputProofs)).toBe(
+              JSONInt.stringify(child.inputProofs),
+            );
             expect(JSONInt.stringify(received.outputData)).toBe(
               JSONInt.stringify(child.outputData),
             );
