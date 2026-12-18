@@ -30,7 +30,7 @@
   "peerDependencies": {
     "@cashu/coco-core": "^2.0.1",
     "typescript": "^5",
-    "@cashu/cashu-ts": "5.0.0-rc.13"
+    "@cashu/cashu-ts": "5.0.0-rc.15"
   },
   "dependencies": {
     "fake-bolt11": "^0.1.1"

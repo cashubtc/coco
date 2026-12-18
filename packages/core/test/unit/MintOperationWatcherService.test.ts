@@ -1550,7 +1550,8 @@ describe('Mint Operation Watcher polling', () => {
         amount_paid: Amount.zero(),
       });
       await repo.mintQuoteRepository.upsertMintQuote(quote);
-      return quote;
+      // The repository assigns updatedAt on write. Compare against the persisted quote.
+      return repo.mintQuoteRepository.getMintQuoteById(quote);
     };
     const eventBus = new EventBus<CoreEvents>();
     const mintService = createMintServiceForMetadata(repo, undefined, eventBus);
@@ -1738,6 +1739,7 @@ describe('Mint Operation Watcher polling', () => {
         intervalMs: 5,
       });
       const original = await seedQuote('a');
+      expect(original).not.toBeNull();
       await seedQuote('b');
       if (!overrides) {
         spyOn(repo, 'withTransaction').mockRejectedValueOnce(new Error('storage unavailable'));

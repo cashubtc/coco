@@ -2,7 +2,7 @@ import { describe, expect, it, mock } from 'bun:test';
 import { schnorr, secp256k1 } from '@noble/curves/secp256k1.js';
 import { bytesToHex, hexToBytes } from '@noble/curves/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import type { Proof } from '@cashu/cashu-ts';
+import { mnemonicToSeedSync, type Proof } from '@cashu/cashu-ts';
 import { KeypairDerivation } from '../../keypairs/KeypairDerivation.ts';
 import { KeypairP2pkSigner } from '../../keypairs/P2pkSigner.ts';
 import { findP2pkKeyPair } from '../../keypairs/P2pkKeyLookup.ts';
@@ -25,6 +25,22 @@ describe('shared keypair capabilities', () => {
     expect(input.derive(0)).toEqual(first);
     expect(input.derive(1).publicKeyHex).not.toBe(first.publicKeyHex);
     expect(reads).toBe(1);
+  });
+
+  it('derives the published NUT-20 mint quote public keys', async () => {
+    // cashubtc/nuts@91c7cde16c5dbd16b5aff9251be5b5924f8838c3 tests/20-test.md
+    const mnemonic =
+      'half depart obvious quality work element tank gorilla view sugar picture humble';
+    const expected = [
+      '03062837166e56114b59a4d1fd3a5a812bf7aadc1dde758428cf943d80acd41539',
+      '02b47d9d41725f5ce6f08c874835cef25376cb1e95f6cb073fef52ca8fd986cf15',
+      '029acbd3a46fd75bc05ba0226d0b4d909b2fb6e96c80544a094a1a3567737e44d3',
+      '0373e4a42fbe0a4e18aadb57cf500b655f2446b4071ee579121d2ed8905bcc49c2',
+      '02b8709bfce17c10f1864f5218844533ae60930d52089669b317d8b5f474eec071',
+    ];
+    const derivation = new KeypairDerivation(async () => mnemonicToSeedSync(mnemonic));
+    const { derive } = await derivation.prepare('nut20_mint_quote');
+    expect(expected.map((_, index) => derive(index).publicKeyHex)).toEqual(expected);
   });
 
   it('signs through a read-only interface and never creates a missing key', async () => {
