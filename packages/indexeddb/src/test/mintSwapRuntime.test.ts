@@ -27,8 +27,10 @@ describe('Mint Swap recovery runtime in IndexedDB', () => {
         repositories = new IndexedDbRepositories({ name });
         fixture = await mintSwapFixture(repositories, { initialize: false });
         fixture.setTime(30_000);
-        fixture.setSourceState(paid ? 'PAID' : 'UNPAID');
-        fixture.setDestinationState('ISSUED');
+        // The processor consumes committed watcher observations even when their hints were lost.
+        await fixture.saveSource(paid ? 'PAID' : 'UNPAID');
+        if (paid) await fixture.saveDestination('ISSUED');
+        else fixture.setSourceState('UNPAID'); // Confirm non-payment under the source lock.
         const service = fixture.service();
         // Deliberately drop every coordinator event from the observer's bus.
         const api = new MintSwapOpsApi(service, new EventBus<CoreEvents>(), disposal.signal);
@@ -40,7 +42,7 @@ describe('Mint Swap recovery runtime in IndexedDB', () => {
         );
         await processor.start();
         expect((await waiting).status).toBe(paid ? 'completed' : 'cancelled');
-        expect(fixture.requests).not.toContain('melt');
+        expect(fixture.requests).toEqual(paid ? ['recover-mint'] : ['observe-source']);
         await processor.stop();
         await service.dispose();
       } finally {
