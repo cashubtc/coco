@@ -38,7 +38,9 @@ async function createRepositories() {
       repositories = await open();
       return repositories;
     },
-    dispose: async () => repositories.db.close(),
+    // Shared suites can dispose storage before their Manager. Only reopen() closes a
+    // connection explicitly, after shutdown. Playwright discards the ephemeral databases.
+    dispose: async () => {},
   };
 }
 
