@@ -189,6 +189,10 @@ const result = await coco.paymentRequests.incoming.claimPayload(request.id, payl
 console.log(result.operation.state);
 ```
 
+When a claim or recovery links a prepared Receive Operation, the attempt records
+the child's input fee and net amount. These amounts can be present while the
+attempt is still `receiving`. Check for `finalized` before treating the payment as settled.
+
 If `claimPayload()` throws after the child Receive Operation is saved, the payment can still
 finish. On startup, Coco resumes a `prepared` child using its saved inputs and outputs.
 For an `executing` child, recovery first checks the wallet for output proofs saved by that
