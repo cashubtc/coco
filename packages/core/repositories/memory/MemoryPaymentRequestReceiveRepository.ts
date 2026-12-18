@@ -11,16 +11,15 @@ import type {
 import { cloneMemoryValue, COPY_MEMORY_REPOSITORY_STATE } from './MemoryRepositoryTransaction.ts';
 
 function cloneOperation(operation: PaymentRequestReceiveOperation): PaymentRequestReceiveOperation {
-  return { ...operation, mints: [...operation.mints] };
+  return cloneMemoryValue(operation);
 }
 
+/**
+ * The stored payload keeps nested proof material, including each proof's optional `dleq` and
+ * `witness`, detached from the caller's value.
+ */
 function cloneAttempt(attempt: PaymentRequestReceiveAttempt): PaymentRequestReceiveAttempt {
-  return {
-    ...attempt,
-    payload: attempt.payload
-      ? { ...attempt.payload, proofs: attempt.payload.proofs.map((proof) => ({ ...proof })) }
-      : undefined,
-  };
+  return cloneMemoryValue(attempt);
 }
 
 export class MemoryPaymentRequestReceiveOperationRepository implements PaymentRequestReceiveOperationRepository {
