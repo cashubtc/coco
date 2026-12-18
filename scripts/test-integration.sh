@@ -14,6 +14,7 @@ SECOND_MINT_MNEMONIC='zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong'
 SECOND_MINT_PACKAGES=(core)
 # Identifies this run's containers and temp files, so concurrent runs from other worktrees are left alone.
 RUN_ID="$$-${RANDOM}${RANDOM}"
+POSTGRES_CONTAINER=""
 
 # Platform flag (arm64 hosts need linux/amd64 for mintd image)
 case "$(uname -m)" in
@@ -284,6 +285,30 @@ stop_mint_container() {
     docker rm -f "$container_name" >/dev/null 2>&1 || true
 }
 
+start_postgres_container() {
+    local address attempt
+    POSTGRES_CONTAINER="coco-postgres-${RUN_ID}"
+    log_info "Starting temporary PostgreSQL container..."
+    # Let Docker allocate the host port atomically and bind only on loopback.
+    docker run -d --name "$POSTGRES_CONTAINER" -p 127.0.0.1::5432 \
+        --tmpfs /var/lib/postgresql/data \
+        -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=coco_test \
+        postgres:17-alpine || return 1
+    address=$(docker port "$POSTGRES_CONTAINER" 5432/tcp) || return 1
+
+    # The temporary server during initdb only listens on a Unix socket.
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        if docker exec "$POSTGRES_CONTAINER" pg_isready -h 127.0.0.1 -U postgres -d coco_test >/dev/null; then
+            export POSTGRES_URL="postgres://postgres:postgres@${address}/coco_test"
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_error "PostgreSQL failed to start"
+    docker logs "$POSTGRES_CONTAINER"
+    return 1
+}
+
 # Run a specific integration test
 run_test() {
     local package_name=$1
@@ -305,6 +330,11 @@ run_test() {
     if [ ! -f "$test_file" ]; then
         log_error "Test file not found: $test_file"
         return 1
+    fi
+
+    if [ "$package_name" = "postgres" ] && [ -z "${POSTGRES_URL:-}" ]; then
+        local POSTGRES_URL
+        start_postgres_container || return 1
     fi
 
     # Start mint container for this test
@@ -400,7 +430,7 @@ run_test() {
 
         # Core's `test` script rebuilds core and adapter-tests, which this script has just built.
         local test_command=(bun run test --)
-        if [ "$package_name" = "core" ]; then
+        if [ "$package_name" = "core" ] || [ "$package_name" = "postgres" ]; then
             test_command=(bun test)
         fi
 
@@ -489,9 +519,9 @@ run_all_tests() {
     fi
 }
 
-# Cleanup function - stop this run's mint containers
+# Stop only this run's containers
 cleanup() {
-    log_info "Cleaning up mint containers..."
+    log_info "Cleaning up test containers..."
     cd "$PROJECT_ROOT"
     local containers
     containers=$(docker ps -a --filter "name=cdk-mint-${RUN_ID}-" --format "{{.Names}}" 2>/dev/null || true)
@@ -499,6 +529,9 @@ cleanup() {
         echo "$containers" | while read -r container; do
             [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1 || true
         done
+    fi
+    if [ -n "$POSTGRES_CONTAINER" ]; then
+        docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
     fi
     for config_file in "${MINT_CONFIG_FILES[@]}"; do
         rm -f "$config_file"
@@ -618,15 +651,21 @@ if [ -n "$CUSTOM_UNIT_VALUE" ]; then
 fi
 
 log_info "Building packages..."
-cd "$PROJECT_ROOT/packages/adapter-tests"
-bun run build
-
 cd "$PROJECT_ROOT/packages/core"
 bun run build
 
-# Build storage adapters
-cd "$PROJECT_ROOT/packages/sqlite-bun"
+cd "$PROJECT_ROOT/packages/adapter-tests"
 bun run build
+
+# Build storage adapters
+if [ "$COMMAND" != "postgres" ]; then
+    cd "$PROJECT_ROOT/packages/sqlite-bun"
+    bun run build
+fi
+if [ "$COMMAND" = "postgres" ] || [ "$COMMAND" = "all" ]; then
+    cd "$PROJECT_ROOT/packages/postgres"
+    bun run build
+fi
 
 # Check if any browser tests will be run
 uses_browser_tests() {

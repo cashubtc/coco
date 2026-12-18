@@ -32,6 +32,7 @@ flag or fix the prose.
 - `packages/expo-sqlite` - Expo SQLite adapter for React Native and Expo apps
 - `packages/sqlite3` - `better-sqlite3` adapter for Node.js
 - `packages/sqlite-bun` - Bun SQLite adapter
+- `packages/postgres` - PostgreSQL adapter (`@cashu/coco-postgres`) with Wallet-scoped row-level security
 - `packages/cocod` - Cashu wallet CLI and daemon built on the workspace packages (private,
   not published)
 - `packages/docs` - VitePress documentation site
@@ -55,7 +56,7 @@ bun run --filter='@cashu/coco-react' lint
 bun run --filter='cocod' test
 ```
 
-The plain `test` scripts in core and the SQLite adapters include mint-backed tests.
+The plain `test` scripts in core, PostgreSQL and the SQLite adapters include mint-backed tests.
 Use the integration runner below to provision their mints.
 
 Run the smallest relevant test set for your change. If you touch shared logic,
@@ -102,6 +103,13 @@ MINT_URL=http://localhost:3338 MINT_URL_2=http://localhost:3339 \
   bun test packages/core/test/integration/integration.test.ts
 ```
 
+#### PostgreSQL tests
+
+`bun run test:integration postgres` uses `POSTGRES_URL` when set. Point it at a disposable
+database where the test user can create schemas. Otherwise the runner starts a temporary
+PostgreSQL 17 container on loopback and removes it on exit. See the
+[adapter README](packages/postgres/README.md#development) for the local driver and RLS tests.
+
 #### IndexedDB browser tests
 
 The local runner uses Chromium and starts the test mint. On Linux systems missing Chromium's
@@ -134,7 +142,7 @@ that scope. Tests that need fresh funding or multiple Coco Sessions can use the 
 - Disable the watchers and processors in the `initializeCoco` config unless the test is about them, and
   `dispose()` every Manager in `afterEach`.
 - Create a fresh seed per test. Tests share one mint, so do not depend on its prior state.
-- For core and the SQLite adapters, import new integration suites from the package's
+- For core, PostgreSQL and the SQLite adapters, import new integration suites from the package's
   `integration.test.ts`. The runner selects that file explicitly. IndexedDB's
   [Vitest configuration](packages/indexeddb/vitest.config.ts) discovers `src/test/**/*.test.ts`.
 - Run `bun run test:integration <package> -t '<your test name>'` for each applicable package in
