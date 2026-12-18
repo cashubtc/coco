@@ -98,7 +98,7 @@ export interface PaymentRequestReceiveClaimResult {
   receiveOperation?: ReceiveOperation;
 }
 
-function amountsFromReceive(receive: PreparedReceiveOperation | FinalizedReceiveOperation) {
+function amountsFromReceive(receive: Pick<PreparedReceiveOperation, 'amount' | 'fee'>) {
   return { fee: receive.fee, netAmount: receive.amount.subtract(receive.fee) };
 }
 
@@ -401,11 +401,7 @@ export class PaymentRequestReceiveService {
             ? await this.receiveOperationRepository.getByPaymentRequestAttemptId(currentAttempt.id)
             : null;
         if (childReceive) {
-          const linkedAttempt = await this.updateAttempt({
-            ...currentAttempt,
-            state: 'receiving',
-            receiveOperationId: childReceive.id,
-          });
+          const linkedAttempt = await this.recordReceivingAttempt(currentAttempt, childReceive);
           await this.recoverReceivingAttemptLocked(linkedAttempt);
           continue;
         }
@@ -614,11 +610,7 @@ export class PaymentRequestReceiveService {
       await this.assertSingleUseAvailable(operation, currentAttempt.id);
 
       const preparedReceive = await this.prepareChildReceive(operation, currentAttempt, payload);
-      currentAttempt = await this.updateAttempt({
-        ...currentAttempt,
-        state: 'receiving',
-        receiveOperationId: preparedReceive.id,
-      });
+      currentAttempt = await this.recordReceivingAttempt(currentAttempt, preparedReceive);
       await this.resumePreparedChildReceive(currentAttempt, preparedReceive, {
         ignoreMissingTransportHandler: true,
       });
@@ -695,16 +687,7 @@ export class PaymentRequestReceiveService {
       validationCompleted = true;
 
       const preparedReceive = await this.prepareChildReceive(operation, attempt, payload);
-      attempt = await this.updateAttempt({
-        ...attempt,
-        state: 'receiving',
-        receiveOperationId: preparedReceive.id,
-      });
-
-      attempt = await this.updateAttempt({
-        ...attempt,
-        ...amountsFromReceive(preparedReceive),
-      });
+      attempt = await this.recordReceivingAttempt(attempt, preparedReceive);
 
       const finalizedReceive = await this.receiveOperationService.execute(preparedReceive);
       attempt = await this.recordFinalizedAttempt(attempt, finalizedReceive);
@@ -1020,6 +1003,20 @@ export class PaymentRequestReceiveService {
     return !(error instanceof PaymentRequestError || error instanceof ProofValidationError);
   }
 
+  private recordReceivingAttempt(
+    attempt: PaymentRequestReceiveAttempt,
+    receive: ReceiveOperation,
+  ): Promise<PaymentRequestReceiveAttempt> {
+    return this.updateAttempt({
+      ...attempt,
+      state: 'receiving',
+      receiveOperationId: receive.id,
+      ...(receive.state === 'init' || receive.state === 'rolled_back'
+        ? {}
+        : amountsFromReceive(receive)),
+    });
+  }
+
   private recordFinalizedAttempt(
     attempt: PaymentRequestReceiveAttempt,
     receive: FinalizedReceiveOperation,
@@ -1095,10 +1092,7 @@ export class PaymentRequestReceiveService {
   ): Promise<void> {
     try {
       const preparedReceive = await this.receiveOperationService.prepare(receiveOperation);
-      const updatedAttempt = await this.updateAttempt({
-        ...attempt,
-        ...amountsFromReceive(preparedReceive),
-      });
+      const updatedAttempt = await this.recordReceivingAttempt(attempt, preparedReceive);
       await this.resumePreparedChildReceive(updatedAttempt, preparedReceive, {
         ignoreMissingTransportHandler: options?.ignoreMissingTransportHandler,
       });
