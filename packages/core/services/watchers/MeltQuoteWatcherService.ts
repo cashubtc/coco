@@ -147,7 +147,6 @@ export class MeltQuoteWatcherService {
   private readonly interests = new QuoteWatchInterests();
   private readonly records: QuoteWatchRecords<QuoteWatchRecord>;
   private offQuoteUpdated?: () => void;
-  private offUntrusted?: () => void;
 
   constructor(
     subs: SubscriptionManager,
@@ -208,25 +207,16 @@ export class MeltQuoteWatcherService {
     this.running = true;
     this.logger?.info('MeltQuoteWatcherService started');
 
-    this.offQuoteUpdated = this.bus.on('melt-quote:updated', async ({ quote }) => {
-      try {
-        if (this.running) await this.own(this.handleCanonicalQuoteUpdate(quote));
-      } catch (err) {
+    this.offQuoteUpdated = this.bus.on('melt-quote:updated', ({ quote }) => {
+      if (!this.running) return;
+      this.own(this.handleCanonicalQuoteUpdate(quote)).catch((err) => {
         this.logger?.error('Failed to handle canonical melt quote update', {
           mintUrl: quote.mintUrl,
           method: quote.method,
           quoteId: quote.quoteId,
           err,
         });
-      }
-    });
-
-    this.offUntrusted = this.bus.on('mint:untrusted', async ({ mintUrl }) => {
-      try {
-        if (this.running) await this.own(this.handleMintUntrusted(mintUrl));
-      } catch (err) {
-        this.logger?.error('Failed to stop watching melt quotes on untrust', { mintUrl, err });
-      }
+      });
     });
 
     if (this.options.watchExistingPendingQuotesOnStart) {
@@ -265,14 +255,6 @@ export class MeltQuoteWatcherService {
       }
     }
 
-    if (this.offUntrusted) {
-      try {
-        this.offUntrusted();
-      } finally {
-        this.offUntrusted = undefined;
-      }
-    }
-
     await this.records.stopAll();
     while (this.work.size > 0) await Promise.allSettled([...this.work]);
     this.interests.clear();
@@ -288,9 +270,14 @@ export class MeltQuoteWatcherService {
     this.registerInterest({ ...interest, owner: { kind: 'operation', id: interest.operationId } });
   }
 
-  /** @internal Ordinary and parent owners have independent identities and cleanup. */
-  removeOperationInterest(operationId: string): Promise<void> {
-    return this.removeInterest({ kind: 'operation', id: operationId });
+  /**
+   * @internal Acknowledge local withdrawal to the settlement processor immediately.
+   * The watcher drains cleanup on stop, independently of terminal operation publication.
+   */
+  async removeOperationInterest(operationId: string): Promise<void> {
+    this.removeInterest({ kind: 'operation', id: operationId }).catch((err) => {
+      this.logger?.error('Failed to remove melt operation watch interest', { operationId, err });
+    });
   }
 
   private async handleCanonicalQuoteUpdate(quote: MeltQuote): Promise<void> {
@@ -348,8 +335,7 @@ export class MeltQuoteWatcherService {
     }
     const policy = this.getPolicy(quote.method);
     const record = this.ensureWatchRecord(quote, policy);
-    // An acquisition can itself publish a canonical observation. Never join that acquisition
-    // from its canonical event listener, which would wait on its own publication.
+    // A canonical update needs only to join the existing interest. Setup is already owned.
     if (record.start) return interest.kind === 'canonical' ? Promise.resolve() : record.start;
     if (record.stop) return Promise.resolve();
     return this.activateWatchRecord(record, policy, quote.quote);
@@ -396,7 +382,6 @@ export class MeltQuoteWatcherService {
   ): Promise<void> {
     const key = toKey(record.mintUrl, record.method, record.quoteId);
 
-    let unsubscribe: UnsubscribeHandler | undefined;
     try {
       // A replacement must not reuse a physical subscription that an old record is still closing.
       const retired = this.records.retiredCleanup(key);
@@ -433,31 +418,20 @@ export class MeltQuoteWatcherService {
           await this.own(this.handleSubscriptionPayload(record, payload));
         },
       );
-      unsubscribe = subscription.unsubscribe;
+      // Retirement waits for this acquisition and releases even a late handle.
+      record.stop = subscription.unsubscribe;
     } catch (err) {
       this.logger?.warn('Failed to start melt quote watch', {
         mintUrl: record.mintUrl,
         method: record.method,
         quoteId: record.quoteId,
-        owners: this.interests.owners(key),
+        owners: this.records.owners(record),
         err,
       });
       return;
     }
 
-    if (!this.current(record)) {
-      try {
-        await unsubscribe?.();
-      } catch (err) {
-        this.logger?.warn('Unsubscribe melt quote watcher failed', { key, err });
-      }
-      return;
-    }
-
-    record.stop = async () => {
-      await unsubscribe?.();
-    };
-
+    if (!this.current(record)) return;
     this.logger?.debug('Watching melt quote', {
       mintUrl: record.mintUrl,
       method: record.method,
@@ -515,30 +489,12 @@ export class MeltQuoteWatcherService {
     return this.records.stopWatching(key);
   }
 
-  private async handleMintUntrusted(mintUrl: string): Promise<void> {
-    const normalized = normalizeMintUrl(mintUrl);
-    const recovery = this.records
-      .values()
-      .filter(
-        (record) =>
-          record.mintUrl === normalized && this.interests.hasRecovery(quoteWatchKey(record)),
-      );
-    // Manager has closed this mint's transport. Retire every old record before rebuilding
-    // only interests whose exact recovery permission is still owned after cleanup.
-    await this.stopWatchingMint(normalized);
-    if (!this.running) return;
-    for (const quote of recovery) {
-      if (!this.running) return;
-      if (!this.interests.hasRecovery(quoteWatchKey(quote))) continue;
-      const policy = this.getPolicy(quote.method);
-      const record = this.ensureWatchRecord(quote, policy);
-      // A declaration during cleanup may already have started or installed the replacement.
-      if (record.start) await record.start;
-      else if (!record.stop) await this.activateWatchRecord(record, policy);
-    }
+  handleMintUntrusted(mintUrl: string): Promise<void> {
+    if (!this.running) return Promise.resolve();
+    return this.own(this.records.handleMintUntrusted(mintUrl));
   }
 
-  stopWatchingMint(mintUrl: string): Promise<void> {
-    return this.records.stopWatchingMint(mintUrl);
+  waitForRecoverySetup(mintUrl: string): Promise<void> {
+    return this.records.waitForRecoverySetup(mintUrl);
   }
 }

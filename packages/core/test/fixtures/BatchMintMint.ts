@@ -11,6 +11,7 @@ import {
 import { bytesToHex } from '@noble/curves/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { computeYHexForSecrets } from '../../utils.ts';
 
 type Method = 'bolt11' | 'bolt12' | 'onchain';
 type WireOutput = { id: string; amount: number; B_: string };
@@ -67,14 +68,24 @@ export type RestoreBehavior = 'all' | 'none' | 'partial' | 'unavailable';
 
 const keysetSeed = (unit: string) => new Uint8Array(32).fill(unit === 'sat' ? 7 : 9);
 
+/** A NUT-00 error the mint answers a request with, without processing it. */
+export type MintRejection = { code: number; detail?: string };
+
 /**
  * In-process HTTP mint for Batch Mint tests. It implements the NUT-04/09/20/29 endpoints Coco uses
- * with real blind signatures and NUT-20 signature verification, and records every request.
+ * with real blind signatures and NUT-20 signature verification, and records every request. Swaps
+ * (NUT-03) sign the requested outputs without checking the inputs, so tests that need a swap can
+ * script its rejection.
  */
 export class FakeBatchMint {
-  readonly keysets = ['sat', 'usd'].map((unit) => {
+  readonly keysets: Array<{
+    unit: string;
+    keys: ReturnType<typeof createNewMintKeys>;
+    active: boolean;
+    feePpk?: number;
+  }> = ['sat', 'usd'].map((unit) => {
     const keys = createNewMintKeys(10, keysetSeed(unit), { unit });
-    return { unit, keys };
+    return { unit, keys, active: true };
   });
   readonly quotes = new Map<string, FakeMintQuote>();
   readonly signed = new Map<string, { id: string; amount: number; C_: string }>();
@@ -85,7 +96,10 @@ export class FakeBatchMint {
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
+  /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
   restoredProofState: 'UNSPENT' | 'PENDING' | 'SPENT' = 'UNSPENT';
+  /** The Ys of swap inputs, which `/v1/checkstate` reports as spent. */
+  private readonly spentYs = new Set<string>();
   onBatchReceived?: () => void;
   private pendingIssuance?: Promise<unknown>;
   /** `legacy` verifies NUT-20 signatures as mints that predate the amended message do. */
@@ -96,6 +110,28 @@ export class FakeBatchMint {
   };
   /** Called after a batch request is issued but before its response is returned. */
   onBatchIssued?: () => Promise<void> | void;
+  /** Rejections for the next swaps, in order. A swap with none queued signs its outputs. */
+  readonly swapRejections: MintRejection[] = [];
+  /** How many of the next swaps sign their outputs and then lose the response. */
+  droppedSwapResponses = 0;
+  /** Rejections for the next single-quote mint requests, in order. */
+  readonly mintRejections: MintRejection[] = [];
+  /** Direct, exact-input BOLT11 settlement for a stored test quote. */
+  meltResponse?: { quote: string; request: string; amount: number; expiry: number };
+  /** Rejections for the next restore requests, in order. */
+  readonly restoreRejections: MintRejection[] = [];
+  /** Rejections for the next proof-state check requests, in order. */
+  readonly checkstateRejections: MintRejection[] = [];
+  /** Further `/v1/keysets` entries the mint advertises without serving keys for them. */
+  readonly advertisedKeysets: Array<{
+    id: string;
+    unit: string;
+    active: boolean;
+    input_fee_ppk: number;
+  }> = [];
+  /** Whether the mint advertises NUT-20 quote locking. */
+  nut20 = true;
+  private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
 
@@ -112,7 +148,15 @@ export class FakeBatchMint {
   }
 
   keysetId(unit = 'sat'): string {
-    return this.keysets.find((keyset) => keyset.unit === unit)!.keys.keysetId;
+    return this.keysets.find((keyset) => keyset.unit === unit && keyset.active)!.keys.keysetId;
+  }
+
+  rotateSatKeyset(): void {
+    this.keysets.find((keyset) => keyset.unit === 'sat' && keyset.active)!.active = false;
+    const keys = createNewMintKeys(10, new Uint8Array(32).fill(this.keysets.length), {
+      unit: 'sat',
+    });
+    this.keysets.push({ unit: 'sat', keys, active: true });
   }
 
   addQuote(
@@ -169,12 +213,15 @@ export class FakeBatchMint {
     if (path === '/v1/info') return json(this.info());
     if (path === '/v1/keysets')
       return json({
-        keysets: this.keysets.map(({ unit, keys }) => ({
-          id: keys.keysetId,
-          unit,
-          active: true,
-          input_fee_ppk: 0,
-        })),
+        keysets: [
+          ...this.keysets.map(({ unit, keys, active, feePpk }) => ({
+            id: keys.keysetId,
+            unit,
+            active,
+            input_fee_ppk: feePpk ?? 0,
+          })),
+          ...this.advertisedKeysets,
+        ],
       });
     const keysMatch = path.match(/^\/v1\/keys\/(.+)$/);
     if (keysMatch) {
@@ -199,6 +246,37 @@ export class FakeBatchMint {
       const quotes = (body.quotes as string[]).map((quoteId) => this.quoteResponse(quoteId));
       return json(quotes);
     }
+    const createMatch = path.match(/^\/v1\/mint\/quote\/(\w+)$/);
+    if (createMatch) {
+      const created = this.addQuote({
+        quote: `created-${++this.createdQuotes}`,
+        method: createMatch[1] as Method,
+        unit: body.unit,
+        amount: body.amount == null ? undefined : Number(body.amount),
+        amountPaid: 0,
+        ...(body.pubkey ? { pubkey: body.pubkey } : {}),
+      });
+      return json(this.quoteResponse(created.quote));
+    }
+    if (path === '/v1/melt/bolt11' && this.meltResponse && this.meltResponse.quote === body.quote) {
+      return json({ ...this.meltResponse, unit: 'sat', state: 'PAID', fee_reserve: 0, change: [] });
+    }
+    if (path === '/v1/swap') {
+      const rejection = this.swapRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
+      if (this.hasInactiveOutput(body.outputs as WireOutput[]))
+        return error(12002, 'Keyset is inactive');
+      const signatures = this.sign(body.outputs as WireOutput[]);
+      for (const Y of computeYHexForSecrets(
+        (body.inputs as Array<{ secret: string }>).map(({ secret }) => secret),
+      ))
+        this.spentYs.add(Y);
+      if (this.droppedSwapResponses > 0) {
+        this.droppedSwapResponses--;
+        throw new TypeError('connection reset');
+      }
+      return json({ signatures });
+    }
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
@@ -208,6 +286,10 @@ export class FakeBatchMint {
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
     const mintMatch = path.match(/^\/v1\/mint\/(\w+)$/);
     if (mintMatch) {
+      const rejection = this.mintRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
+      if (this.hasInactiveOutput(body.outputs as WireOutput[]))
+        return error(12002, 'Keyset is inactive');
       const result = this.issue(mintMatch[1] as Method, {
         quotes: [body.quote],
         // Reusable quotes mint the outputs' total, as NUT-04 requests carry no amount for them.
@@ -224,6 +306,8 @@ export class FakeBatchMint {
       return 'code' in result ? error(result.code, result.detail) : json(result);
     }
     if (path === '/v1/restore') {
+      const rejection = this.restoreRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       if (this.restoreBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
       let outputs = (body.outputs as WireOutput[]).filter((output) => this.signed.has(output.B_));
       if (this.restoreBehavior === 'none') outputs = [];
@@ -235,10 +319,12 @@ export class FakeBatchMint {
       return json(this.restoreResponse ? this.restoreResponse(response) : response);
     }
     if (path === '/v1/checkstate') {
+      const rejection = this.checkstateRejections.shift();
+      if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       return json({
         states: (body.Ys as string[]).map((Y) => ({
           Y,
-          state: this.restoredProofState,
+          state: this.spentYs.has(Y) ? 'SPENT' : this.restoredProofState,
           witness: null,
         })),
       });
@@ -278,6 +364,12 @@ export class FakeBatchMint {
     if (behavior === 'issue-then-drop') throw new TypeError('connection reset');
     if (behavior === 'short') result.signatures.pop();
     return json(result);
+  }
+
+  private hasInactiveOutput(outputs: WireOutput[]): boolean {
+    return outputs.some((output) =>
+      this.keysets.some((keyset) => keyset.keys.keysetId === output.id && !keyset.active),
+    );
   }
 
   /** Validate the complete request first, then issue atomically. */
@@ -327,7 +419,11 @@ export class FakeBatchMint {
       return { code: 10002, detail: 'outputs already signed' };
     for (const [index, quoteId] of body.quotes.entries())
       this.quotes.get(quoteId)!.amountIssued += amounts[index]!;
-    const signatures = body.outputs.map((output) => {
+    return { signatures: this.sign(body.outputs) };
+  }
+
+  private sign(outputs: WireOutput[]): WireSignature[] {
+    return outputs.map((output) => {
       const keyset = this.keysets.find(({ keys }) => keys.keysetId === output.id)!;
       const signature = {
         id: output.id,
@@ -341,7 +437,6 @@ export class FakeBatchMint {
       this.signed.set(output.B_, signature);
       return signature;
     });
-    return { signatures };
   }
 
   private info() {
@@ -360,10 +455,14 @@ export class FakeBatchMint {
       contact: [],
       nuts: {
         '4': { methods, disabled: false },
-        '5': { methods: [], disabled: false },
+        // Melt quotes are not served; Melt tests store their quote and only swap here.
+        '5': {
+          methods: ['sat', 'usd'].map((unit) => ({ method: 'bolt11', unit })),
+          disabled: false,
+        },
         '7': { supported: true },
         '9': { supported: true },
-        '20': { supported: true },
+        ...(this.nut20 ? { '20': { supported: true } } : {}),
         ...(this.nut29 ? { '29': this.nut29 } : {}),
       },
     };

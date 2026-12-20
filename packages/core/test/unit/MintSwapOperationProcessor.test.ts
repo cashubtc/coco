@@ -257,15 +257,17 @@ describe('Mint Swap automatic recovery', () => {
     );
     await runtime.start();
     const count = calls;
+    const observed: number[] = [];
     fixture.events.on('mint-swap:updated', () => {
-      expect(calls).toBe(count);
+      observed.push(calls);
     });
     for (let index = 0; index < 8; index++)
-      await fixture.events.emit('mint-swap:updated', {
+      fixture.events.emit('mint-swap:updated', {
         operationId: 'swap',
         revision: 1,
         state: 'prepared',
       });
+    expect(observed).toEqual(Array(8).fill(count));
     notify = true;
     await reached.promise;
     expect((await service.getOperation('swap'))?.state).toBe('prepared');
@@ -275,11 +277,14 @@ describe('Mint Swap automatic recovery', () => {
   it('stops during discovery and ignores callbacks already snapshotted by EventBus', async () => {
     const repo = new MemoryRepositories();
     const events = new EventBus<CoreEvents>();
-    const listenerEntered = deferred();
-    const releaseListener = deferred();
-    events.on('mint-swap:updated', async () => {
-      listenerEntered.resolve();
-      await releaseListener.promise;
+    let stopped = false;
+    let stopping: Promise<void> | undefined;
+    events.on('mint-swap:updated', () => {
+      // Stop before dispatch reaches the processor in the same snapshot.
+      stopping = runtime.stop().then(() => {
+        stopped = true;
+      });
+      return stopping;
     });
     const scanEntered = deferred();
     const releaseScan = deferred();
@@ -298,23 +303,17 @@ describe('Mint Swap automatic recovery', () => {
     );
     const started = runtime.start();
     await scanEntered.promise;
-    const emission = events.emit('mint-swap:updated', {
+    events.emit('mint-swap:updated', {
       operationId: 'swap',
       revision: 1,
       state: 'prepared',
     });
-    await listenerEntered.promise;
-    let stopped = false;
-    const stopping = runtime.stop().then(() => {
-      stopped = true;
-    });
-    await Promise.resolve();
+    expect(stopping).toBeDefined();
     expect(stopped).toBe(false);
     releaseScan.resolve();
     await started;
     await stopping;
-    releaseListener.resolve();
-    await emission;
+    expect(stopped).toBe(true);
     expect(reconcile).not.toHaveBeenCalled();
     expect(runtime.isRunning()).toBe(false);
   });

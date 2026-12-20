@@ -10,7 +10,6 @@ import type { MintHandlerProvider } from '../infra/handlers/mint';
 import type { Logger } from '../logging/Logger';
 import {
   applyBolt11MintQuoteStateFallback,
-  deriveBolt11MintQuoteState,
   getMintQuoteAmount,
   mintQuoteFromBolt11Response,
   mintQuoteFromBolt12Response,
@@ -26,10 +25,7 @@ import {
 } from '../models/MintQuoteObservationFactory.ts';
 import { meltQuoteToMethodSnapshot, type MeltQuote } from '../models/MeltQuote';
 import {
-  HttpResponseError,
-  MintOperationError,
   MintQuoteValidationError,
-  NetworkError,
   ProofValidationError,
   QuoteIdentityConflictError,
   UnknownMintError,
@@ -56,111 +52,10 @@ import type {
   MintMethodRemoteState,
 } from '../operations/mint/MintMethodHandler';
 import type { MeltQuoteRef, MintQuoteRef, QuoteIdentity } from '../models/QuoteIdentity';
-import type {
-  MintQuotePollingFailure,
-  MintQuotePollingOutcome,
-  MintQuotePollingResult,
-} from './MintQuotePolling.ts';
+import { normalizeBolt11MintQuoteAccounting } from './Bolt11MintQuoteAccounting.ts';
 import { resolveMintQuoteObservation } from './MintQuoteObservation.ts';
 import { hasSameMintQuoteOwnership } from './MintQuoteOwnership.ts';
 import { assessMintQuoteClaimability } from '../models/MintQuoteClaimability.ts';
-
-const BUILT_IN_MINT_METHODS = new Set<MintMethod>(['bolt11', 'bolt12', 'onchain']);
-const DEFINITIVE_BATCH_FAILURE_CATEGORIES = new Set<MintQuotePollingFailure['category']>([
-  'incompatibility',
-  'batch-size',
-  'malformed-response',
-  'validation',
-]);
-
-function hasReusableSettlementAmounts(snapshot: unknown): boolean {
-  if (!snapshot || typeof snapshot !== 'object') return false;
-  const settlement = snapshot as { amount_paid?: unknown; amount_issued?: unknown };
-  return settlement.amount_paid !== undefined && settlement.amount_issued !== undefined;
-}
-
-function assertMintQuotePollingSnapshotStructureUnchecked(
-  method: MintMethod,
-  snapshot: MintMethodQuoteSnapshot,
-): MintMethodQuoteSnapshot {
-  if (
-    typeof snapshot.quote !== 'string' ||
-    snapshot.quote.length === 0 ||
-    typeof snapshot.request !== 'string' ||
-    snapshot.request.length === 0 ||
-    typeof snapshot.unit !== 'string' ||
-    snapshot.unit.trim().length === 0 ||
-    (snapshot.expiry !== null &&
-      snapshot.expiry !== undefined &&
-      !Number.isSafeInteger(snapshot.expiry)) ||
-    (snapshot.pubkey !== undefined && typeof snapshot.pubkey !== 'string')
-  ) {
-    throw new MintQuoteValidationError('Mint quote batch observation has invalid base fields');
-  }
-
-  if (method === 'bolt11') {
-    const bolt11 = snapshot as MintMethodQuoteSnapshot<'bolt11'>;
-    const amount = Amount.from(bolt11.amount as AmountLike);
-    const hasState = bolt11.state !== undefined;
-    const hasAmountPaid = bolt11.amount_paid !== undefined;
-    const hasAmountIssued = bolt11.amount_issued !== undefined;
-    const hasCompleteAccounting = hasAmountPaid && hasAmountIssued;
-    if (amount.isZero() || !hasCompleteAccounting) {
-      throw new MintQuoteValidationError('BOLT11 mint quote batch observation is invalid');
-    }
-    if (
-      hasState &&
-      bolt11.state !== 'UNPAID' &&
-      bolt11.state !== 'PAID' &&
-      bolt11.state !== 'ISSUED'
-    ) {
-      throw new MintQuoteValidationError('BOLT11 mint quote batch observation is invalid');
-    }
-    if (!hasState) {
-      throw new MintQuoteValidationError('BOLT11 mint quote batch observation is invalid');
-    }
-    if (hasCompleteAccounting) {
-      Amount.from(bolt11.amount_paid!);
-      Amount.from(bolt11.amount_issued!);
-    }
-    return bolt11;
-  }
-
-  const reusable = snapshot as
-    | MintMethodQuoteSnapshot<'bolt12'>
-    | MintMethodQuoteSnapshot<'onchain'>;
-  if (!hasReusableSettlementAmounts(reusable)) {
-    throw new MintQuoteValidationError(
-      `${method} mint quote batch observation lacks settlement data`,
-    );
-  }
-  Amount.from(reusable.amount_paid ?? Amount.zero());
-  Amount.from(reusable.amount_issued ?? Amount.zero());
-  if (method === 'bolt12') {
-    const amount = (snapshot as MintMethodQuoteSnapshot<'bolt12'>).amount;
-    if (amount !== undefined && amount !== null) Amount.from(amount as AmountLike);
-  }
-  return snapshot;
-}
-
-function assertMintQuotePollingSnapshotStructure(
-  method: MintMethod,
-  snapshot: MintMethodQuoteSnapshot,
-): MintMethodQuoteSnapshot {
-  try {
-    return assertMintQuotePollingSnapshotStructureUnchecked(method, snapshot);
-  } catch (error) {
-    if (error instanceof MintQuoteValidationError) throw error;
-    throw new MintQuoteValidationError(
-      `${method} mint quote batch observation has invalid amount fields`,
-      error,
-    );
-  }
-}
-
-function isDefinitiveMintQuotePollingValidation(error: Error): boolean {
-  return error instanceof MintQuoteValidationError || error instanceof QuoteIdentityConflictError;
-}
 
 function equalOptionalAmount(
   left: AmountLike | null | undefined,
@@ -170,100 +65,20 @@ function equalOptionalAmount(
   return Amount.from(left).equals(Amount.from(right));
 }
 
-function areMintQuotePollingSnapshotsEqual(
-  method: MintMethod,
-  left: MintMethodQuoteSnapshot,
-  right: MintMethodQuoteSnapshot,
-): boolean {
+function matchesMintQuoteIdentity(existing: MintQuote, snapshot: MintMethodQuoteSnapshot): boolean {
   if (
-    left.quote !== right.quote ||
-    left.request !== right.request ||
-    normalizeUnit(left.unit) !== normalizeUnit(right.unit) ||
-    left.expiry !== right.expiry ||
-    left.updated_at !== right.updated_at ||
-    !hasSameMintQuoteOwnership(method, left.pubkey, right.pubkey)
+    snapshot.quote !== existing.quoteId ||
+    snapshot.request !== existing.request ||
+    normalizeUnit(snapshot.unit) !== existing.unit ||
+    !hasSameMintQuoteOwnership(existing.method, existing.pubkey, snapshot.pubkey)
   ) {
     return false;
   }
-  if (method === 'bolt11') {
-    const leftBolt11 = left as MintMethodQuoteSnapshot<'bolt11'>;
-    const rightBolt11 = right as MintMethodQuoteSnapshot<'bolt11'>;
-    return (
-      Amount.from(leftBolt11.amount).equals(Amount.from(rightBolt11.amount)) &&
-      leftBolt11.state === rightBolt11.state &&
-      Amount.from(leftBolt11.amount_paid).equals(Amount.from(rightBolt11.amount_paid)) &&
-      Amount.from(leftBolt11.amount_issued).equals(Amount.from(rightBolt11.amount_issued))
-    );
-  }
-
-  const leftReusable = left as
-    | MintMethodQuoteSnapshot<'bolt12'>
-    | MintMethodQuoteSnapshot<'onchain'>;
-  const rightReusable = right as
-    | MintMethodQuoteSnapshot<'bolt12'>
-    | MintMethodQuoteSnapshot<'onchain'>;
-  if (
-    !Amount.from(leftReusable.amount_paid ?? Amount.zero()).equals(
-      Amount.from(rightReusable.amount_paid ?? Amount.zero()),
-    ) ||
-    !Amount.from(leftReusable.amount_issued ?? Amount.zero()).equals(
-      Amount.from(rightReusable.amount_issued ?? Amount.zero()),
-    )
-  ) {
-    return false;
-  }
-  return (
-    method !== 'bolt12' ||
-    equalOptionalAmount(
-      (left as MintMethodQuoteSnapshot<'bolt12'>).amount,
-      (right as MintMethodQuoteSnapshot<'bolt12'>).amount,
-    )
+  if (existing.method === 'onchain') return true;
+  return equalOptionalAmount(
+    existing.method === 'bolt11' ? existing.amount : existing.quoteData.amount,
+    (snapshot as MintMethodQuoteSnapshot<'bolt11' | 'bolt12'>).amount,
   );
-}
-
-function normalizePollingError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
-}
-
-function classifyMintQuotePollingFailure(error: unknown): MintQuotePollingFailure['category'] {
-  if (error instanceof NetworkError) return 'network';
-  if (error instanceof MintOperationError) {
-    if (error.code === 11_017) return 'batch-size';
-    if (error.code === 31_004) return 'rate-limit';
-    if (error.code >= 30_000) return 'authentication';
-    return 'validation';
-  }
-  if (error instanceof HttpResponseError) {
-    if (error.status >= 200 && error.status < 300) return 'malformed-response';
-    if (error.status === 401 || error.status === 403) return 'authentication';
-    if (error.status === 429) return 'rate-limit';
-    if (error.status === 404 || error.status === 405 || error.status === 501) {
-      return 'incompatibility';
-    }
-    if (error.status >= 500) return 'server';
-  }
-  if (error && typeof error === 'object' && 'cause' in error) {
-    const cause = (error as { cause?: unknown }).cause;
-    if (cause !== undefined && cause !== error) return classifyMintQuotePollingFailure(cause);
-  }
-  if (error instanceof Error && /auth/i.test(error.name)) return 'authentication';
-  return 'validation';
-}
-
-function failedMintQuotePollingResult(
-  identities: readonly QuoteIdentity[],
-  category: MintQuotePollingFailure['category'],
-  error: unknown,
-): MintQuotePollingResult {
-  const normalizedError = normalizePollingError(error);
-  return {
-    outcomes: identities.map((identity) => ({
-      status: 'failed',
-      identity,
-      failure: { category, error: normalizedError },
-    })),
-    responseFailures: [],
-  };
 }
 
 function serializeMeltChange(change: MeltQuote['change']): NonNullable<MeltQuote['change']> {
@@ -351,19 +166,6 @@ function mergePaidMeltQuoteSettlement(existing: MeltQuote, incoming: MeltQuote):
 }
 
 export interface QuoteLifecycleDeps {
-  /**
-   * @internal Permits background observation of an exact Mint Quote needed for recovery.
-   *
-   * Polling normally requires a trusted mint. If trust is revoked after a Mint Swap's
-   * source payment is authorized, recovery must still observe its persisted destination
-   * quote. Manager supplies a live lookup of the watcher's registered recovery interests
-   * to allow that specific mint URL, method and quote ID through the polling trust check.
-   *
-   * This permits quote observation only; payment and issuance authorization remain with
-   * the operation coordinators. It does not restore mint trust or admit unrelated quotes.
-   * Omitting this dependency preserves the normal trusted-mint polling policy.
-   */
-  hasMintRecoveryInterest?: (method: MintMethod, identity: QuoteIdentity) => boolean;
   mintHandlerProvider: MintHandlerProvider;
   meltHandlerProvider: MeltHandlerProvider;
   mintQuoteRepository: MintQuoteRepository;
@@ -378,9 +180,6 @@ export interface QuoteLifecycleDeps {
 }
 
 export class QuoteLifecycle {
-  private readonly hasMintRecoveryInterest: NonNullable<
-    QuoteLifecycleDeps['hasMintRecoveryInterest']
-  >;
   private readonly mintHandlerProvider: MintHandlerProvider;
   private readonly meltHandlerProvider: MeltHandlerProvider;
   private readonly mintQuoteRepository: MintQuoteRepository;
@@ -396,10 +195,8 @@ export class QuoteLifecycle {
   >;
   private readonly mintQuoteObservationLock = new MintScopedLock();
   private readonly meltQuoteObservationLock = new MintScopedLock();
-  private readonly batchUnavailablePollingMethodsByMint = new Map<string, Set<MintMethod>>();
 
   constructor(deps: QuoteLifecycleDeps) {
-    this.hasMintRecoveryInterest = deps.hasMintRecoveryInterest ?? (() => false);
     this.mintHandlerProvider = deps.mintHandlerProvider;
     this.meltHandlerProvider = deps.meltHandlerProvider;
     this.mintQuoteRepository = deps.mintQuoteRepository;
@@ -412,42 +209,6 @@ export class QuoteLifecycle {
     this.logger = deps.logger;
     this.withMintQuoteTransaction =
       deps.withMintQuoteTransaction ?? ((fn) => fn(this.mintQuoteRepository));
-    this.eventBus.on('mint:metadata-refreshed', ({ mintUrl }) => {
-      this.clearBatchUnavailablePollingGroups(mintUrl);
-    });
-  }
-
-  private isBatchUnavailableForPolling(mintUrl: string, method: MintMethod): boolean {
-    return (
-      this.batchUnavailablePollingMethodsByMint.get(normalizeMintUrl(mintUrl))?.has(method) === true
-    );
-  }
-
-  private markBatchUnavailableForPolling(mintUrl: string, method: MintMethod): void {
-    const normalizedMintUrl = normalizeMintUrl(mintUrl);
-    const unavailableMethods =
-      this.batchUnavailablePollingMethodsByMint.get(normalizedMintUrl) ?? new Set<MintMethod>();
-    if (unavailableMethods.has(method)) return;
-    unavailableMethods.add(method);
-    this.batchUnavailablePollingMethodsByMint.set(normalizedMintUrl, unavailableMethods);
-    this.logger?.warn('Disabling batch mint quote polling for the Coco Session', {
-      mintUrl: normalizedMintUrl,
-      method,
-    });
-  }
-
-  private clearBatchUnavailablePollingGroups(mintUrl: string): void {
-    this.batchUnavailablePollingMethodsByMint.delete(normalizeMintUrl(mintUrl));
-  }
-
-  private recordDefinitiveBatchPollingFailure(
-    mintUrl: string,
-    method: MintMethod,
-    category: MintQuotePollingFailure['category'],
-  ): void {
-    if (DEFINITIVE_BATCH_FAILURE_CATEGORIES.has(category)) {
-      this.markBatchUnavailableForPolling(mintUrl, method);
-    }
   }
 
   private buildDeps() {
@@ -473,7 +234,7 @@ export class QuoteLifecycle {
 
     const { quote, remoteStateChanged } =
       await this.resolveAndPersistMintQuoteObservation(refreshed);
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }
 
@@ -559,7 +320,7 @@ export class QuoteLifecycle {
       amount: getMintQuoteAmount(persistedQuote)?.toString(),
       unit: persistedQuote.unit,
     });
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('mint-quote:updated', {
           mintUrl: persistedQuote.mintUrl,
@@ -582,392 +343,6 @@ export class QuoteLifecycle {
 
   getPendingMintQuotes(method?: MintMethod): Promise<MintQuote[]> {
     return this.mintQuoteRepository.getPendingMintQuotes(method);
-  }
-
-  /** Returns the advertised and safety-capped size for one Background Watcher opportunity. */
-  async getMintQuotePollingLimit(mintUrl: string, method: MintMethod): Promise<number> {
-    if (this.isBatchUnavailableForPolling(mintUrl, method)) return 1;
-    return this.mintService.getNut29MintQuoteCheckLimit(mintUrl, method);
-  }
-
-  /**
-   * Checks selected mint quotes through the lifecycle polling seam.
-   *
-   * NUT-29 is used when advertised, with identity-based response attribution and
-   * one explicit outcome for every selected quote. Attributable observations are
-   * persisted before any update events are emitted, even when other response
-   * elements are missing, duplicated, extra, malformed, or conflict with canonical
-   * quote data. A single selection falls back to the existing single-quote endpoint
-   * when NUT-29 is unavailable; multiple selections never fan out implicitly.
-   */
-  async checkMintQuotesForPolling(
-    method: MintMethod,
-    identities: readonly QuoteIdentity[],
-  ): Promise<MintQuotePollingResult> {
-    if (identities.length === 0) {
-      return { outcomes: [], responseFailures: [] };
-    }
-
-    const normalizedIdentities = identities.map((identity) => ({
-      mintUrl: normalizeMintUrl(identity.mintUrl),
-      quoteId: identity.quoteId,
-    }));
-    const mintUrl = normalizedIdentities[0]!.mintUrl;
-    const uniqueMintUrls = new Set(normalizedIdentities.map((identity) => identity.mintUrl));
-    const uniqueQuoteIds = new Set(normalizedIdentities.map((identity) => identity.quoteId));
-    if (
-      uniqueMintUrls.size !== 1 ||
-      uniqueQuoteIds.size !== normalizedIdentities.length ||
-      normalizedIdentities.some((identity) => identity.quoteId.length === 0)
-    ) {
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        'validation',
-        new MintQuoteValidationError(
-          'Mint quote polling selections require one mint and unique non-empty quote identities',
-        ),
-      );
-    }
-    if (!BUILT_IN_MINT_METHODS.has(method)) {
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        'validation',
-        new MintQuoteValidationError(`Unsupported built-in mint quote polling method ${method}`),
-      );
-    }
-    const trusted = await this.mintService.isTrustedMint(mintUrl);
-    // Apply the recovery exception per quote: a mixed batch must not admit unrelated
-    // quotes merely because one quote at this untrusted mint needs recovery.
-    const allowed = normalizedIdentities.filter(
-      (identity) => trusted || this.hasMintRecoveryInterest(method, identity),
-    );
-    if (!allowed.length) throw new UnknownMintError(`Mint ${mintUrl} is not trusted`);
-    const rejected = normalizedIdentities.filter((identity) => !allowed.includes(identity));
-    const result = await this.checkAdmittedMintQuotesForPolling(method, allowed);
-    return {
-      outcomes: [
-        ...result.outcomes,
-        ...failedMintQuotePollingResult(
-          rejected,
-          'validation',
-          new UnknownMintError(`Mint ${mintUrl} is not trusted`),
-        ).outcomes,
-      ],
-      responseFailures: result.responseFailures,
-    };
-  }
-
-  private async checkAdmittedMintQuotesForPolling(
-    method: MintMethod,
-    normalizedIdentities: QuoteIdentity[],
-  ): Promise<MintQuotePollingResult> {
-    const mintUrl = normalizedIdentities[0]!.mintUrl;
-    let useBatch: boolean;
-    try {
-      useBatch =
-        !this.isBatchUnavailableForPolling(mintUrl, method) &&
-        (await this.mintService.supportsNut29MintQuoteCheck(mintUrl, method));
-    } catch (error) {
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        classifyMintQuotePollingFailure(error),
-        error,
-      );
-    }
-    // Metadata lookup can yield while an owner is removed or trust changes.
-    if (
-      !(await this.mintService.isTrustedMint(mintUrl)) &&
-      !normalizedIdentities.every((identity) => this.hasMintRecoveryInterest(method, identity))
-    ) {
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        'validation',
-        new UnknownMintError(`Mint ${mintUrl} is not trusted`),
-      );
-    }
-    if (!useBatch && normalizedIdentities.length > 1) {
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        'incompatibility',
-        new MintQuoteValidationError(
-          `Mint ${mintUrl} does not advertise NUT-29 quote checks for ${method}`,
-        ),
-      );
-    }
-
-    let response: unknown;
-    try {
-      response = useBatch
-        ? await this.mintAdapter.checkMintQuoteBatch(
-            mintUrl,
-            method,
-            normalizedIdentities.map((identity) => identity.quoteId),
-          )
-        : [
-            await this.mintAdapter.checkMintQuote(
-              mintUrl,
-              method,
-              normalizedIdentities[0]!.quoteId,
-            ),
-          ];
-    } catch (error) {
-      const category = classifyMintQuotePollingFailure(error);
-      if (useBatch) this.recordDefinitiveBatchPollingFailure(mintUrl, method, category);
-      return failedMintQuotePollingResult(normalizedIdentities, category, error);
-    }
-    if (!Array.isArray(response)) {
-      if (useBatch) {
-        this.recordDefinitiveBatchPollingFailure(mintUrl, method, 'malformed-response');
-      }
-      return failedMintQuotePollingResult(
-        normalizedIdentities,
-        'malformed-response',
-        new MintQuoteValidationError('Mint quote batch check returned a non-array response'),
-      );
-    }
-    const snapshots = response;
-    const selectedQuoteIds = new Set(normalizedIdentities.map((identity) => identity.quoteId));
-    const snapshotsByQuoteId = new Map<
-      string,
-      Array<{ snapshot: MintMethodQuoteSnapshot; responseIndex: number }>
-    >();
-    const responseFailures: MintQuotePollingFailure[] = [];
-    for (const [responseIndex, snapshot] of snapshots.entries()) {
-      if (!snapshot || typeof snapshot !== 'object') {
-        responseFailures.push({
-          category: 'malformed-response',
-          error: new MintQuoteValidationError(
-            `Mint quote batch response element ${responseIndex} has no identity`,
-          ),
-          responseIndex,
-        });
-        continue;
-      }
-      const responseQuoteId = (snapshot as { quote?: unknown }).quote;
-      if (typeof responseQuoteId !== 'string' || responseQuoteId.length === 0) {
-        responseFailures.push({
-          category: 'malformed-response',
-          error: new MintQuoteValidationError(
-            `Mint quote batch response element ${responseIndex} has no identity`,
-          ),
-          responseIndex,
-        });
-        continue;
-      }
-      if (!selectedQuoteIds.has(responseQuoteId)) {
-        responseFailures.push({
-          category: 'malformed-response',
-          error: new MintQuoteValidationError(
-            `Mint quote batch response contains unselected quote ${responseQuoteId}`,
-          ),
-          responseIndex,
-          responseQuoteId,
-        });
-        continue;
-      }
-      const candidates = snapshotsByQuoteId.get(responseQuoteId) ?? [];
-      candidates.push({
-        snapshot: {
-          ...snapshot,
-          pubkey: (snapshot as { pubkey?: unknown }).pubkey ?? undefined,
-        } as MintMethodQuoteSnapshot,
-        responseIndex,
-      });
-      snapshotsByQuoteId.set(responseQuoteId, candidates);
-    }
-    let hasDefinitiveBatchFailure = responseFailures.length > 0;
-    const persisted: Array<{
-      identity: QuoteIdentity;
-      quote: MintQuote;
-      remoteStateChanged: boolean;
-    }> = [];
-    const failedByQuoteId = new Map<string, MintQuotePollingFailure>();
-
-    for (const identity of normalizedIdentities) {
-      const candidates = snapshotsByQuoteId.get(identity.quoteId) ?? [];
-      if (candidates.length === 0) {
-        hasDefinitiveBatchFailure = true;
-        failedByQuoteId.set(identity.quoteId, {
-          category: 'malformed-response',
-          error: new MintQuoteValidationError(
-            `Mint quote batch response is missing quote ${identity.quoteId}`,
-          ),
-          responseQuoteId: identity.quoteId,
-        });
-        continue;
-      }
-
-      const validCandidates: typeof candidates = [];
-      const invalidCandidates: Array<{
-        error: Error;
-        responseIndex: number;
-        definitive: boolean;
-      }> = [];
-      for (const candidate of candidates) {
-        try {
-          const snapshot = await this.assertAttributableMintQuotePollingSnapshot(
-            mintUrl,
-            method,
-            identity.quoteId,
-            candidate.snapshot,
-          );
-          validCandidates.push({ ...candidate, snapshot });
-        } catch (error) {
-          const normalizedError = normalizePollingError(error);
-          invalidCandidates.push({
-            error: normalizedError,
-            responseIndex: candidate.responseIndex,
-            definitive: isDefinitiveMintQuotePollingValidation(normalizedError),
-          });
-        }
-      }
-
-      if (validCandidates.length === 0) {
-        if (invalidCandidates.some(({ definitive }) => definitive)) {
-          hasDefinitiveBatchFailure = true;
-        }
-        const [firstFailure, ...additionalFailures] = invalidCandidates;
-        failedByQuoteId.set(identity.quoteId, {
-          category: 'validation',
-          error: firstFailure!.error,
-          responseQuoteId: identity.quoteId,
-        });
-        responseFailures.push(
-          ...additionalFailures.map(({ error, responseIndex }) => ({
-            category: 'validation' as const,
-            error,
-            responseIndex,
-            responseQuoteId: identity.quoteId,
-          })),
-        );
-        continue;
-      }
-
-      const firstValid = validCandidates[0]!;
-      if (
-        validCandidates.some(
-          ({ snapshot }) =>
-            !areMintQuotePollingSnapshotsEqual(method, firstValid.snapshot, snapshot),
-        )
-      ) {
-        hasDefinitiveBatchFailure = true;
-        failedByQuoteId.set(identity.quoteId, {
-          category: 'malformed-response',
-          error: new MintQuoteValidationError(
-            `Mint quote batch response contains conflicting duplicates for quote ${identity.quoteId}`,
-          ),
-          responseQuoteId: identity.quoteId,
-        });
-        continue;
-      }
-
-      if (validCandidates.length > 1 || invalidCandidates.some(({ definitive }) => definitive)) {
-        hasDefinitiveBatchFailure = true;
-      }
-      responseFailures.push(
-        ...validCandidates.slice(1).map(({ responseIndex }) => ({
-          category: 'malformed-response' as const,
-          error: new MintQuoteValidationError(
-            `Mint quote batch response contains duplicate quote ${identity.quoteId}`,
-          ),
-          responseIndex,
-          responseQuoteId: identity.quoteId,
-        })),
-        ...invalidCandidates.map(({ error, responseIndex }) => ({
-          category: 'validation' as const,
-          error,
-          responseIndex,
-          responseQuoteId: identity.quoteId,
-        })),
-      );
-      try {
-        const result = await this.resolveAndPersistMintQuoteSnapshot(
-          mintUrl,
-          method,
-          firstValid.snapshot,
-        );
-        persisted.push({ identity, ...result });
-      } catch (error) {
-        failedByQuoteId.set(identity.quoteId, {
-          category: 'validation',
-          error: normalizePollingError(error),
-          responseQuoteId: identity.quoteId,
-        });
-      }
-    }
-    for (const result of persisted) {
-      await this.emitMintQuoteUpdatedIfNeeded(result.quote, result.remoteStateChanged);
-    }
-
-    const persistedByQuoteId = new Map(
-      persisted.map(({ identity, quote }) => [identity.quoteId, quote]),
-    );
-    const outcomes: MintQuotePollingOutcome[] = normalizedIdentities.map((identity) => {
-      const quote = persistedByQuoteId.get(identity.quoteId);
-      if (quote) return { status: 'updated', identity, quote };
-      return { status: 'failed', identity, failure: failedByQuoteId.get(identity.quoteId)! };
-    });
-    const result = { outcomes, responseFailures };
-    if (useBatch && hasDefinitiveBatchFailure) {
-      this.markBatchUnavailableForPolling(mintUrl, method);
-    }
-    return result;
-  }
-
-  private async assertAttributableMintQuotePollingSnapshot(
-    mintUrl: string,
-    method: MintMethod,
-    quoteId: string,
-    snapshot: MintMethodQuoteSnapshot,
-  ): Promise<MintMethodQuoteSnapshot> {
-    snapshot = assertMintQuotePollingSnapshotStructure(method, snapshot);
-    const existing = await this.mintQuoteRepository.getMintQuoteById({ mintUrl, quoteId });
-    if (!existing) {
-      throw new MintQuoteValidationError(
-        `Mint quote ${quoteId} batch observation has no canonical quote`,
-      );
-    }
-    if (existing.method !== method) {
-      throw new QuoteIdentityConflictError('mint', mintUrl, quoteId, [method, existing.method]);
-    }
-    if (
-      snapshot.quote !== quoteId ||
-      snapshot.request !== existing.request ||
-      normalizeUnit(snapshot.unit) !== existing.unit ||
-      !hasSameMintQuoteOwnership(method, snapshot.pubkey, existing.pubkey)
-    ) {
-      throw new MintQuoteValidationError(
-        `Mint quote ${quoteId} batch observation conflicts with canonical identity fields`,
-      );
-    }
-
-    if (existing.method === 'bolt11') {
-      const amount = Amount.from(
-        (snapshot as MintMethodQuoteSnapshot<'bolt11'>).amount as AmountLike,
-      );
-      if (!amount.equals(existing.amount)) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
-      return snapshot;
-    }
-
-    if (existing.method === 'bolt12') {
-      const incomingAmount = (snapshot as MintMethodQuoteSnapshot<'bolt12'>).amount;
-      const existingAmount = existing.quoteData.amount;
-      if (
-        (incomingAmount == null) !== (existingAmount === undefined) ||
-        (incomingAmount != null &&
-          existingAmount !== undefined &&
-          !Amount.from(incomingAmount as AmountLike).equals(existingAmount))
-      ) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${quoteId} batch observation conflicts with canonical amount`,
-        );
-      }
-    }
-    return snapshot;
   }
 
   async refreshMintQuote(
@@ -1087,7 +462,7 @@ export class QuoteLifecycle {
         validateAccounting: true,
       },
     );
-    await this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
+    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
     return imported as MintQuote<M>;
   }
 
@@ -1111,71 +486,9 @@ export class QuoteLifecycle {
       throw new MintQuoteValidationError(`Mint quote ${quote.quote} has invalid updated_at`);
     }
 
-    if (method === 'bolt11') {
-      const bolt11Quote = quote as MintMethodQuoteImportSnapshot<'bolt11'>;
-      const rawAmount = (bolt11Quote as { amount?: unknown }).amount;
-      if (rawAmount === undefined || rawAmount === null) {
-        throw new MintQuoteValidationError(
-          'Mint quote ' + bolt11Quote.quote + ' has invalid amount',
-        );
-      }
-
-      const amount = Amount.from(rawAmount as AmountLike);
-      if (amount.isZero()) {
-        throw new MintQuoteValidationError(
-          'Mint quote ' + bolt11Quote.quote + ' has invalid amount',
-        );
-      }
-
-      const hasAmountPaid = bolt11Quote.amount_paid !== undefined;
-      const hasAmountIssued = bolt11Quote.amount_issued !== undefined;
-      if (hasAmountPaid !== hasAmountIssued) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} has incomplete accounting`,
-        );
-      }
-
-      let amountPaid: Amount;
-      let amountIssued: Amount;
-      if (hasAmountPaid && hasAmountIssued) {
-        amountPaid = Amount.from(bolt11Quote.amount_paid!);
-        amountIssued = Amount.from(bolt11Quote.amount_issued!);
-      } else if (bolt11Quote.state === 'UNPAID') {
-        amountPaid = Amount.zero();
-        amountIssued = Amount.zero();
-      } else if (bolt11Quote.state === 'PAID') {
-        amountPaid = amount;
-        amountIssued = Amount.zero();
-      } else if (bolt11Quote.state === 'ISSUED') {
-        amountPaid = amount;
-        amountIssued = amount;
-      } else {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} lacks accounting and compatibility state`,
-        );
-      }
-
-      if (amountIssued.greaterThan(amountPaid)) {
-        throw new MintQuoteValidationError(
-          `Mint quote ${bolt11Quote.quote} has amount_issued greater than amount_paid`,
-        );
-      }
-
-      const state = deriveBolt11MintQuoteState(amountPaid, amountIssued);
-
-      return {
-        ...bolt11Quote,
-        method: 'bolt11',
-        amount,
-        amount_paid: amountPaid,
-        amount_issued: amountIssued,
-        updated_at: updatedAt ?? null,
-        state,
-      } as MintMethodQuoteSnapshot<M>;
-    }
-
     return {
       ...quote,
+      ...(method === 'bolt11' ? normalizeBolt11MintQuoteAccounting(quote) : {}),
       method,
       updated_at: updatedAt ?? null,
     } as MintMethodQuoteSnapshot<M>;
@@ -1348,7 +661,32 @@ export class QuoteLifecycle {
       method,
       snapshot,
     );
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    return quote;
+  }
+
+  /** Apply a watched notification only to the quote whose immutable fields it describes. */
+  async recordWatchedMintQuoteSnapshot(
+    mintUrl: string,
+    method: MintMethod,
+    snapshot: MintMethodQuoteSnapshot,
+  ): Promise<MintQuote> {
+    const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
+    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteObservationUnderLock(
+      candidate,
+      (existing) => {
+        if (existing && !matchesMintQuoteIdentity(existing, snapshot)) {
+          this.logger?.warn('Ignoring mint quote observation with conflicting identity', {
+            mintUrl,
+            method,
+            quoteId: candidate.quoteId,
+          });
+          return existing;
+        }
+        return candidate;
+      },
+    );
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
     return quote;
   }
 
@@ -1374,7 +712,7 @@ export class QuoteLifecycle {
         return applyBolt11MintQuoteStateFallback(existing, state, observedAt);
       },
     );
-    await this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
 
     return quote;
   }
@@ -1549,7 +887,7 @@ export class QuoteLifecycle {
       release();
     }
     const { quote, remoteQuoteChanged } = observation;
-    await this.emitMeltQuoteUpdatedIfNeeded(quote, remoteQuoteChanged, defer);
+    this.emitMeltQuoteUpdatedIfNeeded(quote, remoteQuoteChanged, defer);
     return quote;
   }
 
@@ -1620,16 +958,16 @@ export class QuoteLifecycle {
     );
   }
 
-  private async emitMintQuoteUpdatedIfNeeded(
+  private emitMintQuoteUpdatedIfNeeded(
     quote: MintQuote,
     remoteStateChanged: boolean,
     defer?: DeferPublication,
-  ): Promise<void> {
+  ): void {
     if (!remoteStateChanged) {
       return;
     }
 
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('mint-quote:updated', {
           mintUrl: quote.mintUrl,
@@ -1645,16 +983,16 @@ export class QuoteLifecycle {
     return this.meltQuoteRepository.upsertMeltQuote(canonicalQuote);
   }
 
-  private async emitMeltQuoteUpdatedIfNeeded(
+  private emitMeltQuoteUpdatedIfNeeded(
     quote: MeltQuote,
     remoteQuoteChanged: boolean,
     defer?: DeferPublication,
-  ): Promise<void> {
+  ): void {
     if (!remoteQuoteChanged) {
       return;
     }
 
-    await publishOrDefer(
+    publishOrDefer(
       () =>
         this.eventBus.emit('melt-quote:updated', {
           mintUrl: quote.mintUrl,

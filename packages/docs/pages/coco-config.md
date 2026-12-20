@@ -12,7 +12,7 @@ export interface CocoConfig {
   seedGetter: () => Promise<Uint8Array>;
   logger?: Logger;
   webSocketFactory?: WebSocketFactory;
-  plugins?: Plugin[];
+  plugins?: readonly Plugin[];
   outputDataCreator?: OutputDataCreator;
   requestRateLimit?: {
     disabled?: boolean;

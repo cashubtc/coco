@@ -1,5 +1,12 @@
 # @cashu/coco-indexeddb
 
+## 2.0.1
+
+### Patch Changes
+
+- ca7d357: Fix opening existing IndexedDB wallets from 1.0.x by preserving their Melt Quotes during the upgrade to the method-aware primary key.
+  - @cashu/coco-core@2.0.1
+
 ## 2.0.0
 
 ### Major Changes

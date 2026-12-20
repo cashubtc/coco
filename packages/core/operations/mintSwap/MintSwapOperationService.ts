@@ -15,7 +15,6 @@ import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { MintHandlerProvider } from '../../infra/handlers/mint/MintHandlerProvider.ts';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt/MeltHandlerProvider.ts';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
-import type { Logger } from '../../logging/Logger.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
 import type { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
@@ -23,7 +22,7 @@ import type { MintSwapOperation } from './MintSwapOperation.ts';
 import { isMintSwapAutomaticState, isMintSwapTerminalState } from './MintSwapOperation.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import type { MintScopedLock } from '../MintScopedLock.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import { createKeyChain, normalizeKeysetUnit } from '../../proofs/KeysetSelection.ts';
 import { generateSubId, getSecretsFromSerializedOutputData } from '../../utils.ts';
 import { OperationInProgressError, ProofValidationError } from '../../models/Error.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
@@ -83,7 +82,7 @@ export interface MintSwapOperationServiceDependencies {
   destinationQueries: Pick<MintOperationRepository, 'getById'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
   mintService: Pick<MintService, 'refreshAndCommitIfStale'>;
-  walletService: Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+  walletService: Pick<WalletService, 'getWallet'>;
   keyRingService: Pick<KeyRingService, 'allocateAndCommitMintQuoteKeyPair'>;
   quoteLifecycle: Pick<
     QuoteLifecycle,
@@ -105,7 +104,6 @@ export interface MintSwapOperationServiceDependencies {
   destinationOperationLock: OperationIdLock;
   mintScopedLock: MintScopedLock;
   eventBus: EventBus<CoreEvents>;
-  logger?: Logger;
   now?: () => number;
   random?: () => number;
 }
@@ -124,7 +122,7 @@ export class MintSwapOperationService {
   private disposePromise?: Promise<void>;
   // Existing handlers can log remote payloads. Parent diagnostics use only bounded local hints.
   private readonly handlerLogger = new NullLogger();
-  private readonly committedPublications = new Map<string, Array<() => Promise<void>>>();
+  private readonly committedPublications = new Map<string, Array<() => void>>();
 
   constructor(private readonly dependencies: MintSwapOperationServiceDependencies) {
     this.now = dependencies.now ?? Date.now;
@@ -407,7 +405,7 @@ export class MintSwapOperationService {
         metadata.keysets.some(
           (keyset) =>
             keyset.active &&
-            keyset.unit === 'sat' &&
+            normalizeKeysetUnit(keyset.unit) === 'sat' &&
             (keysetId === undefined || keyset.id === keysetId),
         ),
       )
@@ -436,7 +434,7 @@ export class MintSwapOperationService {
     };
     let inputs: Proof[] = inputProofs;
     if (source.needsSwap) {
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         source.mintUrl,
         source.unit,
         this.deferPublication(parent.id),
@@ -589,7 +587,7 @@ export class MintSwapOperationService {
     );
     if (stored.length === secrets.length) return false;
     if (stored.length) throw new Error('Pre-swap restoration is incomplete');
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
       this.deferPublication(parent.id),
@@ -693,7 +691,7 @@ export class MintSwapOperationService {
     try {
       // Paid source value must remain redeemable through this persisted quote and output plan.
       // The scoped authorization below validates funding and ownership without restoring trust.
-      const observedQuote = await this.observeDestination(parent, observation);
+      let observedQuote = await this.observeDestination(parent, observation);
       if (!observedQuote) return parent;
       let now = this.now();
       parent = await this.commit(parent.id, (tx) =>
@@ -702,12 +700,18 @@ export class MintSwapOperationService {
       if (parent.state === 'completed' || parent.state === 'needs_attention') return parent;
       let newlyAuthorized = false;
       if (parent.state === 'destination_funded') {
+        await this.dependencies.mintService.refreshAndCommitIfStale(
+          parent.destinationMintUrl,
+          this.deferPublication(parent.id),
+        );
         now = this.now();
         const result = await this.commit(parent.id, (tx) =>
           tx.perform(beginMintSwapDestination, { id: parent.id, now }),
         );
         parent = result.operation;
-        newlyAuthorized = result.changed;
+        // Authorization may see completed accounting that arrived after preflight.
+        if (result.completedQuote) observedQuote = result.completedQuote;
+        newlyAuthorized = result.changed && !result.completedQuote;
       }
       const child = await this.dependencies.destinationQueries.getById(
         parent.destinationOperationId,
@@ -715,7 +719,7 @@ export class MintSwapOperationService {
       if (parent.state !== 'destination_pending' || child?.state !== 'executing') return parent;
       const operation = child as ExecutingMintOperation<'bolt11'>;
       const handler = this.dependencies.mintHandlerProvider.get('bolt11');
-      const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+      const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,
         operation.unit,
         this.deferPublication(parent.id),
@@ -784,7 +788,7 @@ export class MintSwapOperationService {
       operation.mintUrl,
       this.deferPublication(parent.id),
     );
-    const { wallet } = await this.dependencies.walletService.getWalletWithActiveKeysetId(
+    const wallet = await this.dependencies.walletService.getWallet(
       operation.mintUrl,
       operation.unit,
       this.deferPublication(parent.id),
@@ -920,32 +924,22 @@ export class MintSwapOperationService {
   private async runWithParent<T>(id: string, work: () => Promise<T>, wait: boolean): Promise<T> {
     if (wait) while (this.parentLock.isLocked(id)) await this.parentLock.waitForUnlock(id);
     const release = await this.parentLock.acquire(id);
-    const publications: Array<() => Promise<void>> = [];
+    const publications: Array<() => void> = [];
     this.committedPublications.set(id, publications);
     try {
       return await work();
     } finally {
       this.committedPublications.delete(id);
       release();
-      // Listeners may call a child API and wait for its lock. Flush after the operation's locks
-      // are released, using the snapshots captured at each successful commit.
-      for (const publish of publications) await publish();
+      // A listener can immediately enter a child API. Publish each committed snapshot
+      // only once the parent and child locks are all released.
+      for (const publish of publications) publish();
     }
   }
 
   private deferPublication(id: string): DeferPublication {
     const publications = this.committedPublications.get(id)!;
     return (publish) => publications.push(publish);
-  }
-
-  private async emit<E extends keyof CoreEvents>(event: E, payload: CoreEvents[E]) {
-    try {
-      await this.dependencies.eventBus.emit(event, payload, { throwOnError: true });
-    } catch {
-      this.dependencies.logger?.warn('Mint Swap event listener failed after commit', {
-        event,
-      });
-    }
   }
 
   /** Capture parent/child/proof changes in the owning attempt; publish only its committed snapshot. */
@@ -1018,9 +1012,9 @@ export class MintSwapOperationService {
     };
   }
 
-  private async publishChanges(before: ChildSnapshot, after: ChildSnapshot) {
+  private publishChanges(before: ChildSnapshot, after: ChildSnapshot): void {
     if (after.parent && before.parent?.revision !== after.parent.revision) {
-      await this.emit('mint-swap:updated', {
+      this.dependencies.eventBus.emit('mint-swap:updated', {
         operationId: after.parent.id,
         revision: after.parent.revision,
         state: after.parent.state,
@@ -1035,7 +1029,7 @@ export class MintSwapOperationService {
             previous.counter === counter.counter,
         )
       )
-        await this.emit('counter:updated', counter);
+        this.dependencies.eventBus.emit('counter:updated', counter);
     }
     for (const proof of after.proofs) {
       const previous = before.proofs.find(
@@ -1047,29 +1041,32 @@ export class MintSwapOperationService {
           proof.usedByOperationId === after.source?.id &&
           proof.createdByOperationId !== after.source?.id
         )
-          await this.emit('proofs:reserved', {
+          this.dependencies.eventBus.emit('proofs:reserved', {
             mintUrl: proof.mintUrl,
             operationId: proof.usedByOperationId,
             secrets: [proof.secret],
             amount: { amount: proof.amount, unit: proof.unit },
           });
         else
-          await this.emit('proofs:saved', {
+          this.dependencies.eventBus.emit('proofs:saved', {
             mintUrl: proof.mintUrl,
             keysetId: proof.id,
             proofs: [proof],
           });
       } else {
         if (previous.state !== proof.state)
-          await this.emit('proofs:state-changed', {
+          this.dependencies.eventBus.emit('proofs:state-changed', {
             mintUrl: proof.mintUrl,
             secrets: [proof.secret],
             state: proof.state,
           });
         if (previous.usedByOperationId && !proof.usedByOperationId)
-          await this.emit('proofs:released', { mintUrl: proof.mintUrl, secrets: [proof.secret] });
+          this.dependencies.eventBus.emit('proofs:released', {
+            mintUrl: proof.mintUrl,
+            secrets: [proof.secret],
+          });
         if (proof.usedByOperationId && previous.usedByOperationId !== proof.usedByOperationId)
-          await this.emit('proofs:reserved', {
+          this.dependencies.eventBus.emit('proofs:reserved', {
             mintUrl: proof.mintUrl,
             operationId: proof.usedByOperationId,
             secrets: [proof.secret],
@@ -1082,16 +1079,16 @@ export class MintSwapOperationService {
       const payload = { mintUrl: operation.mintUrl, operationId: operation.id, operation };
       switch (operation.state) {
         case 'prepared':
-          await this.emit('melt-op:prepared', payload);
+          this.dependencies.eventBus.emit('melt-op:prepared', payload);
           break;
         case 'pending':
-          await this.emit('melt-op:pending', payload);
+          this.dependencies.eventBus.emit('melt-op:pending', payload);
           break;
         case 'finalized':
-          await this.emit('melt-op:finalized', payload);
+          this.dependencies.eventBus.emit('melt-op:finalized', payload);
           break;
         case 'rolled_back':
-          await this.emit('melt-op:rolled-back', payload);
+          this.dependencies.eventBus.emit('melt-op:rolled-back', payload);
           break;
       }
     }
@@ -1100,13 +1097,13 @@ export class MintSwapOperationService {
       const payload = { mintUrl: operation.mintUrl, operationId: operation.id };
       switch (operation.state) {
         case 'pending':
-          await this.emit('mint-op:pending', { ...payload, operation });
+          this.dependencies.eventBus.emit('mint-op:pending', { ...payload, operation });
           break;
         case 'executing':
-          await this.emit('mint-op:executing', { ...payload, operation });
+          this.dependencies.eventBus.emit('mint-op:executing', { ...payload, operation });
           break;
         case 'finalized':
-          await this.emit('mint-op:finalized', { ...payload, operation });
+          this.dependencies.eventBus.emit('mint-op:finalized', { ...payload, operation });
           break;
       }
     }

@@ -88,7 +88,8 @@ Transaction contract options:
   physical store.
 - `allocateKeypairForTest(repositories, purpose)` generates a deterministic key through key management
   on an initialized adapter. It creates and disposes its Coco Session without starting background
-  watchers; allocation logic remains in core's scoped command.
+  watchers. For a Mint Quote key, a fixture mint reads the public key from a locked BOLT11
+  request and declines the quote. The helper looks up that exact committed key on the adapter.
 - `openKeypairAllocatorForTest(repositories)` keeps that Coco Session open and returns `allocate` and
   `dispose`. Open it before a test holds storage locks, because session startup also uses storage.
 - `runAuthSessionRepositoryContract()` verifies the NUT-21/22 auth session

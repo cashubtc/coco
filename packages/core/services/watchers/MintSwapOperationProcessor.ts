@@ -21,6 +21,7 @@ interface ObservationDependencies {
   readonly destination?: { getById(id: string): Promise<MintOperation | null> };
 }
 
+type Revocation = { mintUrl: string };
 type Registration = { registrar: QuoteInterestRegistrar; interest: QuoteWatchInterest };
 
 export interface MintSwapOperationProcessorOptions {
@@ -63,6 +64,8 @@ export class MintSwapOperationProcessor {
   private readonly childParents = new Map<string, string>();
   private readonly hinted = new Set<string>();
   private readonly registrations = new Map<string, Registration>();
+  private discovery = Promise.resolve();
+  private readonly revoking = new Map<string, Revocation>();
   private readonly retiredInterests = new Set<Promise<void>>();
 
   constructor(
@@ -141,7 +144,7 @@ export class MintSwapOperationProcessor {
     for (const off of this.unsubscribe) off();
     this.unsubscribe = [];
     this.sweepRequested = false;
-    const stopping = Promise.resolve(this.worker).then(async () => {
+    const stopping = Promise.all([this.worker, this.discovery]).then(async () => {
       for (const registration of this.registrations.values()) this.retireInterest(registration);
       this.registrations.clear();
       this.parents.clear();
@@ -192,7 +195,45 @@ export class MintSwapOperationProcessor {
     }
   }
 
-  private async synchronizeInterests(parents: MintSwapOperation[]): Promise<void> {
+  /** Rebuild only this mint's observations. Never run parent recovery on a trust change. */
+  async refreshRecoveryInterests(mintUrl: string, retirement: Promise<void>): Promise<void> {
+    if (!this.running || (!this.observations.mint && !this.observations.melt)) return;
+    const revocation = { mintUrl };
+    this.revoking.set(mintUrl, revocation);
+    try {
+      // A parent can stop while an old handle is being released. Read after retirement,
+      // outside the discovery queue so other mints can still progress.
+      await retirement;
+      if (this.running && this.revoking.get(mintUrl) === revocation)
+        await this.discoverInterests(revocation);
+    } catch (err) {
+      this.logger?.warn('Failed to refresh Mint Swap recovery observations', { mintUrl, err });
+    } finally {
+      if (this.revoking.get(mintUrl) === revocation) this.revoking.delete(mintUrl);
+    }
+  }
+
+  // Serialize only durable discovery and declaration. An earlier sweep cannot overwrite a
+  // revocation's snapshot, and neither transport setup nor remote recovery holds the queue.
+  private discoverInterests(revocation?: Revocation): Promise<MintSwapOperation[]> {
+    const discovery = this.discovery.then(async () => {
+      if (!this.running) return [];
+      const active = await this.queries.listActive();
+      if (this.running) await this.synchronizeInterests(active, revocation);
+      return active;
+    });
+    this.discovery = discovery.then(
+      () => {},
+      () => {},
+    );
+    return discovery;
+  }
+
+  private async synchronizeInterests(
+    parents: MintSwapOperation[],
+    revocation?: Revocation,
+  ): Promise<void> {
+    const mintUrl = revocation?.mintUrl;
     const desired = new Map<string, Registration>();
     const nextParents = new Map<string, MintSwapOperation>();
     const nextQuotes = new Map<string, Set<string>>();
@@ -200,6 +241,8 @@ export class MintSwapOperationProcessor {
     if (this.running) {
       for (const parent of parents) {
         if (parent.state === 'needs_attention') continue;
+        if (mintUrl && parent.sourceMintUrl !== mintUrl && parent.destinationMintUrl !== mintUrl)
+          continue;
         nextParents.set(parent.id, parent);
         nextChildren.set(parent.sourceOperationId, parent.id);
         nextChildren.set(parent.destinationOperationId, parent.id);
@@ -218,6 +261,7 @@ export class MintSwapOperationProcessor {
             quoteWatchKey(source) === quoteWatchKey(parent.sourceQuote)) ||
           ((destination?.state === 'executing' || destination?.state === 'finalized') &&
             quoteWatchKey(destination) === quoteWatchKey(parent.destinationQuote));
+        if (mintUrl && !recovery) continue;
         const owner: QuoteWatchOwner = { kind: 'mint-swap', id: parent.id, recovery };
         for (const kind of ['mint', 'melt'] as const) {
           if (
@@ -236,14 +280,21 @@ export class MintSwapOperationProcessor {
         }
       }
     }
-    // Publish routing only after the complete durable snapshot has been read.
-    this.parents.clear();
-    this.quoteParents.clear();
-    this.childParents.clear();
-    for (const [key, value] of nextParents) this.parents.set(key, value);
-    for (const [key, value] of nextQuotes) this.quoteParents.set(key, value);
-    for (const [key, value] of nextChildren) this.childParents.set(key, value);
+    if (!mintUrl) {
+      // Publish routing only after the complete durable snapshot has been read.
+      this.parents.clear();
+      this.quoteParents.clear();
+      this.childParents.clear();
+      for (const [key, value] of nextParents) this.parents.set(key, value);
+      for (const [key, value] of nextQuotes) this.quoteParents.set(key, value);
+      for (const [key, value] of nextChildren) this.childParents.set(key, value);
+    }
+    // A revocation admitted during these reads owns the next declaration for its mint.
+    const applies = ({ interest }: Registration) =>
+      (!mintUrl || interest.mintUrl === mintUrl) &&
+      this.revoking.get(interest.mintUrl) === revocation;
     for (const [key, previous] of this.registrations) {
+      if (!applies(previous)) continue;
       const next = desired.get(key);
       if (!next || quoteWatchKey(next.interest) !== quoteWatchKey(previous.interest)) {
         this.retireInterest(previous);
@@ -252,6 +303,7 @@ export class MintSwapOperationProcessor {
     }
     for (const [key, registration] of desired) {
       if (!this.running) return;
+      if (!applies(registration)) continue;
       // Declaration accepts local ownership immediately; activation and its diagnostics belong
       // to the watcher. Keep ownership until explicitly withdrawn, even when activation fails.
       this.registrations.set(key, registration);
@@ -273,9 +325,8 @@ export class MintSwapOperationProcessor {
       if (full) this.lastSweep = performance.now();
       let candidates: MintSwapOperation[];
       if (full) {
-        const active = await this.queries.listActive();
+        const active = await this.discoverInterests();
         if (!this.running) return;
-        await this.synchronizeInterests(active);
         candidates = active.filter(
           (parent) =>
             parent.state === 'prepared' ||

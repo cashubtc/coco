@@ -19,7 +19,6 @@ import { MeltHandlerProvider } from '../../infra/handlers/melt/MeltHandlerProvid
 import { MeltBolt11Handler } from '../../infra/handlers/melt/MeltBolt11Handler.ts';
 import { MeltBolt12Handler } from '../../infra/handlers/melt/MeltBolt12Handler.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { PollingTransport } from '../../infra/PollingTransport.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import {
   meltQuoteFromBolt11Response,
@@ -512,14 +511,8 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         }),
       } satisfies Pick<MintService, 'isTrustedMint' | 'refreshAndCommitIfStale'>;
       const walletService = {
-        getWalletWithActiveKeysetId: async () => ({
-          wallet: {} as Wallet,
-          keysetId,
-          keyset: { id: keysetId, unit: 'sat', active: true, input_fee_ppk: 0 },
-          keys: { id: keysetId, unit: 'sat', keys: testMintKeypairs },
-          unit: 'sat',
-        }),
-      } satisfies Pick<WalletService, 'getWalletWithActiveKeysetId'>;
+        getWallet: async () => ({}) as Wallet,
+      } satisfies Pick<WalletService, 'getWallet'>;
       const response = {
         quote: quoteId,
         request,
@@ -565,8 +558,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         customMeltBolt11: customMelt,
         customMeltBolt12: customMelt,
       } as unknown as MintAdapter;
-      const polling = new PollingTransport(mintAdapter);
-      const pollingSubscriptions = new SubscriptionManager(polling, mintAdapter);
+      const pollingSubscriptions = new SubscriptionManager({ mintAdapter });
       const unsubscribePolling = spyOn(pollingSubscriptions, 'unsubscribe');
       const subscriptions = delivery === 'polling' ? pollingSubscriptions : directSubscriptions;
       const handlerProvider = new MeltHandlerProvider({
@@ -1302,19 +1294,7 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
         }),
       },
       walletService: {
-        getWalletWithActiveKeysetId: async () => ({
-          wallet: {} as any,
-          keysetId: activeKeys.id,
-          keyset: {
-            id: activeKeys.id,
-            unit: 'sat',
-            active: true,
-            input_fee_ppk: 0,
-            keys: activeKeys.keys,
-          },
-          keys: activeKeys,
-          unit: 'sat',
-        }),
+        getWallet: async () => ({}) as Wallet,
       },
       mintAdapter: {} as any,
       eventBus: bus,

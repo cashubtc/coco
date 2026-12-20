@@ -4,84 +4,85 @@ import { EventBus, type EventBusOptions } from '../../events/EventBus.ts';
 type Events = { message: string };
 
 describe('EventBus', () => {
-  it('awaits each listener before invoking the next one', async () => {
+  it('starts the entire snapshot inline in registration order', async () => {
     const bus = new EventBus<Events>();
     const calls: string[] = [];
     const gate = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
     bus.on('message', async (payload) => {
       calls.push(`first:${payload}`);
       await gate.promise;
       calls.push('first:finished');
+      finished.resolve();
     });
     bus.on('message', (payload) => {
       calls.push(`second:${payload}`);
     });
 
-    const emitted = bus.emit('message', 'hello');
-    expect(calls).toEqual(['first:hello']);
+    const emitted: void = bus.emit('message', 'hello');
+    expect(calls).toEqual(['first:hello', 'second:hello']);
+    expect(emitted).toBeUndefined();
     gate.resolve();
-    await emitted;
-    expect(calls).toEqual(['first:hello', 'first:finished', 'second:hello']);
+    await finished.promise;
+    expect(calls).toEqual(['first:hello', 'second:hello', 'first:finished']);
   });
 
-  it('reports synchronous and asynchronous failures and continues delivery by default', async () => {
-    const onError = mock<NonNullable<EventBusOptions<Events>['onError']>>(() => {});
+  it('reports only event names and isolates listener and reporter failures', async () => {
+    const reported = Promise.withResolvers<void>();
+    const onError = mock<NonNullable<EventBusOptions<Events>['onError']>>(() => {
+      if (onError.mock.calls.length === 1) throw new Error('report failed');
+      reported.resolve();
+      return Promise.reject(new Error('report rejected'));
+    });
     const bus = new EventBus<Events>({ onError });
-    const syncError = new Error('sync');
-    const asyncError = new Error('async');
     const sibling = mock(() => {});
     bus.on('message', () => {
-      throw syncError;
+      throw new Error('sensitive error');
     });
     bus.on('message', async () => {
-      throw asyncError;
+      throw new Error('sensitive rejection');
     });
     bus.on('message', sibling);
 
-    await expect(bus.emit('message', 'hello')).resolves.toBeUndefined();
-    expect(onError.mock.calls).toEqual([
-      [{ event: 'message', payload: 'hello', error: syncError }],
-      [{ event: 'message', payload: 'hello', error: asyncError }],
-    ]);
+    bus.emit('message', 'sensitive payload');
     expect(sibling).toHaveBeenCalledTimes(1);
+    await reported.promise;
+    expect(onError.mock.calls).toEqual([[{ event: 'message' }], [{ event: 'message' }]]);
   });
 
-  it('aggregates original listener errors after all listeners finish when requested', async () => {
-    const bus = new EventBus<Events>({ throwOnError: true });
-    const syncError = new Error('sync');
-    const asyncError = new Error('async');
+  it('delivers a one-shot registration only to the nested emission that reaches it first', () => {
+    const bus = new EventBus<Events>();
+    bus.on('message', (message) => {
+      if (message === 'outer') bus.emit('message', 'inner');
+    });
+    const delivered = mock((_message: string) => {});
+    bus.once('message', delivered);
+
+    bus.emit('message', 'outer');
+    bus.emit('message', 'later');
+    expect(delivered.mock.calls).toEqual([['inner']]);
+  });
+
+  it('deduplicates listeners and applies subscription changes to the next snapshot', () => {
+    const bus = new EventBus<Events>();
     const calls: string[] = [];
-    bus.on('message', () => {
-      throw syncError;
+    const second = () => {
+      calls.push('second');
+    };
+    const third = () => {
+      calls.push('third');
+    };
+    const unsubscribe = bus.on('message', () => {
+      calls.push('first');
+      unsubscribe();
+      bus.off('message', second);
+      bus.on('message', third);
     });
-    bus.on('message', async () => {
-      throw asyncError;
-    });
-    bus.on('message', async () => {
-      await Promise.resolve();
-      calls.push('finished');
-    });
+    bus.on('message', second);
+    bus.on('message', second);
 
-    const error = await bus.emit('message', 'hello').catch((error: unknown) => error);
-    expect(calls).toEqual(['finished']);
-    expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors[0]).toBe(syncError);
-    expect((error as AggregateError).errors[1]).toBe(asyncError);
-    expect((error as AggregateError).errors).toHaveLength(2);
-  });
-
-  it('reports the first error and stops delivery when failFast and throwOnError are enabled', async () => {
-    const onError = mock<NonNullable<EventBusOptions<Events>['onError']>>(() => {});
-    const bus = new EventBus<Events>({ onError, throwOnError: true });
-    const failure = new Error('listener');
-    const sibling = mock(() => {});
-    bus.on('message', () => {
-      throw failure;
-    });
-    bus.on('message', sibling);
-
-    await expect(bus.emit('message', 'hello', { failFast: true })).rejects.toBe(failure);
-    expect(onError).toHaveBeenCalledWith({ event: 'message', payload: 'hello', error: failure });
-    expect(sibling).not.toHaveBeenCalled();
+    bus.emit('message', 'first snapshot');
+    bus.emit('message', 'next snapshot');
+    expect(calls).toEqual(['first', 'second', 'third']);
   });
 });

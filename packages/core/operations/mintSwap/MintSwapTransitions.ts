@@ -429,6 +429,7 @@ export const beginMintSwapDestination = defineTransition<
       advanceMintSwap(parent, 'destination_pending', now, { destinationStartedAt: now }),
     ),
     destination: started.operation,
+    completedQuote: started.restoreOnly ? canonical.destination : undefined,
     changed: true,
   };
 });

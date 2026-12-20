@@ -15,6 +15,8 @@ export interface MintMetadata {
 export interface MintMetadataObservation {
   mintUrl: string;
   mintInfo: MintInfo;
+  /** Non-BLS IDs from /v1/keysets, including entries whose keys failed verification. */
+  advertisedKeysetIds?: readonly string[];
   keysets: Omit<Keyset, 'updatedAt'>[];
   /** Request-start observation time as whole Unix seconds. */
   observedAt: number;

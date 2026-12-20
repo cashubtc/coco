@@ -49,7 +49,6 @@ import {
 import {
   SubscriptionManager,
   type WebSocketFactory,
-  PollingTransport,
   MintAdapter,
   MintRequestProvider,
   MeltBolt11Handler,
@@ -85,7 +84,7 @@ import {
 } from './api';
 import { PluginHost } from './plugins/PluginHost.ts';
 import type { MintMethodQuoteSnapshot } from './operations/mint';
-import type { Plugin, PluginExtensions, ServiceMap } from './plugin.ts';
+import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
 import {
   getMintQuoteAmount,
@@ -123,7 +122,7 @@ export interface CocoConfig {
   /** Optional WebSocket factory for real-time subscriptions */
   webSocketFactory?: WebSocketFactory;
   /** Optional plugins to extend functionality */
-  plugins?: Plugin[];
+  plugins?: readonly Plugin[];
   /**
    * Optional session-wide strategy used only to construct Cashu output material.
    * Defaults to the standard cashu-ts implementation.
@@ -278,7 +277,6 @@ export class Manager {
   private quoteLifecycle: QuoteLifecycle;
   private readonly proofStateWatcher?: ProofStateWatcherService;
   private historyService: HistoryService;
-  private seedService: SeedService;
   private tokenService: TokenService;
   private paymentRequestService: PaymentRequestService;
   private paymentRequestReceiveService: PaymentRequestReceiveService;
@@ -299,8 +297,9 @@ export class Manager {
   private proofRepository: Repositories['proofRepository'];
   private balanceQueries: BalanceQueries;
   private transactionRunner: CoreTransactionRunner;
-  private readonly pluginHost: PluginHost = new PluginHost();
+  private readonly pluginHost: PluginHost;
   private subscriptionRepair?: Promise<void>;
+  private readonly mintRevocations = new Map<string, Set<Promise<void>>>();
   private readonly mintRequestProvider: MintRequestProvider;
   private readonly mintAdapter: MintAdapter;
   private disposed = false;
@@ -321,7 +320,7 @@ export class Manager {
     const coco = new Manager(config);
 
     try {
-      await coco.initialize();
+      await coco.initialize(config.plugins);
 
       return coco;
     } catch (error) {
@@ -345,13 +344,12 @@ export class Manager {
    * Watchers or Background Processors, or run startup Operation Recovery. A Manager constructed by
    * bypassing this private constructor is unsupported.
    */
-  private constructor(config: CocoConfig) {
+  private constructor(config: Omit<CocoConfig, 'plugins'>) {
     const {
       repo: repositories,
       seedGetter,
       logger,
       webSocketFactory,
-      plugins,
       watchers,
       processors,
       subscriptions,
@@ -376,15 +374,11 @@ export class Manager {
       this.getChildLogger('MintAdapter'),
     );
 
-    if (plugins && plugins.length > 0) {
-      for (const p of plugins) this.pluginHost.use(p);
-    }
     const core = this.buildCoreServices(repositories, seedGetter);
     this.mintService = core.mintService;
     this.walletService = core.walletService;
     this.walletRestoreService = core.walletRestoreService;
     this.keyRingService = core.keyRingService;
-    this.seedService = core.seedService;
     this.legacyMintQuoteRepository = core.legacyMintQuoteRepository;
     this.historyService = core.historyService;
     this.paymentRequestService = core.paymentRequestService;
@@ -500,14 +494,21 @@ export class Manager {
     this.auth = apis.auth;
     this.paymentRequests = apis.paymentRequests;
 
+    this.pluginHost = new PluginHost({
+      mint: this.mint,
+      wallet: this.wallet,
+      history: this.history,
+      ops: this.ops,
+      quotes: this.quotes,
+      paymentRequests: this.paymentRequests,
+      on: this.on.bind(this),
+      once: this.once.bind(this),
+      off: this.off.bind(this),
+      registerIncomingPaymentTransport: (handler) =>
+        this.paymentRequestReceiveService.registerTransportHandler(handler),
+    });
     // Point ext to pluginHost's extensions storage
     this.ext = this.pluginHost.getExtensions() as PluginExtensions;
-
-    // Close subscriptions for untrusted mints
-    this.eventBus.on('mint:untrusted', ({ mintUrl }) => {
-      this.logger.info('Mint untrusted, closing subscriptions', { mintUrl });
-      this.subscriptions.closeMint(mintUrl);
-    });
 
     // Invalidate wallet cache when auth state changes so next getWallet() picks up the new authProvider
     const clearWalletCache = ({ mintUrl }: { mintUrl: string }) => {
@@ -515,8 +516,58 @@ export class Manager {
     };
     this.eventBus.on('auth-session:updated', clearWalletCache);
     this.eventBus.on('auth-session:deleted', clearWalletCache);
+    this.eventBus.on('mint:metadata-refreshed', ({ mintUrl }) =>
+      this.subscriptions.clearMintQuoteBatchUnavailable(mintUrl),
+    );
   }
 
+  /** Retire all owners before awaiting any one acquisition or unsubscribe. */
+  private async handleMintUntrusted(mintUrl: string): Promise<void> {
+    this.subscriptions.closeMint(mintUrl);
+    this.mintOperationProcessor?.discardCollectedClaims(mintUrl);
+    // Each revocation invalidates the handles present at its commit. During overlapping cleanup
+    // only one watcher may have seen the old recovery record, so both commands join its rebuild.
+    const pending = this.mintRevocations.get(mintUrl) ?? new Set<Promise<void>>();
+    this.mintRevocations.set(mintUrl, pending);
+    const retirement = Promise.allSettled([
+      this.mintOperationWatcher?.handleMintUntrusted(mintUrl),
+      this.meltQuoteWatcher?.handleMintUntrusted(mintUrl),
+      this.proofStateWatcher?.stopWatchingMint(mintUrl),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          this.logger.error('Failed to retire watches for untrusted mint', {
+            mintUrl,
+            err: result.reason,
+          });
+        }
+      }
+    });
+    const refreshed = this.mintSwapOperationProcessor?.refreshRecoveryInterests(
+      mintUrl,
+      retirement,
+    );
+    const cleanup = Promise.all([retirement, refreshed]).then(async () => {
+      await Promise.all([
+        this.mintOperationWatcher?.waitForRecoverySetup(mintUrl),
+        this.meltQuoteWatcher?.waitForRecoverySetup(mintUrl),
+      ]);
+    });
+    pending.add(cleanup);
+    try {
+      await cleanup;
+    } finally {
+      pending.delete(cleanup);
+      if (!pending.size) this.mintRevocations.delete(mintUrl);
+    }
+    while (pending.size) await Promise.all(pending);
+  }
+
+  /**
+   * Subscribe in registration order. Coco reports failures and continues without waiting
+   * for listener promises. Track any work you need to await, including across disposal.
+   * @returns A function that unsubscribes from future emissions.
+   */
   on<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -524,6 +575,7 @@ export class Manager {
     return this.eventBus.on(event, handler);
   }
 
+  /** Like `on`, but delivers at most once, even across overlapping emissions. */
   once<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -531,40 +583,23 @@ export class Manager {
     return this.eventBus.once(event, handler);
   }
 
+  /** Register a trusted plugin on this Coco Session. */
   use(plugin: Plugin): void {
     this.pluginHost.use(plugin);
   }
 
   /** Initialize the plugin system before any owner starts so extensions are available. */
-  private async initPlugins(): Promise<void> {
-    const services: ServiceMap = {
-      mintService: this.mintService,
-      walletService: this.walletService,
-      keyRingService: this.keyRingService,
-      seedService: this.seedService,
-      walletRestoreService: this.walletRestoreService,
-      paymentRequestService: this.paymentRequestService,
-      meltOperationService: this.meltOperationService,
-      mintOperationService: this.mintOperationService,
-      quotes: this.quotes,
-      balances: this.wallet.balances,
-      historyService: this.historyService,
-      sendOperationService: this.sendOperationService,
-      receiveOperationService: this.receiveOperationService,
-      paymentRequestReceiveService: this.paymentRequestReceiveService,
-      tokenService: this.tokenService,
-      subscriptions: this.subscriptions,
-      eventBus: this.eventBus,
-      logger: this.logger,
-    };
-    await this.pluginHost.init(services);
+  private async initPlugins(plugins: readonly Plugin[]): Promise<void> {
+    for (const plugin of plugins) this.pluginHost.use(plugin);
+    await this.pluginHost.init();
     await this.pluginHost.ready();
   }
 
   /**
    * End this Session and release its resources. The proof watcher may finish already-started
    * processing afterward (ADR-0014); keep storage available for that work. Other owners retain
-   * their drain guarantees. This is not a barrier for every explicit operation.
+   * their drain guarantees. Disposal awaits plugin lifecycle cleanup. Explicit commands and
+   * public event listeners can still be running when it resolves.
    */
   async dispose(): Promise<void> {
     if (this.disposePromise) {
@@ -593,9 +628,10 @@ export class Manager {
     await this.meltQuoteWatcher?.stop();
     await this.mintOperationProcessor?.stop();
     await this.pluginHost.dispose();
-    this.subscriptions.closeAll();
+    this.subscriptions.dispose();
   }
 
+  /** Remove an `on` listener from future emissions using its original function. */
   off<E extends keyof CoreEvents>(
     event: E,
     handler: (payload: CoreEvents[E]) => void | Promise<void>,
@@ -604,9 +640,9 @@ export class Manager {
   }
 
   /** Startup sequence for the session's fixed owners (ADR-0017); called once by `create()`. */
-  private async initialize(): Promise<void> {
+  private async initialize(plugins: readonly Plugin[] = []): Promise<void> {
     // Initialize plugin system (must complete before watchers for extensions to be available)
-    await this.initPlugins();
+    await this.initPlugins(plugins);
 
     // Reconcile legacy mint quote rows into mint operations before any watcher,
     // processor, or mint recovery path starts.
@@ -742,10 +778,7 @@ export class Manager {
   private createEventBus(): EventBus<CoreEvents> {
     const eventLogger = this.getChildLogger('EventBus');
     return new EventBus<CoreEvents>({
-      onError: (args) => {
-        // Keep listener-failure diagnostics bounded.
-        eventLogger.error('Event handler failed', { event: args.event });
-      },
+      onError: ({ event }) => eventLogger.error('Event handler failed', { event }),
     });
   }
 
@@ -754,35 +787,23 @@ export class Manager {
     subscriptionOptions?: CocoConfig['subscriptions'],
   ): SubscriptionManager {
     const wsLogger = this.getChildLogger('SubscriptionManager');
-    // Detect global WebSocket if available, otherwise require injected factory
+    // Detect global WebSocket if available, otherwise fall back to polling-only mode.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const hasGlobalWs = typeof (globalThis as any).WebSocket !== 'undefined';
     const defaultFactory: WebSocketFactory | undefined = hasGlobalWs
       ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (url: string) => new (globalThis as any).WebSocket(url)
       : undefined;
-    const wsFactoryToUse = webSocketFactory ?? defaultFactory;
-    const options = {
-      slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
-      fastPollingIntervalMs: subscriptionOptions?.fastPollingIntervalMs ?? 5000,
-    };
-    if (!wsFactoryToUse) {
-      // Fallback to polling transport when WS is unavailable
-      const polling = new PollingTransport(
-        this.mintAdapter,
-        { intervalMs: options.fastPollingIntervalMs },
-        wsLogger,
-        this.quoteLifecycle,
-      );
-      return new SubscriptionManager(polling, this.mintAdapter, wsLogger, options);
-    }
-    return new SubscriptionManager(
-      wsFactoryToUse,
-      this.mintAdapter,
-      wsLogger,
-      options,
-      this.quoteLifecycle,
-    );
+    return new SubscriptionManager({
+      mintAdapter: this.mintAdapter,
+      wsFactory: webSocketFactory ?? defaultFactory,
+      mintQuoteBatchCapabilities: this.mintService,
+      logger: wsLogger,
+      options: {
+        slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
+        fastPollingIntervalMs: subscriptionOptions?.fastPollingIntervalMs ?? 5000,
+      },
+    });
   }
 
   private buildCoreServices(
@@ -790,7 +811,6 @@ export class Manager {
     seedGetter: () => Promise<Uint8Array>,
   ): {
     mintService: MintService;
-    seedService: SeedService;
     walletService: WalletService;
     tokenService: TokenService;
     walletRestoreService: WalletRestoreService;
@@ -820,9 +840,7 @@ export class Manager {
   } {
     const mintLogger = this.getChildLogger('MintService');
     const walletLogger = this.getChildLogger('WalletService');
-    const walletRestoreLogger = this.getChildLogger('WalletRestoreService');
     const keyRingLogger = this.getChildLogger('KeyRingService');
-    const historyLogger = this.getChildLogger('HistoryService');
     const tokenLogger = this.getChildLogger('TokenService');
     const seedService = new SeedService(seedGetter);
     const transactionRunner = new RepositoryCoreTransactionRunner(
@@ -843,6 +861,12 @@ export class Manager {
       },
       mintLogger,
       this.eventBus,
+      (mintUrl) => this.handleMintUntrusted(mintUrl),
+    );
+    // Any NUT-00 12000–12999 keyset rejection invalidates the mint's metadata TTL and Wallet cache
+    // so the next metadata read refreshes from the mint without blocking or locking error paths.
+    this.mintRequestProvider.setKeysetRejectionHandler((mintUrl) =>
+      mintService.markMetadataStale(mintUrl),
     );
     const keypairDerivation = new KeypairDerivation(() => seedService.getSeed());
     const p2pkSigner = new KeypairP2pkSigner(repositories.keyRingRepository);
@@ -917,7 +941,6 @@ export class Manager {
       receiveOperationService,
       transactionRunner,
       this.mintRequestProvider,
-      walletRestoreLogger,
       this.outputDataCreator,
       this.eventBus,
     );
@@ -940,10 +963,6 @@ export class Manager {
       bolt12: new MintBolt12Handler(keyRingService),
     });
     const quoteLifecycle = new QuoteLifecycle({
-      // QuoteLifecycle's polling trust check defers to the session's Mint Operation Watcher,
-      // when one was selected at initialization.
-      hasMintRecoveryInterest: (method, identity) =>
-        this.mintOperationWatcher?.hasRecoveryInterest({ ...identity, method }) ?? false,
       mintHandlerProvider,
       meltHandlerProvider,
       mintQuoteRepository: repositories.mintQuoteRepository,
@@ -1031,14 +1050,9 @@ export class Manager {
       destinationOperationLock,
       mintScopedLock,
       eventBus: this.eventBus,
-      logger: this.getChildLogger('MintSwapOperationService'),
     });
 
-    const historyService = new HistoryService(
-      repositories.historyRepository,
-      this.eventBus,
-      historyLogger,
-    );
+    const historyService = new HistoryService(repositories.historyRepository, this.eventBus);
 
     const legacyMintQuoteRepository = repositories.legacyMintQuoteRepository;
 
@@ -1075,7 +1089,6 @@ export class Manager {
 
     return {
       mintService,
-      seedService,
       walletService,
       tokenService,
       walletRestoreService,

@@ -6,6 +6,7 @@ import type {
   PaymentRequestReceiveTransport,
 } from '../../../operations/paymentRequestReceive/PaymentRequestReceiveOperation';
 
+/** Request details supplied when a handler builds a transport target. */
 export interface PaymentRequestReceiveTransportCreateInput {
   requestId: string;
   amount: Amount;
@@ -15,6 +16,7 @@ export interface PaymentRequestReceiveTransportCreateInput {
   singleUse: boolean;
 }
 
+/** A plugin-supplied transport that Coco activates and deactivates for incoming requests. */
 export interface PaymentRequestReceiveTransportHandler {
   readonly type: Exclude<PaymentRequestReceiveTransport, 'inband'>;
   createRequestTransport?(

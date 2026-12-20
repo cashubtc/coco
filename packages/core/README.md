@@ -40,7 +40,7 @@ import type { Plugin, PluginExtensions } from '@cashu/coco-core/plugin';
   adapter contract tests. Repository contracts, persisted operation/domain
   shapes, and serialization helpers live there.
 - Use `@cashu/coco-core/plugin` when you are writing extensions. Plugin
-  lifecycle types, extension augmentation types, plugin service keys, and plugin
+  lifecycle types, extension augmentation types, capability names, and plugin
   errors live there.
 
 Concrete services, operation service classes, handler providers, transport
@@ -63,7 +63,7 @@ migration note explaining the affected interfaces, required implementation chang
 persistence migration needed.
 
 This exception is scoped by the contract, not by the import path. Shared public domain models
-(such as `CoreProof`), Wallet APIs, events, and plugin service interfaces retain normal semantic
+(such as `CoreProof`), Wallet APIs, events, and declared plugin capabilities retain normal semantic
 versioning guarantees even when repositories reference them or `/adapter` re-exports them. Their
 incompatible changes require a major release. The supplied adapters' constructors, configuration,
 initialization, and normal use through `initializeCoco` retain those guarantees too. Direct use
@@ -161,8 +161,7 @@ before completing.
 Quote and metadata updates committed by a parent command are also published after its locks are
 released, so listeners can await a refresh of that parent.
 Hints can be lost, duplicated by application delivery, or arrive out of order; reload and retain
-the newest revision. Waiters keep polling even without events. Lifecycle requests should be made
-outside awaited operation or lifecycle event listeners, so a listener does not await shutdown of its own work.
+the newest revision. Waiters keep polling even without events.
 
 Use one effect-driving Coco Session per Wallet store. Manager shares child locks with ordinary
 Mint/Melt services; Core does not enforce a universal cross-process singleton. Reuse host session
@@ -355,8 +354,7 @@ preserved. It does not restart watchers/processors, rediscover interests, or run
 Already-started polling may still commit observations and normal delivery may advance operations.
 
 This replaces the removed `pauseSubscriptions()` / `resumeSubscriptions()` APIs and
-`subscriptions:paused` / `subscriptions:resumed` events. Plugins use
-`ServiceMap.subscriptions.ensureSubscriptions()` in place of subscription `pause()` / `resume()`.
+`subscriptions:paused` / `subscriptions:resumed` events. The application owns foreground repair and plugin synchronization.
 There is no equivalent coordinated background quieting API: removing a background pause leaves
 enabled polling and work running. Owner configuration is fixed at initialization; `dispose()` is final shutdown. Import preparation
 and temporary background suspension require separate decisions. App-owned plugin synchronization,
@@ -444,6 +442,27 @@ Trust changes, including `addMint()` with a different `trusted` value for a Know
 before Coco refreshes stale metadata. If that refresh fails, the trust change still succeeds and
 publishes the stored metadata; only a mint with no stored metadata propagates the refresh failure.
 
+Before publishing `mint:untrusted`, Coco closes that mint's subscriptions and discards collected
+automatic claims for it. Enabled watchers finish local setup for the exact quotes still authorized
+for Mint Swap recovery. Setup failures are logged and the command does not wait for remote
+acknowledgement. Recovery leaves the mint untrusted.
+
+A keyset rejection (NUT-00 codes 12000–12999) invalidates the mint's cached Wallet Instance.
+The next metadata check refreshes the mint even within the usual five-minute cache lifetime.
+Coco plans new outputs using verified active keysets for the requested unit. If the mint omits
+a known keyset from `/v1/keysets`, Coco marks it inactive (`active: false`) and retains its keys
+for Restore. If an advertised keyset fails verification, Coco keeps its last verified metadata
+unchanged. Missing, invalid or wrong-unit keys block submission without authorizing replacement.
+
+A prepared Send, Receive or Melt that needs an inactive output keyset rejects with
+`OutputKeysetInactiveError` and stays cancellable. The one-shot `wallet.receive()` helper cancels
+the prepared Receive automatically. A standalone Mint with a claimable quote can be replaced
+after its never-submitted plan fails on an inactive keyset or its first submission receives a
+definitive 12001–12003 rejection. Allocated counters remain consumed. An ambiguous submission
+keeps its exact request, and a completed BOLT11 quote uses Restore without another issuance
+request. A funded Mint Swap keeps its pending destination and original outputs if their keyset
+retires.
+
 ### WalletApi
 
 - `receive(token: Token | string): Promise<void>`
@@ -454,6 +473,7 @@ publishes the stored metadata; only a mint with no stored metadata propagates th
 - `balances.totalByUnit(scope?: { mintUrls?: string[]; units?: string[]; trustedOnly?: boolean }): Promise<BalancesByUnit>`
 - `restore(mintUrl: string, options?: { units?: string[] }): Promise<void>`
 - `sweep(mintUrl: string, bip39seed: Uint8Array, options?: { units?: string[] }): Promise<SweepReport>`
+  (`bip39seed` must be a 64-byte `Uint8Array`)
 - `decodeToken(tokenString: string, mintUrl?: string): Promise<Token>`
 - `encodeToken(token: Token, opts?: { removeDleq?: boolean }): string`
 - `encodePaymentRequest(paymentRequest: PaymentRequest, version?: 'creqA' | 'creqB'): string`
@@ -489,6 +509,12 @@ restart or deduplicate a later sweep against unresolved exchanges. See the [Swee
 - `execute(transaction: PreparedPaymentRequest): Promise<PaymentRequestExecutionResult>`
 - `incoming.create(input: CreateIncomingPaymentRequestInput): Promise<PaymentRequestReceiveOperation>`
 
+`parse()` and `prepare()` reject a request locked only with `nutroot` with a `PaymentRequestError`,
+because Coco locks a payment only through the request's NUT-10 option. A request that carries both
+is paid through its NUT-10 lock. A request that specifies `supportedMethods` (`sm`) stays
+inspectable in `parse()` with `payableMints: []` and is rejected with `PaymentRequestError` by
+`prepare()`.
+
 ### QuoteApi
 
 - `mint.create(...)`, `mint.import(...)`, `mint.get({ mintUrl, quoteId })`
@@ -522,7 +548,31 @@ In non-browser environments, provide a `webSocketFactory` through
 `initializeCoco`. App code should not need transport
 internals.
 
+Mint quote callbacks from `manager.subscriptions.subscribe` and `subscribeBatch` receive frozen
+snapshots over both WebSocket and polling. Subscribers and watchers can share a snapshot. To
+redact a field, make a copy with `{ ...quote, request: '[redacted]' }`.
+
+For BOLT11, BOLT12 and on-chain quotes, Coco trims and lowercases `unit`. The counters
+`amount_paid` and `amount_issued` and any numeric quote `amount` are cashu-ts `Amount` values.
+For example, use `quote.amount_paid.isZero()` to check for zero. Coco derives BOLT11 `state`
+from the counters even if the mint reports a different state. A legacy BOLT11 quote without
+counters supplies them through its fixed amount and state.
+
+`SubscriptionManager` is a pure transport: it filters observations by active subscription filters
+and delivers every valid WebSocket notification and poll snapshot without transport-level
+deduplication (watchers and `QuoteLifecycle` handle idempotency against persisted state). When the
+last subscription for a mint unsubscribes, its idle transport channel (socket and poller) closes
+automatically.
+
 ## Core events
+
+**Listener migration** — Coco starts all listeners synchronously in registration order, including
+application and plugin listeners. Coco no longer waits for their promises. A listener can await
+a command on the same operation or mint.
+Application listeners can also await `manager.dispose()`. If a caller needs a listener's result,
+track and await it explicitly. Neither command completion nor disposal guarantees that listener
+work has finished. Plugin lifecycle hooks and returned cleanups remain awaited.
+See [Event delivery](../docs/starting/subscriptions.md#event-delivery).
 
 **Automatic-claiming migration:** batching is enabled by default. A quote waiter listening only
 for `mint-op:finalized` can hang even after the processor successfully claims the payment through
@@ -572,62 +622,27 @@ include:
 
 ## Plugins
 
-### Overview
-
-- **Purpose**: Extend the core by hooking into lifecycle events with access only to the services you declare.
-- **Lifecycle hooks**: `onInit` (after services are created), `onReady` (after APIs are built), `onDispose` (on shutdown).
-- **Cleanup**: `onInit` and `onReady` may return a cleanup function (sync or async). Return cleanup for resources acquired by the hook, such as subscriptions; hooks that acquire no resources can return nothing. `onDispose` may complete synchronously or asynchronously.
-
-### Types
+Trusted plugins receive Coco's safe consumer APIs and registration hooks on `PluginContext`,
+using the same `mint`, `wallet`, `history`, `ops`, `quotes`, `paymentRequests`, and event
+subscription methods as an application.
 
 ```ts
-import type { Plugin, ServiceKey } from '@cashu/coco-core/plugin';
+import type { Plugin } from '@cashu/coco-core/plugin';
 
-// Service keys are derived from the exported plugin ServiceMap type.
-// Use ServiceKey when you want the current full set without duplicating it here.
-
-const myPlugin: Plugin<['eventBus', 'logger']> = {
-  name: 'my-plugin',
-  required: ['eventBus', 'logger'] as const,
-  onInit: ({ services: { eventBus, logger } }) => {
-    const off = eventBus.on('mint:added', (p) => logger.info('mint added', p));
-    return off;
-  },
-  onReady: async () => {
-    // optional
-  },
-  onDispose: () => {
-    // optional
-  },
-};
-```
-
-Plugins that ingest externally created mint quotes can request the canonical
-quote API:
-
-```ts
-const quotePlugin: Plugin<['quotes']> = {
-  name: 'quote-plugin',
-  required: ['quotes'] as const,
-  onReady: async ({ services }) => {
-    await services.quotes.mint.import({
-      mintUrl,
-      method: 'bolt11',
-      quote,
+const balancePlugin: Plugin = {
+  name: 'balances',
+  onInit(ctx) {
+    ctx.registerExtension('balances', {
+      total: ctx.wallet.balances.total.bind(ctx.wallet.balances),
     });
   },
 };
-```
-
-### Using plugins
-
-```ts
-// Initialize plugins before automatic owners start
-const manager = await initializeCoco({ repo: repos, seedGetter, logger, plugins: [myPlugin] });
-
-// Dispose (runs onDispose and registered cleanups)
+const manager = await initializeCoco({ repo: repos, seedGetter, plugins: [balancePlugin] });
 await manager.dispose();
 ```
+
+See the [plugin authoring guide and migration table](../docs/pages/plugins.md) for the full
+`PluginContext` surface and service-map migration guide.
 
 ### Error handling
 
@@ -659,8 +674,8 @@ implementations and adapter contract tests:
 
 From the plugin subpath (`@cashu/coco-core/plugin`), for extension authors:
 
-- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`, `PluginEventBus`,
-  `ServiceKey`, `ServiceMap`, `Cleanup`, `CleanupFn`
+- Plugin author types: `Plugin`, `PluginContext`, `PluginExtensions`,
+  `PaymentRequestReceiveTransportHandler`, `PaymentRequestReceiveTransportCreateInput`, `Cleanup`, `CleanupFn`
 - Plugin errors: `DuplicatePluginRegistrationError`, `ExtensionRegistrationError`
 
 The package root (`@cashu/coco-core`) is the supported public import path unless

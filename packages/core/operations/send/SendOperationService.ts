@@ -7,7 +7,7 @@ import {
 } from '@cashu/cashu-ts';
 import type { MintService } from '@core/services/MintService.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
-import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import { assertSubmittableOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import { feeCoveredSendAmount } from '@core/proofs/ProofSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
@@ -68,6 +68,7 @@ import {
 import {
   MintOperationError,
   UnknownMintError,
+  OutputKeysetInactiveError,
   ProofValidationError,
   OperationInProgressError,
   SendOperationConflictError,
@@ -316,7 +317,7 @@ export class SendOperationService {
     } finally {
       releaseLock();
     }
-    await this.publishPrepared(result);
+    this.publishPrepared(result);
     return result.operation;
   }
 
@@ -379,10 +380,10 @@ export class SendOperationService {
       throw new Error(`Send operation ${operationId} did not produce a pending result`);
     }
     if (outcome.status === 'FAILED') {
-      await this.publishFailedSwap(outcome.result);
+      this.publishFailedSwap(outcome.result);
       throw outcome.error;
     }
-    await this.publishAppliedSwap(outcome.result);
+    this.publishAppliedSwap(outcome.result);
     return { operation: outcome.result.operation, token: outcome.result.operation.token! };
   }
 
@@ -393,10 +394,16 @@ export class SendOperationService {
     if (!operation.outputData) {
       throw new Error('Missing output data for swap operation');
     }
-    const remote = this.remote.open(
-      await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl),
+    const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    assertSubmittableOutputKeysets(
+      'send',
+      operation.id,
+      operation.mintUrl,
+      metadata.keysets,
       operation.unit,
+      operation.outputData,
     );
+    const remote = this.remote.open(metadata, operation.unit);
     const updatedAt = Date.now();
     const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
     const begun = await this.transactionRunner.run((tx) =>
@@ -483,13 +490,13 @@ export class SendOperationService {
 
     if (result.changed) {
       // Publish pending before proof events can trigger watcher finalization.
-      await this.publishCommittedEvent('send:pending', {
+      this.eventBus.emit('send:pending', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
         operation: result.operation,
         token: result.token,
       });
-      await this.publishCommittedEvent('proofs:state-changed', {
+      this.eventBus.emit('proofs:state-changed', {
         mintUrl: result.operation.mintUrl,
         secrets: result.operation.inputProofSecrets,
         state: 'inflight',
@@ -511,8 +518,15 @@ export class SendOperationService {
   async send(mintUrl: string, amount: UnitAmount): Promise<Token> {
     const initOp = await this.init(mintUrl, amount);
     const preparedOp = await this.prepare(initOp);
-    const { token } = await this.execute(preparedOp);
-    return token;
+    try {
+      const { token } = await this.execute(preparedOp);
+      return token;
+    } catch (error) {
+      if (error instanceof OutputKeysetInactiveError) {
+        await this.rollback(preparedOp.id, error.message).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   /**
@@ -621,7 +635,7 @@ export class SendOperationService {
     } finally {
       releaseLock?.();
     }
-    if (result) await this.publishCompletedSend(result);
+    if (result) this.publishCompletedSend(result);
   }
 
   /**
@@ -698,26 +712,26 @@ export class SendOperationService {
     } finally {
       releaseLock();
     }
-    if (cancelled) await this.publishCancelledSend(cancelled);
-    if (reclaimed) await this.publishReclaimedSend(reclaimed);
-    if (claimed) await this.publishCompletedSend(claimed);
+    if (cancelled) this.publishCancelledSend(cancelled);
+    if (reclaimed) this.publishReclaimedSend(reclaimed);
+    if (claimed) this.publishCompletedSend(claimed);
     if (failure) throw failure.error;
   }
 
-  private async publishReclaimedSend(reclaimed: CompleteSendReclaimResult): Promise<void> {
-    await this.publishSavedProofs(reclaimed.operation.mintUrl, reclaimed.savedProofs);
+  private publishReclaimedSend(reclaimed: CompleteSendReclaimResult): void {
+    this.publishSavedProofs(reclaimed.operation.mintUrl, reclaimed.savedProofs);
     if (reclaimed.spentProofSecrets.length > 0)
-      await this.publishCommittedEvent('proofs:state-changed', {
+      this.eventBus.emit('proofs:state-changed', {
         mintUrl: reclaimed.operation.mintUrl,
         secrets: reclaimed.spentProofSecrets,
         state: 'spent',
       });
     if (reclaimed.releasedProofSecrets.length > 0)
-      await this.publishCommittedEvent('proofs:released', {
+      this.eventBus.emit('proofs:released', {
         mintUrl: reclaimed.operation.mintUrl,
         secrets: reclaimed.releasedProofSecrets,
       });
-    await this.publishCommittedEvent('send:rolled-back', {
+    this.eventBus.emit('send:rolled-back', {
       mintUrl: reclaimed.operation.mintUrl,
       operationId: reclaimed.operation.id,
       operation: reclaimed.operation,
@@ -750,7 +764,7 @@ export class SendOperationService {
         seed,
       });
     });
-    if (begun.counter) await this.publishCommittedEvent('counter:updated', begun.counter);
+    if (begun.counter) this.eventBus.emit('counter:updated', begun.counter);
     if (begun.skippedForFees) {
       this.logger?.warn('Cannot reclaim send proofs because fees consume the amount', {
         operationId: operation.id,
@@ -924,14 +938,14 @@ export class SendOperationService {
     }
 
     if (outcome.status === 'rolled_back') {
-      await this.publishReclaimedSend(outcome.result);
+      this.publishReclaimedSend(outcome.result);
       this.logger?.info('Completed an interrupted Send reclaim during recovery', {
         operationId: op.id,
       });
       return;
     }
     if (outcome.status === 'claimed') {
-      await this.publishCompletedSend(outcome.result);
+      this.publishCompletedSend(outcome.result);
       this.logger?.info('Interrupted Send reclaim found the token claimed', {
         operationId: op.id,
         state: outcome.result.operation.state,
@@ -1069,7 +1083,7 @@ export class SendOperationService {
       tx.perform(cleanupLegacySendInit, op.id),
     );
     if (result.releasedProofSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:released', {
+      this.eventBus.emit('proofs:released', {
         mintUrl: result.mintUrl,
         secrets: result.releasedProofSecrets,
       });
@@ -1098,13 +1112,13 @@ export class SendOperationService {
         }),
       );
       if (recovered.readyProofSecrets.length > 0) {
-        await this.publishCommittedEvent('proofs:state-changed', {
+        this.eventBus.emit('proofs:state-changed', {
           mintUrl: recovered.operation.mintUrl,
           secrets: recovered.readyProofSecrets,
           state: 'ready',
         });
       }
-      await this.publishCancelledSend(recovered);
+      this.publishCancelledSend(recovered);
       return;
     }
     if (!latest.outputData) {
@@ -1156,9 +1170,9 @@ export class SendOperationService {
         'replay',
       );
       if (outcome.status === 'FAILED') {
-        await this.publishFailedSwap(outcome.result);
+        this.publishFailedSwap(outcome.result);
       } else {
-        await this.publishAppliedSwap(outcome.result);
+        this.publishAppliedSwap(outcome.result);
       }
       this.logger?.info('Replayed executing Send from its persisted request', {
         operationId: latest.id,
@@ -1237,7 +1251,7 @@ export class SendOperationService {
         token,
       }),
     );
-    await this.publishAppliedSwap(applied);
+    this.publishAppliedSwap(applied);
     this.logger?.info('Restored executing Send outputs from its persisted request', {
       operationId: recoveryOperation.id,
     });
@@ -1288,7 +1302,7 @@ export class SendOperationService {
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(completePendingSend, completion),
     );
-    await this.publishCompletedSend(result);
+    this.publishCompletedSend(result);
     this.logger?.info('Send operation finalized during recovery', { operationId: latest.id });
   }
 
@@ -1317,7 +1331,7 @@ export class SendOperationService {
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(completePendingSend, completion),
     );
-    await this.publishCompletedSend(result);
+    this.publishCompletedSend(result);
     return true;
   }
 
@@ -1342,7 +1356,7 @@ export class SendOperationService {
     const result = await this.transactionRunner.run((tx) =>
       tx.perform(completePendingSend, { operationId, updatedAt }),
     );
-    await this.publishCompletedSend(result);
+    this.publishCompletedSend(result);
   }
 
   /**
@@ -1480,7 +1494,7 @@ export class SendOperationService {
       tx.perform(cleanupOrphanedSendReservations),
     );
     for (const group of result.released) {
-      await this.publishCommittedEvent('proofs:released', group);
+      this.eventBus.emit('proofs:released', group);
     }
     if (result.count > 0) {
       this.logger?.info('Released orphaned proof reservations', { count: result.count });
@@ -1488,11 +1502,11 @@ export class SendOperationService {
     return result.count;
   }
 
-  private async publishPrepared(result: PrepareSendResult): Promise<void> {
+  private publishPrepared(result: PrepareSendResult): void {
     if (result.counter) {
-      await this.publishCommittedEvent('counter:updated', result.counter);
+      this.eventBus.emit('counter:updated', result.counter);
     }
-    await this.publishCommittedEvent('proofs:reserved', {
+    this.eventBus.emit('proofs:reserved', {
       mintUrl: result.reservation.mintUrl,
       operationId: result.reservation.operationId,
       secrets: result.reservation.secrets,
@@ -1501,69 +1515,69 @@ export class SendOperationService {
         unit: result.reservation.unit,
       },
     });
-    await this.publishCommittedEvent('send:prepared', {
+    this.eventBus.emit('send:prepared', {
       mintUrl: result.operation.mintUrl,
       operationId: result.operation.id,
       operation: result.operation,
     });
   }
 
-  private async publishSavedProofs(
+  private publishSavedProofs(
     mintUrl: string,
     savedProofs: import('@core/types.ts').CoreProof[],
-  ): Promise<void> {
+  ): void {
     const groups = new Map<string, typeof savedProofs>();
     for (const proof of savedProofs) groups.set(proof.id, [...(groups.get(proof.id) ?? []), proof]);
     for (const [keysetId, proofs] of groups)
-      await this.publishCommittedEvent('proofs:saved', { mintUrl, keysetId, proofs });
+      this.eventBus.emit('proofs:saved', { mintUrl, keysetId, proofs });
   }
 
-  private async publishAppliedSwap(result: ApplySendResult): Promise<void> {
+  private publishAppliedSwap(result: ApplySendResult): void {
     if (!result.changed) return;
 
     // Saved inflight proofs can immediately trigger watcher finalization.
-    await this.publishCommittedEvent('send:pending', {
+    this.eventBus.emit('send:pending', {
       mintUrl: result.operation.mintUrl,
       operationId: result.operation.id,
       operation: result.operation,
       token: result.operation.token!,
     });
-    await this.publishSavedProofs(result.operation.mintUrl, result.savedProofs);
+    this.publishSavedProofs(result.operation.mintUrl, result.savedProofs);
     if (result.inflightProofSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:state-changed', {
+      this.eventBus.emit('proofs:state-changed', {
         mintUrl: result.operation.mintUrl,
         secrets: result.inflightProofSecrets,
         state: 'inflight',
       });
     }
-    await this.publishCommittedEvent('proofs:state-changed', {
+    this.eventBus.emit('proofs:state-changed', {
       mintUrl: result.operation.mintUrl,
       secrets: result.spentInputSecrets,
       state: 'spent',
     });
   }
 
-  private async publishFailedSwap(result: FailSendExecutionResult): Promise<void> {
+  private publishFailedSwap(result: FailSendExecutionResult): void {
     if (!result.changed) return;
 
-    await this.publishCommittedEvent('proofs:released', {
+    this.eventBus.emit('proofs:released', {
       mintUrl: result.operation.mintUrl,
       secrets: result.releasedInputSecrets,
     });
-    await this.publishCommittedEvent('send:rolled-back', {
+    this.eventBus.emit('send:rolled-back', {
       mintUrl: result.operation.mintUrl,
       operationId: result.operation.id,
       operation: result.operation,
     });
   }
 
-  private async publishCancelledSend(result: CancelPreparedSendResult): Promise<void> {
+  private publishCancelledSend(result: CancelPreparedSendResult): void {
     if (!result.changed) return;
-    await this.publishCommittedEvent('proofs:released', {
+    this.eventBus.emit('proofs:released', {
       mintUrl: result.operation.mintUrl,
       secrets: result.releasedInputSecrets,
     });
-    await this.publishCommittedEvent('send:rolled-back', {
+    this.eventBus.emit('send:rolled-back', {
       mintUrl: result.operation.mintUrl,
       operationId: result.operation.id,
       operation: result.operation,
@@ -1571,23 +1585,23 @@ export class SendOperationService {
     this.logger?.info('Prepared Send operation cancelled', { operationId: result.operation.id });
   }
 
-  private async publishCompletedSend(result: CompletePendingSendResult): Promise<void> {
+  private publishCompletedSend(result: CompletePendingSendResult): void {
     if (!result.changed) return;
     if (result.spentProofSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:state-changed', {
+      this.eventBus.emit('proofs:state-changed', {
         mintUrl: result.operation.mintUrl,
         secrets: result.spentProofSecrets,
         state: 'spent',
       });
     }
     if (result.releasedInputSecrets.length > 0) {
-      await this.publishCommittedEvent('proofs:released', {
+      this.eventBus.emit('proofs:released', {
         mintUrl: result.operation.mintUrl,
         secrets: result.releasedInputSecrets,
       });
     }
     if (result.operation.state === 'finalized') {
-      await this.publishCommittedEvent('send:finalized', {
+      this.eventBus.emit('send:finalized', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
         operation: result.operation,
@@ -1606,17 +1620,6 @@ export class SendOperationService {
 
   private isDefinitiveSwapFailure(error: unknown): error is MintOperationError {
     return error instanceof MintOperationError && DEFINITIVE_SWAP_MINT_ERROR_CODES.has(error.code);
-  }
-
-  private async publishCommittedEvent<E extends keyof CoreEvents>(
-    event: E,
-    payload: CoreEvents[E],
-  ): Promise<void> {
-    try {
-      await this.eventBus.emit(event, payload, { throwOnError: true });
-    } catch (error) {
-      this.logger?.error('Failed to publish committed Send event', { event, error });
-    }
   }
 
   private normalizeMemo(memo: string): string | undefined {

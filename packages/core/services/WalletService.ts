@@ -2,20 +2,22 @@ import {
   isBlsKeyset,
   Mint,
   normalizeProofAmounts,
-  Wallet,
+  type Wallet,
   type MintKeys,
   type MintKeyset,
   type KeyChainCache,
   type AuthProvider,
   type OutputDataCreator,
 } from '@cashu/cashu-ts';
+import { createStrictWallet } from '../infra/StrictWallet.ts';
 import { publishOrDefer, type DeferPublication } from '../events/DeferredPublication.ts';
+import type { MintMetadata } from '../mints/MintMetadata.ts';
 import type { MintService } from './MintService';
 import type { Logger } from '../logging/Logger.ts';
 import type { SeedService } from './SeedService.ts';
 import type { MintRequestProvider } from '../infra/MintRequestProvider.ts';
 import { DEFAULT_UNIT, normalizeUnit } from '../amounts.ts';
-import { toCachedKeyset } from '../proofs/KeysetSelection.ts';
+import { normalizeKeysetUnit, toCachedKeyset } from '../proofs/KeysetSelection.ts';
 import { normalizeMintUrl } from '../utils.ts';
 
 interface CachedWallet {
@@ -28,6 +30,8 @@ export class WalletService {
   private walletCache: Map<string, CachedWallet> = new Map();
   /** Cache freshness duration in milliseconds. */
   private readonly CACHE_TTL = 5 * 60 * 1000;
+  private cacheEpoch = 0;
+  private readonly committedEpochs = new WeakMap<MintMetadata, number>();
   private readonly mintService: MintService;
   private readonly seedService: SeedService;
   private inFlight: Map<string, Promise<Wallet>> = new Map();
@@ -50,6 +54,12 @@ export class WalletService {
     this.logger = logger;
     this.authProviderGetter = authProviderGetter;
     this.outputDataCreator = outputDataCreator;
+    // Stay coherent with MintService whenever stored metadata commits or is marked stale,
+    // before mint:metadata-refreshed / mint:updated listeners run.
+    this.mintService.onMetadataChanged?.((mintUrl, committed) => {
+      this.clearCache(mintUrl);
+      if (committed) this.committedEpochs.set(committed, this.cacheEpoch);
+    });
   }
 
   async getWallet(mintUrl: string, unit: string, defer?: DeferPublication): Promise<Wallet> {
@@ -76,19 +86,19 @@ export class WalletService {
     const existing = this.inFlight.get(cacheKey);
     if (existing) return existing;
 
-    // The shared build must settle before listeners run: a listener may need a coordinator
-    // that is itself awaiting this wallet. Publication belongs to the initiating caller.
-    const publications: Array<() => Promise<void>> = [];
+    // A listener requesting this Wallet Instance must see the completed build.
+    // The initiating caller owns publication and can defer it until its locks are released.
+    const publications: Array<() => void> = [];
     const promise = this.buildWallet(normalizedMintUrl, normalizedUnit, (publish) =>
       publications.push(publish),
     ).finally(() => {
-      this.inFlight.delete(cacheKey);
+      if (this.inFlight.get(cacheKey) === promise) this.inFlight.delete(cacheKey);
     });
     this.inFlight.set(cacheKey, promise);
     try {
       return await promise;
     } finally {
-      for (const publish of publications) await publishOrDefer(publish, defer);
+      for (const publish of publications) publishOrDefer(publish, defer);
     }
   }
 
@@ -113,7 +123,7 @@ export class WalletService {
       throw new Error('MintKeys is null. Cannot return a valid response.');
     }
 
-    const keysetUnit = this.normalizeKeysetUnit(mintKeyset.unit);
+    const keysetUnit = normalizeKeysetUnit(mintKeyset.unit);
     if (keysetUnit !== normalizedUnit) {
       throw new Error(
         `Active keyset ${keyset.id} unit ${keysetUnit} does not match requested unit ${normalizedUnit}`,
@@ -133,6 +143,7 @@ export class WalletService {
    * Clear cached wallet for a specific mint URL
    */
   clearCache(mintUrl: string, unit?: string): void {
+    this.cacheEpoch++;
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     if (unit !== undefined) {
       const normalizedUnit = normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT });
@@ -164,6 +175,7 @@ export class WalletService {
    * Clear all cached wallets
    */
   clearAllCaches(): void {
+    this.cacheEpoch++;
     this.walletCache.clear();
     this.inFlight.clear();
     this.logger?.debug('All wallet caches cleared');
@@ -184,10 +196,6 @@ export class WalletService {
     return `${normalizeMintUrl(mintUrl)}::${normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT })}`;
   }
 
-  private normalizeKeysetUnit(unit?: string | null): string {
-    return normalizeUnit(unit || DEFAULT_UNIT, { defaultUnit: DEFAULT_UNIT });
-  }
-
   private async buildWallet(
     mintUrl: string,
     unit: string,
@@ -195,14 +203,19 @@ export class WalletService {
   ): Promise<Wallet> {
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const normalizedUnit = normalizeUnit(unit);
-    const { mint, keysets } = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
+    // An older read can finish after a refresh. Only the exact snapshot committed by this
+    // build may adopt the new cache epoch when that commit invalidates the previous wallet.
+    const startedAt = this.cacheEpoch;
+    const metadata = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
+    const epoch = this.committedEpochs.get(metadata) ?? startedAt;
+    const { mint, keysets } = metadata;
 
     const validKeysets = keysets.filter(
       (keyset) =>
         !isBlsKeyset(keyset.id) &&
         keyset.keypairs &&
         Object.keys(keyset.keypairs).length > 0 &&
-        this.normalizeKeysetUnit(keyset.unit) === normalizedUnit,
+        normalizeKeysetUnit(keyset.unit) === normalizedUnit,
     );
 
     if (validKeysets.length === 0) {
@@ -211,10 +224,7 @@ export class WalletService {
       );
     }
 
-    const keysetCache = validKeysets.map((keyset) => ({
-      ...toCachedKeyset(keyset),
-      unit: this.normalizeKeysetUnit(keyset.unit),
-    }));
+    const keysetCache = validKeysets.map(toCachedKeyset);
 
     const cache: KeyChainCache = {
       mintUrl: mint.mintUrl,
@@ -225,7 +235,7 @@ export class WalletService {
 
     const requestFn = this.requestProvider.getRequestFn(normalizedMintUrl);
     const authProvider = this.authProviderGetter?.(normalizedMintUrl);
-    const wallet = new Wallet(
+    const wallet = createStrictWallet(
       new Mint(normalizedMintUrl, { customRequest: requestFn, authProvider }),
       {
         unit: normalizedUnit,
@@ -240,10 +250,12 @@ export class WalletService {
     );
     wallet.loadMintFromCache(mint.mintInfo, cache);
 
-    this.walletCache.set(this.getWalletCacheKey(normalizedMintUrl, normalizedUnit), {
-      wallet,
-      lastCheck: Date.now(),
-    });
+    if (this.cacheEpoch === epoch) {
+      this.walletCache.set(this.getWalletCacheKey(normalizedMintUrl, normalizedUnit), {
+        wallet,
+        lastCheck: Date.now(),
+      });
+    }
 
     this.logger?.info('Wallet built', {
       mintUrl: normalizedMintUrl,

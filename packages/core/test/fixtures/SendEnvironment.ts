@@ -7,7 +7,7 @@ import { DefaultSendHandler } from '../../infra/handlers/send/DefaultSendHandler
 import { P2pkSendHandler } from '../../infra/handlers/send/P2pkSendHandler.ts';
 import { SendHandlerProvider } from '../../infra/handlers/send/SendHandlerProvider.ts';
 import { SendOperationService } from '../../operations/send/SendOperationService.ts';
-import type { RepositoryTransactionScope } from '../../repositories/index.ts';
+import type { Repositories, RepositoryTransactionScope } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { testMintInfo, testMintKeypairs, testMintKeysetId } from './MintMetadata.ts';
 import {
@@ -34,9 +34,15 @@ class ObservedMemoryRepositories extends MemoryRepositories {
 }
 
 /** Real Send persistence and orchestration, with in-memory remote effects. */
-export async function createSendEnvironment(units = ['sat']) {
+export function createSendEnvironment(units = ['sat']) {
+  return createSendEnvironmentForRepositories(new ObservedMemoryRepositories(), units);
+}
+
+export async function createSendEnvironmentForRepositories<R extends Repositories>(
+  repositories: R,
+  units = ['sat'],
+) {
   const mintUrl = 'https://mint.test';
-  const repositories = new ObservedMemoryRepositories();
   await repositories.mintRepository.addNewMint({
     mintUrl,
     name: 'Test',

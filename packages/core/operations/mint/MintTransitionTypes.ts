@@ -51,6 +51,10 @@ export interface PrepareMintResult {
 export interface BeginMintExecutionResult {
   operation: MintOperation;
   changed: boolean;
+  /** Only a standalone operation may release the quote on confirmed retirement. */
+  inactiveKeysetIds?: string[];
+  /** A complete quote permits Restore only, regardless of current signing keys. */
+  restoreOnly?: boolean;
 }
 export interface ApplyMintResult {
   operation: FinalizedMintOperation;

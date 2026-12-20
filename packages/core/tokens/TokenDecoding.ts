@@ -2,6 +2,7 @@ import { getDecodedToken, getTokenMetadata, isBlsKeyset, type Token } from '@cas
 import type { Keyset } from '@core/models/Keyset.ts';
 import { ProofValidationError, TokenValidationError } from '@core/models/Error.ts';
 import { DEFAULT_UNIT, assertSameUnit, normalizeUnit } from '@core/amounts.ts';
+import { normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
 
 /** Pure decoding against an explicit metadata snapshot. */
 export function decodeTokenWithKeysets(
@@ -24,10 +25,7 @@ export function decodeTokenWithKeysets(
 
 function resolveTokenUnit(token: Token, keysets: Keyset[], expectedUnit?: string): string {
   const keysetUnits = new Map(
-    keysets.map((keyset) => [
-      keyset.id,
-      normalizeUnit(keyset.unit || DEFAULT_UNIT, { defaultUnit: DEFAULT_UNIT }),
-    ]),
+    keysets.map((keyset) => [keyset.id, normalizeKeysetUnit(keyset.unit)]),
   );
   const resolvedProofUnits = token.proofs
     .map((proof) => keysetUnits.get(proof.id))

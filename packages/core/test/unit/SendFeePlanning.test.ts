@@ -6,7 +6,11 @@ import {
   feeCoveredSendAmount,
   selectProofInputs,
 } from '../../proofs/ProofSelection.ts';
-import { testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
+import {
+  testLegacyMintKeysetId,
+  testMintKeypairs,
+  testMintKeysetId,
+} from '../fixtures/MintMetadata.ts';
 
 const mintUrl = 'https://mint.test';
 const keyset = (feePpk: number, active = true) => ({
@@ -53,8 +57,10 @@ describe('Send fee calculations', () => {
       false,
       { amount: Amount.from(net) },
     );
-    expect(selected).toEqual({
-      proofs,
+    // The selector may return the inputs in any order.
+    expect(selected.proofs).toHaveLength(proofs.length);
+    expect(selected.proofs).toEqual(expect.arrayContaining(proofs));
+    expect(selected).toMatchObject({
       fee: Amount.zero(),
       needsSwap: false,
       sendAmount: Amount.from(8),
@@ -70,5 +76,30 @@ describe('Send fee calculations', () => {
         createKeyChain(mintUrl, 'sat', [issuing]),
       ),
     ).toThrow('Unable to fund receiver input fees');
+  });
+  it.each([
+    ['blank', ''],
+    ['whitespace-only', '   '],
+    ['upper case', 'SAT'],
+  ])('selects proofs on an older keyset whose stored unit is %s', (_name, storedUnit) => {
+    const older = { ...keyset(0, false), id: testLegacyMintKeysetId(), unit: storedUnit };
+    const proof = {
+      id: older.id,
+      unit: 'sat',
+      amount: Amount.from(8),
+      secret: 'older',
+      C: testMintKeypairs['8'],
+    };
+
+    const selected = selectProofInputs(
+      { amount: Amount.from(8), unit: 'sat' },
+      [proof],
+      createKeyChain(mintUrl, 'sat', [keyset(0), older]),
+      selectProofsRGLI,
+      false,
+    );
+
+    expect(selected.proofs.map((item) => item.secret)).toEqual(['older']);
+    expect(selected.needsSwap).toBe(false);
   });
 });

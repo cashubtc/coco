@@ -1,3 +1,4 @@
+import type { MintQuote } from '../../models/MintQuote.ts';
 import type { MintKeys } from '@cashu/cashu-ts';
 import type { CoreProof } from '../../types.ts';
 import type { MintSwapOperation, OrdinaryChildAuthority } from './MintSwapOperation.ts';
@@ -36,6 +37,7 @@ export interface ApplyMintSwapSourceInput {
 }
 
 export interface BeginMintSwapDestinationResult {
+  completedQuote?: MintQuote<'bolt11'>;
   operation: MintSwapOperation;
   destination?: ExecutingMintOperation;
   changed: boolean;

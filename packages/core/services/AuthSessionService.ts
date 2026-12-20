@@ -27,7 +27,7 @@ export class AuthSessionService {
     }
     const now = unixMillisecondsToSeconds(Date.now());
     if (session.expiresAt <= now) {
-      await this.eventBus.emit('auth-session:expired', { mintUrl });
+      this.eventBus.emit('auth-session:expired', { mintUrl });
       throw new AuthSessionExpiredError(mintUrl);
     }
     return session;
@@ -56,7 +56,7 @@ export class AuthSessionService {
       batPool,
     };
     await this.repo.saveSession(session);
-    await this.eventBus.emit('auth-session:updated', { mintUrl });
+    this.eventBus.emit('auth-session:updated', { mintUrl });
     this.logger?.info('Auth session saved', { mintUrl, expiresAt: session.expiresAt });
     return session;
   }
@@ -75,13 +75,13 @@ export class AuthSessionService {
   async deleteSession(mintUrl: string): Promise<void> {
     mintUrl = normalizeMintUrl(mintUrl);
     await this.repo.deleteSession(mintUrl);
-    await this.eventBus.emit('auth-session:deleted', { mintUrl });
+    this.eventBus.emit('auth-session:deleted', { mintUrl });
     this.logger?.info('Auth session deleted', { mintUrl });
   }
 
   /** Notify listeners that auth state changed (e.g. after restore) */
-  async emitUpdated(mintUrl: string): Promise<void> {
-    await this.eventBus.emit('auth-session:updated', { mintUrl: normalizeMintUrl(mintUrl) });
+  emitUpdated(mintUrl: string): void {
+    this.eventBus.emit('auth-session:updated', { mintUrl: normalizeMintUrl(mintUrl) });
   }
 
   /** Get session without expiry check; returns null if missing. */

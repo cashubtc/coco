@@ -22,6 +22,11 @@ import {
 } from '../models/Error';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
 import {
+  locateDelivery,
+  type PaymentRequestDelivery,
+} from '../operations/paymentRequestReceive/PaymentRequestReceiveQueries.ts';
+import {
+  acceptPaymentRequestDelivery,
   cancelAfterActivationFailure,
   cancelPaymentRequestReceive,
   createPaymentRequestReceive,
@@ -34,6 +39,7 @@ import type {
   PreparedReceiveOperation,
   ReceiveOperation,
 } from '../operations/receive/ReceiveOperation';
+import { singleUseClaimConflict } from '../operations/paymentRequestReceive/PaymentRequestReceiveOperation';
 import type {
   PaymentRequestReceiveAttempt,
   PaymentRequestReceiveOperation,
@@ -93,6 +99,7 @@ export interface PaymentRequestReceiveClaimResult {
 
 export class PaymentRequestReceiveService {
   private readonly lock = new OperationIdLock();
+  private readonly activating = new Map<string, Set<Promise<unknown>>>();
 
   constructor(
     private readonly transactionRunner: CoreTransactionRunner,
@@ -167,15 +174,15 @@ export class PaymentRequestReceiveService {
           singleUse,
         },
       );
-      const paymentRequest = new PaymentRequest(
-        paymentRequestTransports,
-        requestId,
+      const paymentRequest = new PaymentRequest({
+        transport: paymentRequestTransports,
+        id: requestId,
         amount,
         unit,
-        mints.length > 0 ? mints : undefined,
-        input.description,
+        mints: mints.length > 0 ? mints : undefined,
+        description: input.description,
         singleUse,
-      );
+      });
       const encodedRequest =
         input.encoding === 'creqA'
           ? paymentRequest.toEncodedCreqA()
@@ -205,10 +212,15 @@ export class PaymentRequestReceiveService {
         if (error instanceof UnknownMintError) throw new PaymentRequestError(error.message, error);
         throw error;
       }
+      const deliveries = new Set<Promise<unknown>>();
+      this.activating.set(requestId, deliveries);
       try {
-        await this.activateTransport(operation);
+        await this.activateTransport(operation).finally(() => this.activating.delete(requestId));
         return (await this.operationRepository.getById(operation.id)) ?? operation;
       } catch (error) {
+        // A transport can start ingestion and throw before acceptance commits. Wait only for
+        // the local decision: child preparation and mint settlement can continue independently.
+        await Promise.allSettled(deliveries);
         const cancellation = {
           operationId: operation.id,
           reason: error instanceof Error ? error.message : String(error),
@@ -273,13 +285,8 @@ export class PaymentRequestReceiveService {
     payloadInput: PaymentRequestPayload | string,
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
-    const operation = await this.requireOperation(operationOrId);
-    const releaseLock = await this.lock.acquire(operation.id);
-    try {
-      return await this.claimPayloadLocked(operation.id, payloadInput, source);
-    } finally {
-      releaseLock();
-    }
+    const operationId = typeof operationOrId === 'string' ? operationOrId : operationOrId.id;
+    return this.receiveDelivery(this.parsePayload(payloadInput), source, operationId);
   }
 
   async ingestPayload(
@@ -287,54 +294,69 @@ export class PaymentRequestReceiveService {
     source?: PaymentRequestReceiveSource,
   ): Promise<PaymentRequestReceiveClaimResult> {
     const payload = this.parsePayload(payloadInput);
-    if (!payload.id) {
+    if (!payload.id)
       throw new PaymentRequestError('Payment request payload id is required for ingestion');
-    }
+    return this.receiveDelivery(payload, source);
+  }
 
-    const payloadHash = this.hashPayload(payload);
-    if (source?.transportMessageId) {
-      const existingByMessage = await this.attemptRepository.getByTransportMessageId(
-        source.transportMessageId,
-      );
-      if (existingByMessage) {
-        if (existingByMessage.payloadHash !== payloadHash) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to a different payload`,
-          );
-        }
-        return this.resultForStoredAttempt(existingByMessage);
+  private async receiveDelivery(
+    payload: ParsedPaymentRequestPayload,
+    source?: PaymentRequestReceiveSource,
+    operationId?: string,
+  ): Promise<PaymentRequestReceiveClaimResult> {
+    const acceptance = this.acceptDelivery({
+      operationId,
+      payload,
+      source: source && { ...source },
+      payloadHash: this.hashPayload(payload),
+    });
+    const activating = payload.id ? this.activating.get(payload.id) : undefined;
+    activating?.add(acceptance);
+    const result = await acceptance.finally(() => activating?.delete(acceptance));
+    if (result.kind === 'stored') return this.resultForAttempt(result.operation, result.attempt);
+    try {
+      return await this.claimAcceptedDelivery(result.operation, result.attempt, payload);
+    } finally {
+      result.release();
+    }
+  }
+
+  private async acceptDelivery(input: PaymentRequestDelivery) {
+    const { operation, existing } = await locateDelivery(
+      {
+        paymentRequestReceiveOperations: this.operationRepository,
+        paymentRequestReceiveAttempts: this.attemptRepository,
+      },
+      input,
+    );
+    if (existing) return { kind: 'stored' as const, operation, attempt: existing };
+
+    const delivery = {
+      ...input,
+      grossAmount: sumProofs(input.payload.proofs),
+      attemptId: generateSubId(),
+      now: Date.now(),
+    };
+    // A public ID can be cancelled and reused after preflight. Follow one replacement,
+    // then let the transport retry if the target keeps changing.
+    let targetOperationId = operation.id;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const release = await this.lock.acquire(targetOperationId);
+      try {
+        const candidate = { ...delivery, expectedOperationId: targetOperationId };
+        const result = await this.transactionRunner.run((tx) =>
+          tx.perform(acceptPaymentRequestDelivery, candidate),
+        );
+        if (result.kind === 'accepted') return { ...result, release };
+        release();
+        if (result.kind === 'stored') return result;
+        targetOperationId = result.operationId;
+      } catch (error) {
+        release();
+        throw error;
       }
     }
-
-    const existingByRequestPayload = await this.attemptRepository.getByRequestIdAndPayloadHash(
-      payload.id,
-      payloadHash,
-    );
-    if (existingByRequestPayload?.state === 'finalized') {
-      return this.resultForStoredAttempt(existingByRequestPayload);
-    }
-
-    const candidates = await this.operationRepository.getActiveByRequestId(payload.id);
-    if (candidates.length === 0) {
-      if (existingByRequestPayload) {
-        return this.resultForStoredAttempt(existingByRequestPayload);
-      }
-      throw new PaymentRequestError(`No active payment request found for id ${payload.id}`);
-    }
-    if (candidates.length > 1) {
-      throw new PaymentRequestError(`Multiple active payment requests found for id ${payload.id}`);
-    }
-
-    const operation = candidates[0]!;
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
-    );
-    if (existingByPayload) {
-      return this.resultForAttempt(operation, existingByPayload);
-    }
-
-    return this.claimPayload(operation, payload, source);
+    throw new OperationInProgressError(targetOperationId);
   }
 
   async recoverPendingAttempts(): Promise<void> {
@@ -669,74 +691,16 @@ export class PaymentRequestReceiveService {
     }
   }
 
-  private async claimPayloadLocked(
-    operationId: string,
-    payloadInput: PaymentRequestPayload | string,
-    source?: PaymentRequestReceiveSource,
+  private async claimAcceptedDelivery(
+    operation: PaymentRequestReceiveOperation,
+    accepted: PaymentRequestReceiveAttempt,
+    payload: ParsedPaymentRequestPayload,
   ): Promise<PaymentRequestReceiveClaimResult> {
-    const operation = await this.requireOperation(operationId);
-    const payload = this.parsePayload(payloadInput);
-    const payloadHash = this.hashPayload(payload);
-    if (source?.transportMessageId) {
-      const existingByMessage = await this.attemptRepository.getByTransportMessageId(
-        source.transportMessageId,
-      );
-      if (existingByMessage) {
-        if (existingByMessage.requestOperationId !== operation.id) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to another ` +
-              'payment request receive operation',
-          );
-        }
-        if (existingByMessage.payloadHash !== payloadHash) {
-          throw new PaymentRequestError(
-            `Transport message ${source.transportMessageId} belongs to a different payload`,
-          );
-        }
-        return this.resultForAttempt(operation, existingByMessage);
-      }
-    }
-
-    const existingByPayload = await this.attemptRepository.getByPayloadHash(
-      operation.id,
-      payloadHash,
-    );
-    if (existingByPayload) {
-      return this.resultForAttempt(operation, existingByPayload);
-    }
-
-    if (operation.state !== 'active') {
-      throw new PaymentRequestError(
-        `Cannot claim payload for payment request receive operation in state '${operation.state}'`,
-      );
-    }
-
-    const grossAmount = sumProofs(payload.proofs);
-    const now = Date.now();
-    let attempt: PaymentRequestReceiveAttempt = {
-      id: generateSubId(),
-      requestOperationId: operation.id,
-      requestId: payload.id,
-      transport: source?.transport ?? operation.transport,
-      transportMessageId: source?.transportMessageId,
-      payloadHash,
-      senderPubkey: source?.senderPubkey,
-      memo: payload.memo,
-      mintUrl: payload.mint,
-      unit: payload.unit,
-      grossAmount,
-      state: 'received',
-      payload,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await this.attemptRepository.create(attempt);
-
+    let attempt = accepted;
     let validationCompleted = false;
     try {
       attempt = await this.updateAttempt({ ...attempt, state: 'validating' });
-      await this.validatePayload(operation, payload, grossAmount);
-      await this.assertSingleUseAvailable(operation, attempt.id);
+      await this.validatePayload(operation, payload, accepted.grossAmount);
       validationCompleted = true;
 
       const sourceMetadata = {
@@ -925,9 +889,9 @@ export class PaymentRequestReceiveService {
       throw new PaymentRequestError('Payment request payload proofs are required');
     }
 
-    const proofs: Proof[] = raw.proofs.map((proof) => ({
-      ...proof,
-      amount: Amount.from(proof.amount),
+    const proofs: Proof[] = raw.proofs.map(({ amount, ...proof }) => ({
+      ...structuredClone(proof),
+      amount: Amount.from(amount),
     }));
     return {
       id: raw.id,
@@ -975,19 +939,8 @@ export class PaymentRequestReceiveService {
   ): Promise<void> {
     if (!operation.singleUse) return;
     const attempts = await this.attemptRepository.getByRequestOperationId(operation.id);
-    const blockingAttempt = attempts.find(
-      (attempt) =>
-        attempt.id !== currentAttemptId &&
-        (attempt.state === 'received' ||
-          attempt.state === 'validating' ||
-          attempt.state === 'receiving' ||
-          attempt.state === 'finalized'),
-    );
-    if (!blockingAttempt) return;
-    if (blockingAttempt.state === 'finalized') {
-      throw new PaymentRequestError('Single-use payment request has already been paid');
-    }
-    throw new PaymentRequestError('Single-use payment request has an in-flight claim');
+    const conflict = singleUseClaimConflict(attempts, currentAttemptId);
+    if (conflict) throw new PaymentRequestError(conflict.message);
   }
 
   private hashPayload(payload: ParsedPaymentRequestPayload): string {
@@ -1246,36 +1199,11 @@ export class PaymentRequestReceiveService {
     };
   }
 
-  private async resultForStoredAttempt(
-    attempt: PaymentRequestReceiveAttempt,
-  ): Promise<PaymentRequestReceiveClaimResult> {
-    const operation = await this.operationRepository.getById(attempt.requestOperationId);
-    if (!operation) {
-      throw new PaymentRequestError(
-        `Payment request receive operation ${attempt.requestOperationId} not found`,
-      );
-    }
-    return this.resultForAttempt(operation, attempt);
-  }
-
   private isInFlightAttempt(attempt: PaymentRequestReceiveAttempt): boolean {
     return (
       attempt.state === 'received' ||
       attempt.state === 'validating' ||
       attempt.state === 'receiving'
     );
-  }
-
-  private async requireOperation(
-    operationOrId: PaymentRequestReceiveOperation | string,
-  ): Promise<PaymentRequestReceiveOperation> {
-    if (typeof operationOrId !== 'string') {
-      return operationOrId;
-    }
-    const operation = await this.operationRepository.getById(operationOrId);
-    if (!operation) {
-      throw new PaymentRequestError(`Payment request receive operation ${operationOrId} not found`);
-    }
-    return operation;
   }
 }

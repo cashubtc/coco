@@ -171,12 +171,14 @@ export class PaymentRequestService {
    * otherwise ignores an amountless request's real cost; `prepare()` still takes the amount to pay.
    * It is parsed here because a bare amount uses the unit encoded in the request.
    * @returns The resolved payment request
+   * @throws PaymentRequestError if the request is locked only with `nutroot`, which Coco cannot pay
    */
   async parse(
     paymentRequest: string,
     options: { amount?: UnitAmountLike } = {},
   ): Promise<ResolvedPaymentRequest> {
     const decodedPaymentRequest = await this.readPaymentRequest(paymentRequest);
+    this.assertLockIsPayable(decodedPaymentRequest);
     const transport = this.getPaymentRequestTransport(decodedPaymentRequest);
     const unit = normalizeUnit(decodedPaymentRequest.unit, { defaultUnit: DEFAULT_UNIT });
     const spendingCondition = this.resolveSpendingCondition(decodedPaymentRequest);
@@ -207,12 +209,20 @@ export class PaymentRequestService {
 
   /**
    * Prepare a payment request for execution.
+   * @throws PaymentRequestError if the request is locked only with `nutroot` or specifies
+   * `supportedMethods` (`sm`), which Coco cannot pay or price yet
    */
   async prepare(
     request: ResolvedPaymentRequest,
     options: { mintUrl: string; amount?: UnitAmount },
   ): Promise<PreparedPaymentRequest> {
     const { mintUrl, amount } = options;
+    this.assertLockIsPayable(request.paymentRequest);
+    if (this.hasUnsupportedMethodRequirements(request.paymentRequest)) {
+      throw new PaymentRequestError(
+        'Payment request specifies supported payment methods (sm), which Coco cannot validate or price yet',
+      );
+    }
     this.validateMint(mintUrl, request.allowedMints);
     const finalAmount = this.validateAmount(request, amount);
     const preparedRequest = await this.resolvePreparedRequest(request, finalAmount);
@@ -306,6 +316,23 @@ export class PaymentRequestService {
     return decodedPaymentRequest;
   }
 
+  /**
+   * Coco locks a payment only through the request's NUT-10 option. A request that carries a
+   * `nutroot` lock and no NUT-10 lock cannot be satisfied, so refuse it instead of paying with
+   * unlocked proofs. A request that carries both is paid through its NUT-10 lock.
+   */
+  private assertLockIsPayable(paymentRequest: PaymentRequest): void {
+    if (paymentRequest.nutroot && !paymentRequest.nut10) {
+      throw new PaymentRequestError(
+        'Payment request is locked only with nutroot, which Coco cannot pay yet',
+      );
+    }
+  }
+
+  private hasUnsupportedMethodRequirements(paymentRequest: PaymentRequest): boolean {
+    return Boolean(paymentRequest.supportedMethods?.length);
+  }
+
   private validateMint(mintUrl: string, mints?: string[]): void {
     if (mints && mints.length > 0 && !mints.includes(mintUrl)) {
       throw new PaymentRequestError(
@@ -347,8 +374,9 @@ export class PaymentRequestService {
     amount: Amount = paymentRequest.amount ?? Amount.zero(),
   ): Promise<string[]> {
     if (
-      spendingCondition &&
-      (spendingCondition.kind === 'unsupported' || spendingCondition.kind === 'malformed')
+      this.hasUnsupportedMethodRequirements(paymentRequest) ||
+      (spendingCondition &&
+        (spendingCondition.kind === 'unsupported' || spendingCondition.kind === 'malformed'))
     ) {
       return [];
     }
@@ -556,16 +584,11 @@ export class PaymentRequestService {
 
     const paymentRequest = amountUnchanged
       ? request.paymentRequest
-      : new PaymentRequest(
-          request.paymentRequest.transport,
-          request.paymentRequest.id,
+      : new PaymentRequest({
+          ...request.paymentRequest,
           amount,
-          request.unit,
-          request.paymentRequest.mints,
-          request.paymentRequest.description,
-          request.paymentRequest.singleUse,
-          request.paymentRequest.nut10,
-        );
+          unit: request.unit,
+        });
     const spendingCondition = this.resolveSpendingCondition(paymentRequest);
     const payableMints = await this.findMatchingMints(
       paymentRequest,

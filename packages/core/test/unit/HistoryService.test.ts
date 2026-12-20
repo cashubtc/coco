@@ -55,12 +55,12 @@ describe('HistoryService', () => {
       token: { mint: mintUrl, proofs: receiveProofs, unit: 'usd' },
     } as PendingSendOperation;
 
-    await eventBus.emit('send:prepared', {
+    eventBus.emit('send:prepared', {
       mintUrl,
       operationId: prepared.id,
       operation: prepared,
     });
-    await eventBus.emit('send:pending', {
+    eventBus.emit('send:pending', {
       mintUrl,
       operationId: pending.id,
       operation: pending,
@@ -95,7 +95,7 @@ describe('HistoryService', () => {
       token: { mint: mintUrl, proofs: receiveProofs, unit: 'usd', memo: 'hello' },
     } as PendingSendOperation;
 
-    await eventBus.emit('send:pending', {
+    eventBus.emit('send:pending', {
       mintUrl,
       operationId: pending.id,
       operation: pending,
@@ -117,12 +117,12 @@ describe('HistoryService', () => {
       effectiveFee: Amount.from(10),
     } as FinalizedMeltOperation;
 
-    await eventBus.emit('melt-op:prepared', {
+    eventBus.emit('melt-op:prepared', {
       mintUrl,
       operationId: prepared.id,
       operation: prepared,
     });
-    await eventBus.emit('melt-op:finalized', {
+    eventBus.emit('melt-op:finalized', {
       mintUrl,
       operationId: finalized.id,
       operation: finalized,
@@ -151,7 +151,7 @@ describe('HistoryService', () => {
       error: 'failed',
     } as never;
 
-    await eventBus.emit('melt-op:finalized', {
+    eventBus.emit('melt-op:finalized', {
       mintUrl,
       operationId: 'melt-op-failed',
       operation: failed,
@@ -163,7 +163,7 @@ describe('HistoryService', () => {
   it('projects failed mint operation state from mint failure events', async () => {
     const failed = makeFailedMintOperation('mint-op-1', 'quote-1');
 
-    await eventBus.emit('mint-op:failed', {
+    eventBus.emit('mint-op:failed', {
       mintUrl,
       operationId: failed.id,
       operation: failed,
@@ -190,17 +190,17 @@ describe('HistoryService', () => {
       error: 'cancelled',
     } as RolledBackReceiveOperation;
 
-    await eventBus.emit('receive-op:prepared', {
+    eventBus.emit('receive-op:prepared', {
       mintUrl,
       operationId: prepared.id,
       operation: prepared,
     });
-    await eventBus.emit('receive-op:finalized', {
+    eventBus.emit('receive-op:finalized', {
       mintUrl,
       operationId: finalized.id,
       operation: finalized,
     });
-    await eventBus.emit('receive-op:rolled-back', {
+    eventBus.emit('receive-op:rolled-back', {
       mintUrl,
       operationId: rolledBack.id,
       operation: rolledBack,

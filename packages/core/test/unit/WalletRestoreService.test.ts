@@ -16,7 +16,6 @@ import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransact
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import type { MintRequestProvider } from '../../infra/MintRequestProvider';
-import type { Logger } from '../../logging/Logger';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
 describe('WalletRestoreService', () => {
@@ -25,6 +24,7 @@ describe('WalletRestoreService', () => {
     batchRestore: Wallet.prototype.batchRestore,
     checkProofsStates: Wallet.prototype.checkProofsStates,
     getFeesForProofs: Wallet.prototype.getFeesForProofs,
+    getMintInfo: Wallet.prototype.getMintInfo,
   };
 
   afterEach(() => {
@@ -38,7 +38,6 @@ describe('WalletRestoreService', () => {
   let receive: Pick<ReceiveOperationService, 'init' | 'prepare' | 'execute' | 'getOperation'>;
   let transactionRunner: RepositoryCoreTransactionRunner;
   let requestProvider: MintRequestProvider;
-  let logger: Logger;
   let service: WalletRestoreService;
 
   const makeProof = (amount: number, secret: string): Proof =>
@@ -64,14 +63,6 @@ describe('WalletRestoreService', () => {
     };
     transactionRunner = new RepositoryCoreTransactionRunner(new MemoryRepositories());
 
-    // Mock Logger
-    logger = {
-      debug: mock(() => {}),
-      info: mock(() => {}),
-      warn: mock(() => {}),
-      error: mock(() => {}),
-    } as Logger;
-
     // Mock MintRequestProvider
     requestProvider = {
       getRequestFn: mock(() => undefined),
@@ -80,8 +71,10 @@ describe('WalletRestoreService', () => {
     // Prevent actual network calls when a new Wallet is created inside sweepKeyset
     // by stubbing loadMint on the Wallet prototype.
     (Wallet.prototype as any).loadMint = mock(() => Promise.resolve());
+    // The stubbed load stores no mint info; Sweep reads the mint's array limit from it.
+    (Wallet.prototype as any).getMintInfo = () => ({ maxArrayLength: 500 });
 
-    service = new WalletRestoreService(receive, transactionRunner, requestProvider, logger);
+    service = new WalletRestoreService(receive, transactionRunner, requestProvider);
   });
 
   describe('sweepKeyset', () => {
@@ -142,13 +135,7 @@ describe('WalletRestoreService', () => {
           lastCounterWithSignature: restored.lastCounterWithSignature,
         };
       });
-      service = new WalletRestoreService(
-        receive,
-        transactionRunner,
-        requestProvider,
-        logger,
-        creator,
-      );
+      service = new WalletRestoreService(receive, transactionRunner, requestProvider, creator);
       const originalCreateDeterministicData = OutputData.createDeterministicData;
       OutputData.createDeterministicData = () => {
         throw new Error('built-in deterministic creation must not be used');
@@ -167,8 +154,34 @@ describe('WalletRestoreService', () => {
         expect.objectContaining({ id: sweepKeysetId }),
         [0],
       );
-      expect(restoreRequest).toHaveBeenCalledWith({ outputs: [output.blindedMessage] });
+      expect(restoreRequest).toHaveBeenCalledWith(
+        { outputs: [output.blindedMessage] },
+        expect.anything(),
+      );
     });
+
+    it.each([
+      [500, 100],
+      [40, 40],
+    ])(
+      'restores with batches within the array limit of %i the mint advertises',
+      async (maxArrayLength, batchSize) => {
+        (Wallet.prototype as any).getMintInfo = () => ({ maxArrayLength });
+        const batchRestore = mock(async () => ({ proofs: [] }));
+        Wallet.prototype.batchRestore = batchRestore;
+
+        expect(await service.sweepKeyset(mintUrl, keysetId, bip39seed)).toMatchObject({
+          status: 'noop',
+        });
+
+        expect(batchRestore).toHaveBeenCalledWith({
+          gapLimit: 300,
+          batchSize,
+          counter: 0,
+          keysetId,
+        });
+      },
+    );
 
     it('reports pending source value without creating an exchange', async () => {
       Wallet.prototype.batchRestore = mock(async () => ({ proofs: [makeProof(8, 'pending')] }));
@@ -365,38 +378,110 @@ describe('WalletRestoreService', () => {
   });
 
   describe('restoreKeyset', () => {
+    /**
+     * A wallet whose raw NUT-09 replay signs the batches starting at the given counters, reporting
+     * the given last signed counter for each, and reports every restored proof unspent.
+     */
+    const scanningWallet = (signed: Record<number, number>, maxArrayLength = 500) => {
+      const batches: Array<[start: number, count: number]> = [];
+      const wallet = {
+        getMintInfo: () => ({ maxArrayLength }),
+        restore: async (start: number, count: number, config?: { keysetId?: string }) => {
+          expect(config?.keysetId).toBe(keysetId);
+          batches.push([start, count]);
+          const last = signed[start];
+          return last === undefined
+            ? { proofs: [] }
+            : { proofs: [makeProof(1, `at-${start}`)], lastCounterWithSignature: last };
+        },
+        checkProofsStates: async (proofs: Proof[]) =>
+          proofs.map(() => ({ state: 'UNSPENT' as const })),
+      } as unknown as Wallet;
+      return { wallet, batches };
+    };
+    const restoreWith = async (wallet: Wallet) => {
+      const repositories = new MemoryRepositories();
+      await repositories.init();
+      await new WalletRestoreService(
+        receive,
+        new RepositoryCoreTransactionRunner(repositories),
+        requestProvider,
+      ).restoreKeyset(mintUrl, wallet, keysetId);
+      const ready = await repositories.proofRepository.getAvailableProofs(mintUrl);
+      return {
+        secrets: ready.map((proof) => proof.secret).sort(),
+        counter: (await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter,
+      };
+    };
+
+    it('continues past gaps shorter than the gap limit and stops after three empty batches', async () => {
+      const { wallet, batches } = scanningWallet({ 0: 10, 300: 350, 500: 530 });
+
+      const result = await restoreWith(wallet);
+
+      expect(batches.map(([start]) => start)).toEqual([
+        0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100,
+      ]);
+      expect(result).toEqual({ secrets: ['at-0', 'at-300', 'at-500'], counter: 531 });
+    });
+
+    it('imports a signed batch that follows three empty ones in the same wave', async () => {
+      const { wallet, batches } = scanningWallet({ 300: 312 });
+
+      const result = await restoreWith(wallet);
+
+      expect(batches.map(([start]) => start)).toEqual([0, 100, 200, 300, 400, 500, 600, 700]);
+      expect(result).toEqual({ secrets: ['at-300'], counter: 313 });
+    });
+
+    it('stays within the array limit the mint advertises', async () => {
+      const { wallet, batches } = scanningWallet({ 40: 45 }, 40);
+
+      const result = await restoreWith(wallet);
+
+      // Batches of 40 need eight empty batches in a row to cover the gap limit of 300.
+      expect(batches.every(([, count]) => count === 40)).toBe(true);
+      expect(batches.map(([start]) => start)).toEqual(
+        Array.from({ length: 12 }, (_, index) => index * 40),
+      );
+      expect(result).toEqual({ secrets: ['at-40'], counter: 46 });
+    });
+
     it('commits the proof at counter zero and publishes only committed changes', async () => {
       const repositories = new MemoryRepositories();
       await repositories.init();
-      const bus = new EventBus<CoreEvents>({ throwOnError: true });
-      const saved = mock(async () => {
-        expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(
-          1,
+      const bus = new EventBus<CoreEvents>();
+      const counters: Array<Promise<number | undefined>> = [];
+      bus.on('proofs:saved', () => {
+        counters.push(
+          repositories.counterRepository
+            .getCounter(mintUrl, keysetId)
+            .then((value) => value?.counter),
         );
         throw new Error('listener failed');
       });
-      bus.on('proofs:saved', saved);
       const restored = new WalletRestoreService(
         receive,
         new RepositoryCoreTransactionRunner(repositories),
         requestProvider,
-        logger,
         undefined,
         bus,
       );
       const wallet = {
-        batchRestore: mock(async () => ({
-          proofs: [makeProof(8, 'zero')],
-          lastCounterWithSignature: 0,
-        })),
+        restore: mock(async (start: number) =>
+          start === 0
+            ? { proofs: [makeProof(8, 'zero')], lastCounterWithSignature: 0 }
+            : { proofs: [] },
+        ),
         checkProofsStates: mock(async () => [{ state: 'PENDING' }]),
+        getMintInfo: () => ({ maxArrayLength: 500 }),
       } as unknown as Wallet;
       await restored.restoreKeyset(mintUrl, wallet, keysetId, 'USD');
       const proof = await repositories.proofRepository.getProofBySecret(mintUrl, 'zero');
       expect(proof?.state).toBe('pending');
       expect(proof?.unit).toBe('usd');
       await restored.restoreKeyset(mintUrl, wallet, keysetId, 'USD');
-      expect(saved).toHaveBeenCalledTimes(1);
+      expect(await Promise.all(counters)).toEqual([1]);
     });
 
     it.each(['UNSPENT', 'SPENT'] as const)(
@@ -404,38 +489,38 @@ describe('WalletRestoreService', () => {
       async (observation) => {
         const repositories = new MemoryRepositories();
         await repositories.init();
-        const bus = new EventBus<CoreEvents>({ throwOnError: true });
+        const bus = new EventBus<CoreEvents>();
         const state = observation === 'UNSPENT' ? 'ready' : 'spent';
-        const changed = mock(async (event: CoreEvents['proofs:state-changed']) => {
-          expect(event).toEqual({ mintUrl, secrets: ['pending'], state });
-          expect(
-            (await repositories.proofRepository.getProofBySecret(mintUrl, 'pending'))?.state,
-          ).toBe(state);
+        const changes: CoreEvents['proofs:state-changed'][] = [];
+        const observed = Promise.withResolvers<unknown>();
+        bus.on('proofs:state-changed', (event) => {
+          changes.push(event);
+          observed.resolve(repositories.proofRepository.getProofBySecret(mintUrl, 'pending'));
         });
-        bus.on('proofs:state-changed', changed);
         const restored = new WalletRestoreService(
           receive,
           new RepositoryCoreTransactionRunner(repositories),
           requestProvider,
-          logger,
           undefined,
           bus,
         );
         let remoteState: 'PENDING' | 'UNSPENT' | 'SPENT' = 'PENDING';
         const wallet = {
-          batchRestore: async () => ({
-            proofs: [makeProof(8, 'pending')],
-            lastCounterWithSignature: 4,
-          }),
+          restore: async (start: number) =>
+            start === 0
+              ? { proofs: [makeProof(8, 'pending')], lastCounterWithSignature: 4 }
+              : { proofs: [] },
           checkProofsStates: async () => [{ state: remoteState }],
+          getMintInfo: () => ({ maxArrayLength: 500 }),
         } as unknown as Wallet;
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
         expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
-        expect(changed).not.toHaveBeenCalled();
+        expect(changes).toHaveLength(0);
         remoteState = observation;
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
         await restored.restoreKeyset(mintUrl, wallet, keysetId);
-        expect(changed).toHaveBeenCalledTimes(1);
+        expect(changes).toEqual([{ mintUrl, secrets: ['pending'], state }]);
+        expect(await observed.promise).toMatchObject({ state });
         expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(
           observation === 'UNSPENT' ? 1 : 0,
         );
@@ -452,11 +537,12 @@ describe('WalletRestoreService', () => {
       );
       for (const states of [[], [{ state: 'UNKNOWN' }]]) {
         const wallet = {
-          batchRestore: async () => ({
-            proofs: [makeProof(8, 'bad')],
-            lastCounterWithSignature: 10,
-          }),
+          restore: async (start: number) =>
+            start === 0
+              ? { proofs: [makeProof(8, 'bad')], lastCounterWithSignature: 10 }
+              : { proofs: [] },
           checkProofsStates: async () => states,
+          getMintInfo: () => ({ maxArrayLength: 500 }),
         } as unknown as Wallet;
         await expect(restored.restoreKeyset(mintUrl, wallet, keysetId)).rejects.toThrow(
           'Malformed state check',

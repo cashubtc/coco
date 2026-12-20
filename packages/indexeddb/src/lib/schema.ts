@@ -1,5 +1,5 @@
 import { normalizeMintUrl, stringifyJson } from '@cashu/coco-core/adapter';
-import type { IdbDb } from './db.ts';
+import type { IdbDb, MeltQuoteRow } from './db.ts';
 
 function normalizeStoredAmount(value: unknown): string | null | undefined {
   if (value === null || value === undefined) return value;
@@ -902,6 +902,18 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
       }
     });
 
+  // Dexie drops removed stores after the upgrade callback. Stage the old rows here
+  // so v28 can recreate the released store name with its new compound primary key.
+  db.version(27.1)
+    .stores({
+      coco_cashu_melt_quotes: null,
+      coco_cashu_legacy_melt_quotes: '&[mintUrl+quote]',
+    })
+    .upgrade(async (tx) => {
+      const rows = await tx.table('coco_cashu_melt_quotes').toArray();
+      await tx.table('coco_cashu_legacy_melt_quotes').bulkAdd(rows);
+    });
+
   // Version 28: Make canonical melt quote records method-aware.
   db.version(28)
     .stores({
@@ -912,6 +924,7 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
         '&[mintUrl+secret], [mintUrl+state], [mintUrl+unit+state], [mintUrl+id+state], [mintUrl+id+unit+state], [mintUrl+unit+id+state], [unit+state], state, mintUrl, unit, id, usedByOperationId, createdByOperationId',
       coco_cashu_mint_quotes: '&[mintUrl+quote], state, mintUrl',
       coco_cashu_canonical_mint_quotes: '&[mintUrl+method+quoteId], state, mintUrl, method',
+      coco_cashu_legacy_melt_quotes: null,
       coco_cashu_melt_quotes: '&[mintUrl+method+quoteId], state, mintUrl, method',
       coco_cashu_history:
         '++id, mintUrl, type, createdAt, [mintUrl+quoteId+type], [mintUrl+operationId]',
@@ -929,28 +942,22 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
     .upgrade(async (tx) => {
       const now = Date.now();
 
-      await tx
-        .table('coco_cashu_melt_quotes')
-        .toCollection()
-        .modify(
-          (row: {
-            quote?: string;
-            quoteId?: string;
-            method?: string;
-            state?: string;
-            lastObservedRemoteState?: string;
-            lastObservedRemoteStateAt?: number;
-            createdAt?: number;
-            updatedAt?: number;
-          }) => {
-            row.method = row.method ?? 'bolt11';
-            row.quoteId = row.quoteId ?? row.quote ?? '';
-            row.lastObservedRemoteState = row.lastObservedRemoteState ?? row.state;
-            row.lastObservedRemoteStateAt = row.lastObservedRemoteStateAt ?? now;
-            row.createdAt = row.createdAt ?? now;
-            row.updatedAt = row.updatedAt ?? now;
-          },
-        );
+      type LegacyMeltQuote = Pick<MeltQuoteRow, 'mintUrl' | 'quote' | 'state'> &
+        Partial<MeltQuoteRow>;
+      const legacyQuotes = await tx
+        .table<LegacyMeltQuote>('coco_cashu_legacy_melt_quotes')
+        .toArray();
+      await tx.table('coco_cashu_melt_quotes').bulkAdd(
+        legacyQuotes.map((row) => ({
+          ...row,
+          method: row.method ?? 'bolt11',
+          quoteId: row.quoteId ?? row.quote,
+          lastObservedRemoteState: row.lastObservedRemoteState ?? row.state,
+          lastObservedRemoteStateAt: row.lastObservedRemoteStateAt ?? now,
+          createdAt: row.createdAt ?? now,
+          updatedAt: row.updatedAt ?? now,
+        })),
+      );
 
       const operations = (await tx.table('coco_cashu_melt_operations').toArray()) as Array<{
         mintUrl?: string;
