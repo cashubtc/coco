@@ -36,13 +36,13 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
         matches.map((quote) => quote.method),
       );
     }
-    return matches[0] ? { ...matches[0] } : null;
+    return matches[0] ? cloneMemoryValue(matches[0]) : null;
   }
 
   async getMintQuote(mintUrl: string, method: string, quoteId: string): Promise<MintQuote | null> {
     const key = this.makeKey(mintUrl, method, quoteId);
     const quote = this.quotes.get(key);
-    return quote ? { ...quote } : null;
+    return quote ? cloneMemoryValue(quote) : null;
   }
 
   async upsertMintQuote(quote: MintQuote): Promise<void> {
@@ -69,13 +69,16 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
           state: deriveBolt11MintQuoteState(quote.amountPaid, quote.amountIssued),
         }
       : quote;
-    this.quotes.set(key, {
-      ...canonicalQuote,
-      mintUrl: normalizedMintUrl,
-      quote: quote.quoteId,
-      createdAt: existing?.createdAt ?? quote.createdAt,
-      updatedAt: now,
-    });
+    this.quotes.set(
+      key,
+      cloneMemoryValue({
+        ...canonicalQuote,
+        mintUrl: normalizedMintUrl,
+        quote: quote.quoteId,
+        createdAt: existing?.createdAt ?? quote.createdAt,
+        updatedAt: now,
+      }),
+    );
   }
 
   async setMintQuoteState(
@@ -96,7 +99,7 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
     const result: MintQuote[] = [];
     for (const q of this.quotes.values()) {
       if (method && q.method !== method) continue;
-      if (isMintQuotePending(q)) result.push({ ...q });
+      if (isMintQuotePending(q)) result.push(cloneMemoryValue(q));
     }
     return result;
   }

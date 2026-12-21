@@ -1,4 +1,4 @@
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, type SerializedBlindedSignature } from '@cashu/cashu-ts';
 import { initializeCoco } from '@cashu/coco-core';
 import {
   type Mint,
@@ -1310,6 +1310,34 @@ export async function runMintQuoteRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('MintQuoteRepository contract', () => {
+    // A repository write is the only way to change stored state (#473).
+    it('detaches stored quotes from caller inputs and read results', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const quote = createDummyMintQuote({ quoteData: { amount: Amount.from(3) } });
+        await repositories.mintQuoteRepository.upsertMintQuote(quote);
+
+        quote.quoteData.amount = Amount.from(99);
+        const read = await repositories.mintQuoteRepository.getMintQuote(
+          quote.mintUrl,
+          quote.method,
+          quote.quoteId,
+        );
+        if (read?.method !== 'bolt11') throw new Error('Expected BOLT11 quote');
+        read.quoteData.amount = Amount.from(98);
+
+        const stored = await repositories.mintQuoteRepository.getMintQuote(
+          quote.mintUrl,
+          quote.method,
+          quote.quoteId,
+        );
+        if (stored?.method !== 'bolt11') throw new Error('Expected BOLT11 quote');
+        expect(stored.quoteData.amount.equals(Amount.from(3))).toBe(true);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('applies legacy BOLT11 state updates monotonically', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {
@@ -1944,6 +1972,39 @@ export async function runMeltQuoteRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('MeltQuoteRepository contract', () => {
+    // A repository write is the only way to change stored state (#473).
+    it('detaches stored quotes from caller inputs and read results', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const signature: SerializedBlindedSignature = {
+          id: 'keyset-id',
+          amount: Amount.from(1),
+          C_: 'c_',
+        };
+        const change = [signature];
+        const quote = createDummyMeltQuote({ change });
+        const returned = await repositories.meltQuoteRepository.upsertMeltQuote(quote);
+
+        change.push(signature);
+        returned.change?.push(signature);
+        const read = await repositories.meltQuoteRepository.getMeltQuote(
+          quote.mintUrl,
+          quote.method,
+          quote.quoteId,
+        );
+        read?.change?.push(signature);
+
+        const stored = await repositories.meltQuoteRepository.getMeltQuote(
+          quote.mintUrl,
+          quote.method,
+          quote.quoteId,
+        );
+        expect(stored?.change).toHaveLength(1);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('persists canonical melt quotes by full quote identity', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

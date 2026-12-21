@@ -29,12 +29,12 @@ export class MemoryMeltQuoteRepository implements MeltQuoteRepository {
         matches.map((quote) => quote.method),
       );
     }
-    return matches[0] ? { ...matches[0] } : null;
+    return matches[0] ? cloneMemoryValue(matches[0]) : null;
   }
 
   async getMeltQuote(mintUrl: string, method: string, quoteId: string): Promise<MeltQuote | null> {
     const quote = this.quotes.get(this.makeKey(mintUrl, method, quoteId));
-    return quote ? { ...quote } : null;
+    return quote ? cloneMemoryValue(quote) : null;
   }
 
   async upsertMeltQuote(quote: MeltQuote): Promise<MeltQuote> {
@@ -54,22 +54,22 @@ export class MemoryMeltQuoteRepository implements MeltQuoteRepository {
       );
     }
     const existing = await this.getMeltQuote(normalizedMintUrl, quote.method, quote.quoteId);
-    const persisted = {
+    const persisted = cloneMemoryValue({
       ...quote,
       mintUrl: normalizedMintUrl,
       quote: quote.quoteId,
       createdAt: existing?.createdAt ?? quote.createdAt,
       updatedAt: now,
-    };
+    });
     this.quotes.set(this.makeKey(normalizedMintUrl, quote.method, quote.quoteId), persisted);
-    return { ...persisted };
+    return cloneMemoryValue(persisted);
   }
 
   async getPendingMeltQuotes(method?: string): Promise<MeltQuote[]> {
     const result: MeltQuote[] = [];
     for (const quote of this.quotes.values()) {
       if (method && quote.method !== method) continue;
-      if (quote.state !== 'PAID') result.push({ ...quote });
+      if (quote.state !== 'PAID') result.push(cloneMemoryValue(quote));
     }
     return result;
   }
