@@ -190,7 +190,7 @@ run_mint_container() {
         MINT_CONFIG_FILES+=("$config_file")
 
         local price_host_args=()
-        if [[ "$custom_unit" == usd && ( "$package_name" == core || "$package_name" == core-b ) ]]; then
+        if [[ "$custom_unit" == usd ]]; then
             # Refuse CDK's price lookup locally so the fake wallet uses its built-in USD rate.
             price_host_args+=(--add-host=mempool.space:127.0.0.1)
         fi
