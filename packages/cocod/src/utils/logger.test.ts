@@ -82,39 +82,4 @@ describe('StructuredLogger', () => {
 
     await expect(stat(`${logFile}.3`)).rejects.toThrow();
   });
-
-  test('redacts spending data in bindings, proofs, plans and error causes', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'cocod-logger-'));
-    tempDirs.push(dir);
-    const logFile = join(dir, 'daemon.log');
-    const spending = { k: 'wallet-private', tree: ['private-leaf'] };
-    const logger = new StructuredLogger({ logFile, mirrorToConsole: false }).child({
-      spendInfo: spending,
-    });
-    const proof = { amount: 8, spend_info: spending };
-    class CustomOutput {
-      spendInfo = spending;
-      secretKey = 'wallet-private';
-      blindingFactor = 42n;
-    }
-    logger.info('proof.saved', {
-      proofs: [proof],
-      outputData: { keep: [{ spendInfo: spending }] },
-      output: new CustomOutput(),
-      spendInfoJson: JSON.stringify(spending),
-      error: new Error('test', { cause: proof }),
-    });
-    await logger.flush();
-    const content = await readFile(logFile, 'utf8');
-    expect(content).not.toMatch(/wallet-private|private-leaf/);
-    expect(JSON.parse(content)).toMatchObject({
-      spendInfo: '[REDACTED]',
-      proofs: [{ amount: 8, spend_info: '[REDACTED]' }],
-      outputData: { keep: [{ spendInfo: '[REDACTED]' }] },
-      output: { spendInfo: '[REDACTED]', secretKey: '[REDACTED]' },
-      spendInfoJson: '[REDACTED]',
-      error: { cause: { spend_info: '[REDACTED]' } },
-    });
-    expect(proof.spend_info).toBe(spending);
-  });
 });

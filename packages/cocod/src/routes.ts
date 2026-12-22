@@ -304,9 +304,7 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
         }
 
         const entries = await state.manager.history.getPaginatedHistory(offset, limit);
-        return new Response(stringifyPublicHistory({ output: entries }), {
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        });
+        return Response.json({ output: entries });
       }),
     },
     '/events': {
@@ -318,7 +316,7 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
           start(controller) {
             // Subscribe to history updates
             const unsubscribe = state.manager.on('history:updated', (payload) => {
-              const eventData = stringifyPublicHistory({
+              const eventData = JSON.stringify({
                 type: 'history:updated',
                 timestamp: new Date().toISOString(),
                 data: payload,
@@ -353,15 +351,6 @@ export function createRouteHandlers(runtime: CocodRuntime): Record<string, Route
   };
 
   return routes;
-}
-
-/** Filter only the read-only wire view. Core history and explicit token delivery retain the keys. */
-function stringifyPublicHistory(value: unknown): string {
-  return JSON.stringify(value, (key, field) =>
-    key === 'spend_info' || key === 'spendInfo' || key === 'spendInfoJson' || key === 'secretKey'
-      ? undefined
-      : field,
-  );
 }
 
 /**
