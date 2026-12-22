@@ -4,7 +4,12 @@ import type { HeadersInit } from 'bun';
 
 import { RequestRateLimiter } from '../../infra/RequestRateLimiter.ts';
 import type { Logger } from '../../logging/Logger.ts';
-import { HttpResponseError, NetworkError, MintOperationError } from '../../models/Error.ts';
+import {
+  HttpResponseError,
+  NetworkError,
+  MintOperationError,
+  ProofValidationError,
+} from '../../models/Error.ts';
 
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
@@ -102,9 +107,29 @@ describe('RequestRateLimiter', () => {
     expect(hdrs.get('Content-Type')).toBe('application/json');
   });
 
-  it('logs a pre-serialized string body as it was sent', async () => {
+  it('fails closed before fetch if an object or signed body still contains spending data', async () => {
+    let requests = 0;
     // @ts-ignore
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    globalThis.fetch = async () => {
+      requests++;
+      return Response.json({});
+    };
+    const limiter = new RequestRateLimiter();
+    for (const key of ['spend_info', 'spendInfo', 'spendInfoJson', 'secretKey']) {
+      const inputs = [{ [key]: { k: 'private-input' } }];
+      for (const requestBody of [{ inputs }, JSON.stringify({ inputs })]) {
+        await expect(
+          limiter.request({ endpoint: 'https://mint.test/v1/swap', method: 'POST', requestBody }),
+        ).rejects.toThrow(ProofValidationError);
+      }
+    }
+    expect(requests).toBe(0);
+  });
+
+  it('logs request metadata without raw request and response bodies', async () => {
+    // @ts-ignore
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ spendInfo: { k: 'private-response' } }), { status: 200 });
 
     const logged: Array<{ message: string; meta: unknown[] }> = [];
     const logger: Logger = {
@@ -113,7 +138,7 @@ describe('RequestRateLimiter', () => {
       info: () => {},
       debug: (message, ...meta) => logged.push({ message, meta }),
     };
-    const serialized = '{"unit":"sat","amount":21}';
+    const serialized = '{"inputs":[{"secret":"private-input"}]}';
     const limiter = new RequestRateLimiter({ logger });
 
     await limiter.request({
@@ -126,8 +151,14 @@ describe('RequestRateLimiter', () => {
     expect(entry?.meta[0]).toEqual({
       method: 'POST',
       endpoint: 'https://mint.test/v1/swap',
-      requestBody: serialized,
     });
+    // @ts-ignore
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ spend_info: { k: 'private-error' } }), { status: 400 });
+    await expect(limiter.request({ endpoint: 'https://mint.test/v1/swap' })).rejects.toThrow(
+      HttpResponseError,
+    );
+    expect(JSON.stringify(logged)).not.toMatch(/spend_info|spendInfo|private-/);
   });
 
   it('parses bigint JSON numbers in responses', async () => {

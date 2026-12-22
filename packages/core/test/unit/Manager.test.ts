@@ -1,6 +1,7 @@
 import {
   Amount,
   deriveKeysetId,
+  getEncodedToken,
   OutputData,
   type OutputDataCreator,
   type OutputDataLike,
@@ -8,6 +9,7 @@ import {
 } from '@cashu/cashu-ts';
 import { describe, it, beforeEach, afterEach, expect, mock } from 'bun:test';
 
+import { v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { CocoInitializationError, initializeCoco, type CocoConfig, Manager } from '../../Manager';
 import { PaymentRequestsApi } from '../../api/PaymentRequestsApi';
 import { QuoteApi } from '../../api/QuoteApi';
@@ -772,6 +774,18 @@ describe('initializeCoco', () => {
       });
 
       expect(manager['logger']).toBe(customLogger);
+    });
+
+    it('keeps bearer tokens out of diagnostics when scanned as payment requests', async () => {
+      const log = mock(() => {});
+      const manager = await createManager({
+        ...baseConfig,
+        logger: { debug: log, info: log, warn: log, error: log },
+      });
+      const { bearer } = v3Proofs();
+      const token = getEncodedToken({ mint: bearer.mintUrl, unit: bearer.unit, proofs: [bearer] });
+      await expect(manager.paymentRequests.parse(token)).rejects.toThrow();
+      expect(JSON.stringify(log.mock.calls)).not.toContain(token);
     });
 
     it('should initialize plugins once before returning', async () => {

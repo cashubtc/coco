@@ -3,6 +3,7 @@ import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import { RepositoryTransactionConflictError } from '../../repositories/index.ts';
 import { ProofValidationError } from '../../models/Error.ts';
+import { sameSpendInfo } from '../../proofs/SpendInfo.ts';
 import { getSecretsFromSerializedOutputData } from '../../utils.ts';
 import type {
   MintSwapOperation,
@@ -680,6 +681,7 @@ async function storedDestinationTotal(tx: CoreTransaction, operation: PendingOrL
     if (
       !proof ||
       proof.id !== output.blindedMessage.id ||
+      !sameSpendInfo(proof.spend_info, output.spendInfo) ||
       !proof.amount.equals(Amount.from(output.blindedMessage.amount)) ||
       proof.unit !== operation.unit ||
       (proof.createdByOperationId != null && proof.createdByOperationId !== operation.id)
@@ -745,6 +747,7 @@ async function verifySourceSettlement(
         if (
           !proof ||
           proof.id !== output.blindedMessage.id ||
+          !sameSpendInfo(proof.spend_info, output.spendInfo) ||
           !proof.amount.equals(Amount.from(output.blindedMessage.amount)) ||
           proof.unit !== source.unit ||
           (proof.createdByOperationId != null && proof.createdByOperationId !== source.id) ||
@@ -769,6 +772,7 @@ async function verifySourceSettlement(
     if (
       !proof ||
       proof.id !== signature.id ||
+      !sameSpendInfo(proof.spend_info, source.changeOutputData.keep[index]!.spendInfo) ||
       !proof.amount.equals(Amount.from(signature.amount)) ||
       (proof.createdByOperationId != null && proof.createdByOperationId !== source.id) ||
       proof.unit !== source.unit

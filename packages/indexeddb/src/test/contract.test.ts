@@ -28,13 +28,17 @@ let dbCounter = 0;
 
 async function createRepositories() {
   const dbName = `coco_cashu_contract_${Date.now()}_${dbCounter++}`;
-  const repositories = new IndexedDbRepositories({ name: dbName });
+  let repositories = new IndexedDbRepositories({ name: dbName });
   await repositories.init();
   return {
     repositories,
-    dispose: async () => {
+    reopen: async () => {
       repositories.db.close();
+      repositories = new IndexedDbRepositories({ name: dbName });
+      await repositories.init();
+      return repositories;
     },
+    dispose: async () => repositories.db.delete(),
   };
 }
 

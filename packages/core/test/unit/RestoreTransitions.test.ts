@@ -1,11 +1,13 @@
-import { testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
+import { Amount } from '@cashu/cashu-ts';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
-import { Amount } from '@cashu/cashu-ts';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { v3Id, v3Proofs, verifiesV3Swap } from '../../../adapter-tests/src/fixtures/v3.ts';
+import { testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
+import { ProofValidationError } from '../../models/Error.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { applyRestoreResult } from '../../operations/restore/RestoreTransitions.ts';
@@ -34,6 +36,187 @@ describe.each(['memory', 'sqlite'] as const)('Restore transactions (%s)', (adapt
     await repositories.init();
   });
   afterEach(() => database?.close());
+  describe('v3 spending authority', () => {
+    const { bearer, receiver } = v3Proofs();
+    const { spend_info: info, ...stripped } = bearer;
+    const different = { ...bearer, spend_info: { ...info, K: bearer.secret } };
+
+    function restore(proofs: CoreProof[], nextCounter = 50) {
+      return new RepositoryCoreTransactionRunner(repositories).run((tx) =>
+        tx.perform(applyRestoreResult, { mintUrl, keysetId: v3Id, proofs, nextCounter }),
+      );
+    }
+
+    it('inserts, rechecks and promotes a verified pending proof without reusing any position', async () => {
+      const pending = { ...bearer, state: 'pending' as const };
+      expect((await restore([pending])).inserted).toEqual([pending]);
+      expect((await restore([pending])).updated).toEqual([]);
+      expect((await restore([bearer], 1)).updated).toEqual([bearer]);
+      expect((await restore([bearer], 2)).inserted).toEqual([]);
+      const [available] = await repositories.proofRepository.getAvailableProofs(mintUrl);
+      expect(await verifiesV3Swap(available!)).toBe(true);
+      expect((await repositories.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(50);
+    });
+
+    it('imports verified ready proofs and matches identical spending fields in any key order', async () => {
+      expect((await restore([different])).inserted).toEqual([different]);
+      const reordered = { ...bearer, spend_info: { K: bearer.secret, ...info } };
+      expect(await restore([reordered])).toEqual({ inserted: [], updated: [], counter: undefined });
+      expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+        different,
+      );
+    });
+
+    for (const state of ['ready', 'pending'] as const) {
+      for (const [label, stored, incoming] of [
+        ['stored missing', stripped, bearer],
+        ['incoming missing', bearer, stripped],
+        ['different disclosures', different, bearer],
+      ] as const) {
+        it(`rejects ${state} proof conflicts (${label}) without repairing or advancing`, async () => {
+          const original = { ...stored, state };
+          await repositories.proofRepository.saveProofs(mintUrl, [original]);
+          await repositories.counterRepository.setCounter(mintUrl, v3Id, 20);
+          await expect(restore([incoming])).rejects.toThrow(ProofValidationError);
+          expect(
+            await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret),
+          ).toEqual(original);
+          expect((await repositories.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(
+            20,
+          );
+        });
+      }
+    }
+
+    it('neither inserts nor promotes a ready proof when both sides lack authority', async () => {
+      await expect(restore([stripped])).rejects.toThrow(ProofValidationError);
+      expect(
+        await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret),
+      ).toBeNull();
+      const pending = { ...stripped, state: 'pending' as const };
+      await repositories.proofRepository.saveProofs(mintUrl, [pending]);
+      await expect(restore([stripped])).rejects.toThrow(ProofValidationError);
+      expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+        pending,
+      );
+      expect(await repositories.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
+    });
+
+    it('does not accept an invalid disclosure just because it matches the stored row', async () => {
+      for (const spend_info of [
+        { k: '0'.repeat(64) },
+        { k: 'f'.repeat(64) },
+        { k: '1'.repeat(64) },
+        { ...info, K: receiver.secret },
+        { ...info, E: receiver.spend_info.E },
+        { ...info, tree: [] },
+        { ...info, u: '0'.repeat(64) },
+      ]) {
+        const candidate = { ...bearer, spend_info };
+        const pending = { ...candidate, state: 'pending' as const };
+        await repositories.proofRepository.saveProofs(mintUrl, [pending]);
+        await expect(restore([candidate])).rejects.toThrow(ProofValidationError);
+        expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+          pending,
+        );
+        await repositories.proofRepository.deleteProofs(mintUrl, [bearer.secret]);
+      }
+    });
+
+    it('rejects invalid keys and unverified spending conditions before changing a pending proof', async () => {
+      const pending = { ...bearer, state: 'pending' as const };
+      await repositories.proofRepository.saveProofs(mintUrl, [pending]);
+      for (const spend_info of [
+        {},
+        { k: 'invalid' },
+        { k: '0'.repeat(64) },
+        { k: info.k },
+        { ...info, E: receiver.spend_info.E },
+        receiver.spend_info,
+      ]) {
+        // This is a different secret, so even the valid bearer scalar above must fail here.
+        await expect(restore([bearer, { ...receiver, spend_info }])).rejects.toThrow(
+          ProofValidationError,
+        );
+        expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+          pending,
+        );
+        expect(
+          await repositories.proofRepository.getProofBySecret(mintUrl, receiver.secret),
+        ).toBeNull();
+      }
+      await expect(restore([{ ...receiver, state: 'pending', spend_info: info }])).rejects.toThrow(
+        ProofValidationError,
+      );
+      expect(await repositories.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
+    });
+
+    it.each([{ usedByOperationId: 'send' }, { createdByOperationId: 'mint' }])(
+      'retains a pending proof held by %o, even when a fresh scan reports it unspent',
+      async (ownership) => {
+        const original = { ...bearer, state: 'pending' as const, ...ownership };
+        await repositories.proofRepository.saveProofs(mintUrl, [original]);
+        expect((await restore([bearer])).updated).toEqual([]);
+        await expect(restore([different])).rejects.toThrow(ProofValidationError);
+        expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+          original,
+        );
+      },
+    );
+
+    it.each(['saveCreated', 'reconcileIssued'] as const)(
+      '%s refuses a different or stripped authority without resetting ownership',
+      async (action) => {
+        const runner = new RepositoryCoreTransactionRunner(repositories);
+        const original = { ...bearer, createdByOperationId: 'mint', usedByOperationId: 'send' };
+        const write = (...candidates: CoreProof[]) => {
+          const proofs = candidates.map((proof) => ({ ...proof, createdByOperationId: 'mint' }));
+          return runner.run(async (tx) => {
+            if (action === 'saveCreated') await tx.proofs.saveCreated(mintUrl, proofs);
+            else
+              await tx.proofs.reconcileIssued({
+                mintUrl,
+                unit: 'sat',
+                operationId: 'mint',
+                proofs,
+              });
+          });
+        };
+        await expect(write(stripped)).rejects.toThrow(ProofValidationError);
+        await repositories.proofRepository.saveProofs(mintUrl, [original]);
+        await write(bearer);
+        await expect(write(stripped)).rejects.toThrow(ProofValidationError);
+        await expect(write(different)).rejects.toThrow(ProofValidationError);
+        await expect(write(bearer, different)).rejects.toThrow(ProofValidationError);
+        expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+          original,
+        );
+      },
+    );
+
+    it('refuses to release or settle into ready value without a verified spending key', async () => {
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      const owned = { ...stripped, state: 'inflight' as const, usedByOperationId: 'send' };
+      await repositories.proofRepository.saveProofs(mintUrl, [owned]);
+      const input = { mintUrl, unit: 'sat', operationId: 'send', secrets: [owned.secret] };
+      await expect(runner.run((tx) => tx.proofs.releaseUnsubmitted(input))).rejects.toThrow(
+        ProofValidationError,
+      );
+      await expect(
+        runner.run((tx) =>
+          tx.proofs.settleSpend({
+            ...input,
+            state: 'inflight',
+            outputs: [receiver],
+          }),
+        ),
+      ).rejects.toThrow(ProofValidationError);
+      expect(await repositories.proofRepository.getProofBySecret(mintUrl, owned.secret)).toEqual(
+        owned,
+      );
+    });
+  });
+
   it('adds discovered proofs without rewinding the durable high-water mark', async () => {
     await repositories.counterRepository.setCounter(mintUrl, keysetId, 30);
     const runner = new RepositoryCoreTransactionRunner(repositories);

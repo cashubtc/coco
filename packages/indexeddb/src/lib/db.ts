@@ -152,6 +152,7 @@ export interface ProofRow {
   C: string;
   dleqJson?: string | null;
   witness?: string | null;
+  spendInfoJson?: string | null;
   state: 'inflight' | 'pending' | 'ready' | 'spent';
   createdAt: number;
   usedByOperationId?: string | null;

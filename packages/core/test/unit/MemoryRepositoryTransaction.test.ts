@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { Amount } from '@cashu/cashu-ts';
 import {
   runKeysetRepositoryContract,
+  runProofRepositoryContract,
   runRepositoryTransactionContract,
 } from '@cashu/coco-adapter-tests';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
@@ -33,6 +34,7 @@ runRepositoryTransactionContract(
   { describe, it, expect },
 );
 
+runProofRepositoryContract({ createRepositories }, { describe, it, expect });
 runKeysetRepositoryContract({ createRepositories }, { describe, it, expect });
 
 describe('MemoryRepositories transaction byte isolation', () => {

@@ -28,11 +28,37 @@ Normal setup and use of the supplied adapters retain semantic versioning guarant
 or upgrading a custom adapter, read the
 [repository compatibility policy](https://github.com/cashubtc/coco/blob/master/packages/core/README.md#repository-compatibility).
 
+### Preserving spending authority
+
+For a Cashu v3 proof (keyset prefix `02`), `secret` is a public point. The Wallet also needs
+`CoreProof.spend_info` to spend a bearer proof. Store the complete optional object in
+`ProofRepository.saveProofs` and return it on every read. Preserve all fields, including any
+disclosed tree, across reservations, state changes, backups and recovery. No repository method
+was added. Proofs from `00` and `01` keysets keep their original secrets and omit this field.
+
+The supplied SQLite adapters add nullable `spendInfoJson TEXT` in migration
+`047_proof_spend_info`. IndexedDB version 37 adds the same optional field without indexing it.
+Legacy rows need no backfill. Custom adapters can use an equivalent nullable JSON value.
+Keep this data in the same transaction as the proof and its ownership. Restore rejects
+conflicting spending information, including a stored proof missing the recovered key.
+
+Preserve `SerializedOutput.spendInfo` in every saved output plan, including Send reclaim and Melt
+change and swap plans. Keep the hexadecimal `blindingFactor` and accept older plans without
+`spendInfo`. Test a close and reopen using `runProofRepositoryContract` from
+`@cashu/coco-adapter-tests`. These storage changes leave v3 keyset admission disabled.
+Once a store contains v3 value, downgrading to a writer that discards these fields can
+make proofs unspendable.
+
 ## Security
 
 Coco's built-in storage adapters do not encrypt wallet data at rest. Stored data can include
-bearer proofs, proof secrets, P2PK private keys, and NUT-20 mint-quote private keys. Treat the
-underlying database and any associated journals, write-ahead logs, and backups as sensitive.
+bearer proofs, proof secrets, spending keys in proofs and output plans, P2PK private keys, and
+NUT-20 mint-quote private keys. Treat the underlying database and any associated journals,
+write-ahead logs, and backups as sensitive.
+
+In-process events, operation snapshots, history entries and plugin access can expose the same
+proofs and plans. Keep spending material out of diagnostics and external status views. Share
+bearer keys only with the intended payment recipient.
 
 The embedding application is responsible for storage protection. Applications that require
 encryption at rest should use an encrypted database, encrypted filesystem or platform storage, or

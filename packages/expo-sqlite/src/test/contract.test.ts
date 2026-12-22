@@ -20,6 +20,7 @@ import {
   runBatchMintHistoryContract,
 } from '@cashu/coco-adapter-tests';
 import { runSqlDatabaseContract } from '@cashu/coco-sql-storage/test';
+import { createSqliteStore } from '../../../adapter-tests/src/internal/sqliteStore.ts';
 import { SqliteRepositories as Repositories } from '../index.ts';
 import type { SqliteRepositoriesOptions } from '../index.ts';
 import { ExpoSqliteDb } from '../db.ts';
@@ -30,8 +31,8 @@ import {
   NativeExpoSqliteDatabaseShim,
 } from './databaseShim.ts';
 
-async function createRepositories() {
-  const rawDatabase = new BunExpoSqliteDatabaseShim();
+async function createRepositories(filename = ':memory:') {
+  const rawDatabase = new BunExpoSqliteDatabaseShim(filename);
   const repositories = new Repositories({
     database: rawDatabase as unknown as SqliteRepositoriesOptions['database'],
   });
@@ -129,7 +130,10 @@ runMintSwapPersistenceContract(
 
 runAuthSessionRepositoryContract({ createRepositories }, { describe, it, expect });
 
-runProofRepositoryContract({ createRepositories }, { describe, it, expect });
+runProofRepositoryContract(
+  { createRepositories: () => createSqliteStore(createRepositories) },
+  { describe, it, expect },
+);
 runKeysetRepositoryContract(
   { createRepositories, createSharedRepositories },
   { describe, it, expect },

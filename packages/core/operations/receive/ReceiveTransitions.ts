@@ -6,6 +6,7 @@ import {
   ReceiveOperationConflictError,
 } from '@core/models/Error.ts';
 import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
+import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type {
   ReceiveOperation,
   PreparedOrLaterOperation,
@@ -285,7 +286,7 @@ function assertRequest(operation: PreparedOrLaterOperation) {
     )
   )
     throw new ProofValidationError('Invalid persisted Receive request');
-  return new Map(outputs.map((output, i) => [keepSecrets[i]!, output.blindedMessage]));
+  return new Map(outputs.map((output, i) => [keepSecrets[i]!, output]));
 }
 
 function assertProof(
@@ -296,8 +297,9 @@ function assertProof(
   const output = plan.get(proof.secret);
   if (
     !output ||
-    output.id !== proof.id ||
-    !Amount.from(output.amount).equals(proof.amount) ||
+    output.blindedMessage.id !== proof.id ||
+    !sameSpendInfo(proof.spend_info, output.spendInfo) ||
+    !Amount.from(output.blindedMessage.amount).equals(proof.amount) ||
     !proof.C ||
     proof.mintUrl !== operation.mintUrl ||
     normalizeUnit(proof.unit) !== normalizeUnit(operation.unit)

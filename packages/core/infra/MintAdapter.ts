@@ -260,8 +260,7 @@ export class MintAdapter {
     quoteId: string,
   ): Promise<MeltQuoteBolt11Response> {
     const cashuMint = this.getCashuMint(mintUrl);
-    const blindedMessages = changeOutputs.map((output) => output.blindedMessage);
-    return cashuMint.meltBolt11({ quote: quoteId, inputs: proofsToSend, outputs: blindedMessages });
+    return cashuMint.meltBolt11(meltPayload(quoteId, proofsToSend, changeOutputs));
   }
 
   async customMeltBolt12(
@@ -271,8 +270,7 @@ export class MintAdapter {
     quoteId: string,
   ): Promise<MeltQuoteBolt12Response> {
     const cashuMint = this.getCashuMint(mintUrl);
-    const blindedMessages = changeOutputs.map((output) => output.blindedMessage);
-    return cashuMint.meltBolt12({ quote: quoteId, inputs: proofsToSend, outputs: blindedMessages });
+    return cashuMint.meltBolt12(meltPayload(quoteId, proofsToSend, changeOutputs));
   }
 
   async customMeltOnchain(
@@ -283,13 +281,25 @@ export class MintAdapter {
     feeIndex: number,
   ): Promise<MeltQuoteOnchainResponse> {
     const cashuMint = this.getCashuMint(mintUrl);
-    const blindedMessages = changeOutputs.map((output) => output.blindedMessage);
     return cashuMint.meltOnchain({
-      quote: quoteId,
-      inputs: proofsToSend,
-      outputs: blindedMessages,
+      ...meltPayload(quoteId, proofsToSend, changeOutputs),
       fee_index: feeIndex,
       prefer_async: true,
     });
   }
+}
+
+/** Custom Melts bypass Wallet input preparation. Only send the protocol fields to the Mint. */
+function meltPayload(quote: string, proofs: Proof[], change: OutputDataLike[]) {
+  return {
+    quote,
+    inputs: proofs.map(({ id, amount, secret, C, witness }) => ({
+      id,
+      amount,
+      secret,
+      C,
+      ...(witness !== undefined && { witness }),
+    })),
+    outputs: change.map(({ blindedMessage: { id, amount, B_ } }) => ({ id, amount, B_ })),
+  };
 }

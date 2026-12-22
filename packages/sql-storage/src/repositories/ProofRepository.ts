@@ -20,6 +20,7 @@ interface ProofRow {
   C: string;
   dleqJson: string | null;
   witnessJson: string | null;
+  spendInfoJson: string | null;
   state: ProofState;
   usedByOperationId: string | null;
   createdByOperationId: string | null;
@@ -28,7 +29,7 @@ interface ProofRow {
 const MAX_PROOF_SECRET_LOOKUP_BATCH_SIZE = 900;
 
 const PROOF_COLUMNS =
-  'mintUrl, id, unit, amount, secret, C, dleqJson, witnessJson, state, usedByOperationId, createdByOperationId';
+  'mintUrl, id, unit, amount, secret, C, dleqJson, witnessJson, spendInfoJson, state, usedByOperationId, createdByOperationId';
 
 function normalizeProofUnit(proof: CoreProof): string {
   return normalizeUnit((proof as { unit?: string }).unit);
@@ -60,6 +61,7 @@ function rowToProof(r: ProofRow): CoreProof {
     C: r.C,
     ...(r.dleqJson ? { dleq: JSON.parse(r.dleqJson) } : {}),
     ...(r.witnessJson ? { witness: JSON.parse(r.witnessJson) } : {}),
+    ...(r.spendInfoJson != null ? { spend_info: JSON.parse(r.spendInfoJson) } : {}),
   };
   return {
     ...base,
@@ -94,8 +96,8 @@ export class SqliteProofRepository implements ProofRepository {
           throw new Error(`Proof with secret already exists: ${p.secret}`);
         }
       }
-      const insertSql =
-        'INSERT INTO coco_cashu_proofs (mintUrl, id, unit, amount, secret, C, dleqJson, witnessJson, state, createdAt, usedByOperationId, createdByOperationId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+      const insertSql = `INSERT INTO coco_cashu_proofs (${PROOF_COLUMNS}, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
       for (const p of normalizedProofs) {
         const dleqJson = p.dleq ? JSON.stringify(p.dleq) : null;
         const witnessJson = p.witness ? JSON.stringify(p.witness) : null;
@@ -108,10 +110,11 @@ export class SqliteProofRepository implements ProofRepository {
           p.C,
           dleqJson,
           witnessJson,
+          p.spend_info ? JSON.stringify(p.spend_info) : null,
           p.state,
-          now,
           p.usedByOperationId ?? null,
           p.createdByOperationId ?? null,
+          now,
         ]);
       }
     });

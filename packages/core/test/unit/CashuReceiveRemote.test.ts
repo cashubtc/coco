@@ -135,6 +135,19 @@ function environment() {
 }
 
 describe('Cashu Receive protocol', () => {
+  it('sends only the witness and public input fields through the cashu-ts Swap transport', async () => {
+    const env = environment();
+    const proof = env.request.inputProofs[0]!;
+    proof.spend_info = { k: 'wallet-only-input-key' };
+    const session = env.remote.open(metadata, 'sat');
+    await session.receive(env.request);
+    const [call] = env.calls;
+    expect(call?.endpoint).toEndWith('/swap');
+    expect((call?.body?.inputs as Proof[])[0]?.witness).toBe(proof.witness);
+    expect(JSON.stringify(call?.body)).not.toMatch(/spend_info|spendInfo|wallet-only-input-key/);
+    expect(proof.spend_info.k).toBe('wallet-only-input-key');
+  });
+
   it('submits identical input order, witnesses, and outputs on replay and unblinds with the saved keyset', async () => {
     const env = environment();
     // Rotation does not change which keys unblind the committed plan.

@@ -11,7 +11,8 @@
     "directory": "packages/adapter-tests"
   },
   "devDependencies": {
-    "@cashu/coco-core": "2.0.1"
+    "@cashu/coco-core": "2.0.1",
+    "@types/node": "^25.0.9"
   },
   "files": [
     "dist",

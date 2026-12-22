@@ -1,6 +1,8 @@
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, OutputData } from '@cashu/cashu-ts';
 import { initializeCoco } from '@cashu/coco-core';
 import {
+  deserializeOutput,
+  serializeOutput,
   type Mint,
   type Keyset,
   type CoreProof,
@@ -16,6 +18,7 @@ import {
   type PaymentRequestReceiveOperation,
   type ReceiveOperation,
   type SendOperation,
+  type SerializedOutputData,
   type AuthSession,
   type KeypairPurpose,
   type Keypair,
@@ -24,6 +27,16 @@ import {
   QuoteIdentityConflictError,
   RepositoryTransactionConflictError,
 } from '@cashu/coco-core/adapter';
+import { createBatchMintFixtures } from './batchMint.ts';
+import {
+  v3Blinder,
+  v3Id,
+  v3Keys,
+  v3Proofs,
+  v3Seed,
+  v3Signature,
+  verifiesV3Swap,
+} from './fixtures/v3.ts';
 import {
   allocateLockedQuoteKey,
   lockedQuoteMintUrl,
@@ -33,6 +46,8 @@ import {
 /** Creates one initialized, isolated repository root for a contract test. */
 export type TransactionFactory<TRepositories extends Repositories = Repositories> = () => Promise<{
   repositories: TRepositories;
+  /** Persistent adapters can close the current connection and reopen the same Wallet store. */
+  reopen?(): Promise<TRepositories>;
   dispose(): Promise<void>;
 }>;
 
@@ -2928,6 +2943,213 @@ export async function runProofRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('ProofRepository contract', () => {
+    for (const persistProof of [false, true]) {
+      it(`signs the NUT-00 v3 Swap after reloading the output plan${persistProof ? ' and then the proof' : ''}`, async () => {
+        const { repositories, reopen, dispose } = await options.createRepositories();
+        try {
+          const output = OutputData.createSingleDeterministicData(8, v3Seed, 0, v3Id);
+          const signature = v3Signature(output.blindedMessage.B_);
+          const operation = createDummyMintOperation({
+            amount: Amount.from(8),
+            outputData: { keep: [serializeOutput(output)], send: [] },
+          });
+          await repositories.mintOperationRepository.create(operation);
+          const resumed = reopen ? await reopen() : repositories;
+          const saved = await resumed.mintOperationRepository.getById(operation.id);
+          if (saved?.state !== 'pending') throw new Error('Missing pending Mint Operation');
+          const planned = saved.outputData.keep[0]!;
+          expect(planned.blindingFactor).toBe(v3Blinder);
+          const proof = deserializeOutput(planned).toProof(signature, v3Keys);
+          const { bearer } = v3Proofs();
+          expect(proof.secret).toBe(bearer.secret);
+          expect(proof.C).toBe(bearer.C);
+          if (!persistProof) {
+            expect(await verifiesV3Swap(proof)).toBe(true);
+            return;
+          }
+          await resumed.proofRepository.saveProofs(operation.mintUrl, [
+            { ...proof, mintUrl: operation.mintUrl, unit: operation.unit, state: 'ready' },
+          ]);
+          const restarted = reopen ? await reopen() : resumed;
+          const reloaded = await restarted.proofRepository.getProofBySecret(
+            operation.mintUrl,
+            proof.secret,
+          );
+          expect(reloaded?.spend_info?.k).toBe(bearer.spend_info.k);
+          expect(await verifiesV3Swap(reloaded!)).toBe(true);
+        } finally {
+          await dispose();
+        }
+      });
+    }
+
+    it('preserves independent v3 spending keys in Batch Mint, Send, reclaim, Melt and Receive plans', async () => {
+      const { repositories, reopen, dispose } = await options.createRepositories();
+      try {
+        const { bearer } = v3Proofs();
+        const { mintUrl, amount, unit } = bearer;
+        const output = (counter: number, value = 8) =>
+          serializeOutput(OutputData.createSingleDeterministicData(value, v3Seed, counter, v3Id));
+        const send = {
+          ...createDummyPreparedSendOperation({
+            amount,
+            needsSwap: true,
+            inputAmount: Amount.from(16),
+          }),
+          state: 'rolling_back' as const,
+          outputData: { send: [output(0)], keep: [output(1)] },
+          token: { mint: mintUrl, unit, proofs: [bearer] },
+          reclaimData: {
+            inputProofSecrets: [bearer.secret],
+            outputData: { keep: [output(2)], send: [] },
+          },
+        };
+        const melt = {
+          ...createDummyMeltOperation(),
+          state: 'executing' as const,
+          quoteId: 'melt-quote-id',
+          needsSwap: true,
+          amount: Amount.from(7),
+          fee_reserve: Amount.from(1),
+          swap_fee: Amount.zero(),
+          inputAmount: Amount.from(16),
+          inputProofSecrets: ['melt-input'],
+          changeOutputData: { keep: [output(3, 0)], send: [] },
+          swapOutputData: { keep: [output(4)], send: [output(5)] },
+        };
+        const receive = {
+          ...createDummyReceiveOperation(),
+          state: 'executing' as const,
+          amount,
+          fee: Amount.zero(),
+          inputProofs: [v3Proofs().receiver],
+          outputData: { keep: [output(6)], send: [] },
+        };
+        const batch = {
+          ...createBatchMintFixtures().executing,
+          outputData: { keep: [output(7, 16), output(8), output(9, 4)], send: [] },
+        };
+
+        await repositories.sendOperationRepository.create(send);
+        await repositories.meltOperationRepository.create(melt);
+        await repositories.receiveOperationRepository.create(receive);
+        await repositories.batchMint.operationRepository.create(batch);
+        const resumed = reopen ? await reopen() : repositories;
+        const sent = await resumed.sendOperationRepository.getById(send.id);
+        const melted = await resumed.meltOperationRepository.getById(melt.id);
+        const received = await resumed.receiveOperationRepository.getById(receive.id);
+        const batched = await resumed.batchMint.operationRepository.getById(batch.id);
+        if (
+          sent?.state !== send.state ||
+          melted?.state !== melt.state ||
+          received?.state !== receive.state ||
+          batched?.state !== batch.state
+        ) {
+          throw new Error('Missing saved operation after restart');
+        }
+        expect(sent.token?.proofs[0]?.spend_info?.k).toBe(bearer.spend_info.k);
+        expect(received.inputProofs[0]?.spend_info?.E).toBe(v3Proofs().receiver.spend_info.E);
+        const history = await resumed.historyRepository.getHistoryEntryById(`send:${sent.id}`);
+        if (history?.type !== 'send') throw new Error('Missing Send history entry');
+        expect(history.token?.proofs[0]?.spend_info?.k).toBe(bearer.spend_info.k);
+        function expectKeys(
+          actual: SerializedOutputData | undefined,
+          expected: SerializedOutputData,
+        ) {
+          for (const kind of ['keep', 'send'] as const) {
+            expect(actual?.[kind]).toHaveLength(expected[kind].length);
+            expected[kind].forEach((planned, index) => {
+              const saved = actual?.[kind][index];
+              expect(saved?.secret).toBe(planned.secret);
+              expect(saved?.spendInfo?.k).toBeDefined();
+              expect(saved?.spendInfo?.k).toBe(planned.spendInfo?.k);
+            });
+          }
+        }
+        expectKeys(sent.outputData, send.outputData);
+        expectKeys(sent.reclaimData?.outputData, send.reclaimData.outputData);
+        expectKeys(melted.changeOutputData, melt.changeOutputData);
+        expectKeys(melted.swapOutputData, melt.swapOutputData);
+        expectKeys(received.outputData, receive.outputData);
+        expectKeys(batched.outputData, batch.outputData);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('signs the NUT-00 v3 Swap from a stored bearer proof without its original output plan', async () => {
+      const { repositories, reopen, dispose } = await options.createRepositories();
+      try {
+        const { bearer } = v3Proofs();
+        await repositories.proofRepository.saveProofs(bearer.mintUrl, [bearer]);
+        const resumed = reopen ? await reopen() : repositories;
+        const [proof] = await resumed.proofRepository.getAvailableProofs(bearer.mintUrl);
+        expect(await verifiesV3Swap(proof!)).toBe(true);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('retains the four distinct NUT-00 v3 proofs and isolates nested spending data', async () => {
+      const { repositories, reopen, dispose } = await options.createRepositories();
+      try {
+        const { bearer, receiver, receiverTree, script } = v3Proofs();
+        const proofs = [bearer, receiver, receiverTree, script];
+        const material = (proof: CoreProof) =>
+          JSON.stringify([
+            proof.id,
+            proof.amount,
+            proof.secret,
+            proof.C,
+            Object.entries(proof.spend_info ?? {}).sort(),
+          ]);
+        const expected = proofs.map(material).sort();
+        await repositories.proofRepository.saveProofs(bearer.mintUrl, proofs);
+        script.spend_info.tree[0] = 'caller mutation';
+        const resumed = reopen ? await reopen() : repositories;
+        const stored = await resumed.proofRepository.getReadyProofs(bearer.mintUrl);
+        expect(stored).toHaveLength(4);
+        expect(JSON.stringify(stored.map(material).sort())).toBe(JSON.stringify(expected));
+        stored.find((p) => p.secret === script.secret)!.spend_info!.tree![0] = 'reader mutation';
+        const reread = await resumed.proofRepository.getProofsByKeysetId(bearer.mintUrl, v3Id);
+        expect(JSON.stringify(reread.map(material).sort())).toBe(JSON.stringify(expected));
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('rolls back v3 spending data and ownership together with proof writes', async () => {
+      const { repositories, reopen, dispose } = await options.createRepositories();
+      try {
+        const { bearer, disclosed } = v3Proofs();
+        const { mintUrl } = bearer;
+        await repositories.proofRepository.saveProofs(mintUrl, [disclosed]);
+        const abort = new Error('abort proof writes');
+        let failure: unknown;
+        try {
+          await repositories.withTransaction(async ({ proofRepository }) => {
+            await proofRepository.reserveProofs(mintUrl, [disclosed.secret], 'owner');
+            await proofRepository.saveProofs(mintUrl, [bearer]);
+            const [reserved] = await proofRepository.getReservedProofs();
+            expect(reserved?.spend_info?.K).toBe(disclosed.spend_info.K);
+            reserved!.spend_info!.tree!.pop();
+            throw abort;
+          });
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure).toBe(abort);
+        const resumed = reopen ? await reopen() : repositories;
+        expect(await resumed.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toBe(null);
+        const [original] = await resumed.proofRepository.getAvailableProofs(mintUrl);
+        expect(original?.spend_info?.K).toBe(disclosed.spend_info.K);
+        expect(original?.spend_info?.tree?.[0]).toBe(disclosed.spend_info.tree[0]);
+        expect(original?.usedByOperationId).toBe(undefined);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('persists pending proofs across units and excludes them from available and inflight proofs', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

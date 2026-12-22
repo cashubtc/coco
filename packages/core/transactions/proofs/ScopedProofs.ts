@@ -8,6 +8,7 @@ import {
   calculateProofFee,
   type ReceiverFeePolicy,
 } from '@core/proofs/ProofSelection.ts';
+import { assertBearerAuthority, sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { KeysetRepository, ProofRepository } from '@core/repositories';
 import type { CoreProof } from '@core/types.ts';
 import { normalizeMintUrl } from '@core/utils.ts';
@@ -53,6 +54,7 @@ export interface MeltSendProofPlan {
   secret: string;
   id: string;
   amount: Amount;
+  spendInfo?: CoreProof['spend_info'];
 }
 
 export interface MeltSendProofsInput extends Omit<OwnedProofsInput, 'ownership'> {
@@ -132,12 +134,16 @@ export class RepositoryScopedProofs implements ScopedProofs {
     const inserted: CoreProof[] = [];
     const updated: CoreProof[] = [];
     for (const incoming of proofs) {
+      if (incoming.state === 'ready' || incoming.spend_info !== undefined) {
+        assertBearerAuthority(incoming);
+      }
       const stored = existing.get(incoming.secret);
       if (stored) {
         if (
           stored.id !== incoming.id ||
           !stored.amount.equals(incoming.amount) ||
           stored.C !== incoming.C ||
+          !sameSpendInfo(stored.spend_info, incoming.spend_info) ||
           stored.unit !== incoming.unit
         ) {
           throw new ProofValidationError('Conflicting proof already exists for restored output');
@@ -149,41 +155,46 @@ export class RepositoryScopedProofs implements ScopedProofs {
           stored.createdByOperationId == null &&
           incoming.state !== 'pending'
         ) {
-          await this.proofs.setProofState(mintUrl, [stored.secret], incoming.state);
           updated.push({ ...stored, state: incoming.state });
         }
       } else if (incoming.state !== 'spent') {
         inserted.push(incoming);
       }
     }
+    for (const proof of updated) {
+      await this.proofs.setProofState(mintUrl, [proof.secret], proof.state);
+    }
     if (inserted.length) await this.proofs.saveProofs(mintUrl, inserted);
     return { inserted, updated };
   }
 
   async saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<void> {
-    const existing = await this.proofs.getProofsBySecrets(
-      mintUrl,
-      proofs.map((proof) => proof.secret),
-    );
+    const unsaved = new Map(proofs.map((proof) => [proof.secret, proof]));
+    if (unsaved.size !== proofs.length) {
+      throw new ProofValidationError('Duplicate created proofs');
+    }
+    for (const proof of proofs) {
+      if (proof.state === 'ready') assertBearerAuthority(proof);
+    }
+    const existing = await this.proofs.getProofsBySecrets(mintUrl, [...unsaved.keys()]);
     for (const stored of existing) {
-      const incoming = proofs.find((proof) => proof.secret === stored.secret)!;
+      const incoming = unsaved.get(stored.secret);
       if (
+        !incoming ||
         stored.id !== incoming.id ||
         !stored.amount.equals(incoming.amount) ||
         stored.C !== incoming.C ||
+        !sameSpendInfo(stored.spend_info, incoming.spend_info) ||
         stored.unit !== incoming.unit ||
         (stored.createdByOperationId != null &&
           stored.createdByOperationId !== incoming.createdByOperationId)
       ) {
         throw new ProofValidationError('Conflicting proof already exists for minted output');
       }
+      // Existing proofs may already be spent or reserved by a later operation. Never reset them.
+      unsaved.delete(stored.secret);
     }
-    // Existing proofs may already be spent or reserved by a later operation. Never reset them.
-    const secrets = new Set(existing.map((proof) => proof.secret));
-    await this.proofs.saveProofs(
-      mintUrl,
-      proofs.filter((proof) => !secrets.has(proof.secret)),
-    );
+    if (unsaved.size) await this.proofs.saveProofs(mintUrl, [...unsaved.values()]);
   }
 
   async selectAndReserve(input: SelectAndReserveProofsInput) {
@@ -279,6 +290,7 @@ export class RepositoryScopedProofs implements ScopedProofs {
       throw new ProofValidationError('Duplicate issued proofs');
     }
     for (const proof of input.proofs) {
+      if (proof.state === 'ready') assertBearerAuthority(proof);
       if (
         proof.mintUrl !== input.mintUrl ||
         normalizeUnit(proof.unit) !== normalizeUnit(input.unit)
@@ -296,6 +308,7 @@ export class RepositoryScopedProofs implements ScopedProofs {
         if (
           stored.id !== proof.id ||
           stored.C !== proof.C ||
+          !sameSpendInfo(stored.spend_info, proof.spend_info) ||
           !Amount.from(stored.amount).equals(proof.amount) ||
           stored.mintUrl !== input.mintUrl ||
           normalizeUnit(stored.unit) !== normalizeUnit(input.unit) ||
@@ -361,6 +374,7 @@ export class RepositoryScopedProofs implements ScopedProofs {
         proof != null &&
         expected != null &&
         proof.id === expected.id &&
+        sameSpendInfo(proof.spend_info, expected.spendInfo) &&
         proof.amount.equals(expected.amount) &&
         proof.mintUrl === input.mintUrl &&
         normalizeUnit(proof.unit) === normalizeUnit(input.unit) &&
@@ -389,7 +403,8 @@ export class RepositoryScopedProofs implements ScopedProofs {
   }
 
   async releaseUnsubmitted(input: Omit<OwnedProofsInput, 'state' | 'ownership'>): Promise<void> {
-    await this.getOwned({ ...input, state: ['ready', 'inflight'] });
+    const proofs = await this.getOwned({ ...input, state: ['ready', 'inflight'] });
+    proofs.forEach(assertBearerAuthority);
     await this.proofs.setProofState(input.mintUrl, input.secrets, 'ready');
     await this.proofs.releaseProofs(input.mintUrl, input.secrets);
   }
@@ -397,6 +412,7 @@ export class RepositoryScopedProofs implements ScopedProofs {
   async settleSpend(input: OwnedProofsInput & { outputs: CoreProof[] }): Promise<void> {
     await this.getOwned(input);
     for (const proof of input.outputs) {
+      if (proof.state === 'ready') assertBearerAuthority(proof);
       if (
         proof.mintUrl !== input.mintUrl ||
         normalizeUnit(proof.unit) !== normalizeUnit(input.unit)
@@ -419,7 +435,8 @@ export class RepositoryScopedProofs implements ScopedProofs {
   }
 
   async releaseMeltSendUnsubmitted(input: Omit<MeltSendProofsInput, 'state'>): Promise<void> {
-    await this.getMeltSendProofs({ ...input, state: ['ready', 'inflight'] });
+    const proofs = await this.getMeltSendProofs({ ...input, state: ['ready', 'inflight'] });
+    proofs.forEach(assertBearerAuthority);
     await this.proofs.setProofState(input.mintUrl, input.secrets, 'ready');
     await this.proofs.releaseProofs(input.mintUrl, input.secrets);
   }

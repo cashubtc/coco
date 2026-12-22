@@ -5,6 +5,7 @@ import type { MeltQuote } from '@core/models/MeltQuote.ts';
 import { resolveOnchainMeltFeeOption } from '@core/models/MeltQuote.ts';
 import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { CoreProof } from '@core/types.ts';
 import {
   deserializeOutputData,
@@ -662,6 +663,7 @@ async function requireStoredProofs(
         proof.id !== candidate.id ||
         !proof.amount.equals(candidate.amount) ||
         proof.C !== candidate.C ||
+        !sameSpendInfo(proof.spend_info, candidate.spend_info) ||
         proof.state !== candidate.state ||
         proof.createdByOperationId !== candidate.createdByOperationId ||
         proof.usedByOperationId !== candidate.usedByOperationId
@@ -696,6 +698,7 @@ function meltSendProofInput(operation: PreparedOrLaterOperation) {
     secret: new TextDecoder().decode(output.secret),
     id: output.blindedMessage.id,
     amount: output.blindedMessage.amount,
+    spendInfo: output.spendInfo,
   }));
   return {
     mintUrl: operation.mintUrl,
@@ -721,6 +724,7 @@ function assertChangeProofs(operation: PreparedOrLaterOperation, proofs: CorePro
       !output ||
       proof.secret !== expectedSecrets[index] ||
       proof.id !== output.blindedMessage.id ||
+      !sameSpendInfo(proof.spend_info, output.spendInfo) ||
       proof.mintUrl !== operation.mintUrl ||
       normalizeUnit(proof.unit) !== normalizeUnit(operation.unit) ||
       proof.state !== 'ready' ||

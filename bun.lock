@@ -23,6 +23,7 @@
       },
       "devDependencies": {
         "@cashu/coco-core": "2.0.1",
+        "@types/node": "^25.0.9",
       },
       "peerDependencies": {
         "@cashu/cashu-ts": "5.0.0-rc.15",

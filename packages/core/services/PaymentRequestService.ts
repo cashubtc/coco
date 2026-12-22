@@ -308,11 +308,10 @@ export class PaymentRequestService {
   }
 
   private async readPaymentRequest(paymentRequest: string): Promise<PaymentRequest> {
-    this.logger?.debug('Reading payment request', { paymentRequest });
+    // A scanner may pass a bearer token here before it knows the payload type.
+    this.logger?.debug('Reading payment request');
     const decodedPaymentRequest = PaymentRequest.fromEncodedRequest(paymentRequest);
-    this.logger?.info('Payment request decoded', {
-      decodedPaymentRequest,
-    });
+    this.logger?.info('Payment request decoded');
     return decodedPaymentRequest;
   }
 
