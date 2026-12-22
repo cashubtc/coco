@@ -10,11 +10,14 @@ import {
   MintOperationError,
   MintQuoteKeyError,
   NetworkError,
-  ProofValidationError,
   UnknownMintError,
 } from '../../models/Error.ts';
 import type { QuoteIdentity } from '../../models/QuoteIdentity.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import {
+  assertUniformMintOutputKeysets,
+  mintOutputPolicy,
+  selectActiveOutputKeyset,
+} from '../../proofs/KeysetSelection.ts';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { ProofRepository } from '../../repositories/index.ts';
 import type { KeyRingService } from '../../services/KeyRingService.ts';
@@ -89,7 +92,7 @@ export interface BatchMintOperationServiceDependencies {
   transactionRunner: CoreTransactionRunner;
   batchMintQueries: Pick<BatchMintOperationRepository, 'getById' | 'listByQuote' | 'listInFlight'>;
   proofQueries: Pick<ProofRepository, 'getProofBySecret'>;
-  quoteLifecycle: Pick<QuoteLifecycle, 'getMintQuote'>;
+  quoteLifecycle: Pick<QuoteLifecycle, 'getMintQuoteById'>;
   mintService: Pick<
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
@@ -278,25 +281,29 @@ export class BatchMintOperationService {
     input: ExecuteBatchMintInput,
   ): Promise<AdmitBatchMintResult> {
     const { method } = input;
-    const first = await this.dependencies.quoteLifecycle.getMintQuote(
-      mintUrl,
-      method,
-      input.members[0]!.quoteId,
+    const quotes = await Promise.all(
+      input.members.map(async ({ quoteId }) => {
+        const quote = await this.dependencies.quoteLifecycle.getMintQuoteById({ mintUrl, quoteId });
+        if (!quote)
+          throw new BatchMintAdmissionError(
+            'quote_missing',
+            `Mint quote ${quoteId} was not found for ${method}`,
+            quoteId,
+          );
+        return quote;
+      }),
     );
-    if (!first)
-      throw new BatchMintAdmissionError(
-        'quote_missing',
-        `Mint quote ${input.members[0]!.quoteId} was not found for ${method}`,
-        input.members[0]!.quoteId,
-      );
+    const unit = quotes[0]!.unit;
     // Serializes same-mint preparation, as Mint preparation does. Not required for correctness.
     const release = await this.mintScopedLock.acquire(mintUrl);
     try {
       const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(mintUrl);
-      const activeKeys = createKeyChain(mintUrl, first.unit, metadata.keysets)
-        .getCheapestKeyset()
-        .toMintKeys();
-      if (!activeKeys) throw new ProofValidationError('Active keyset is missing mint keys');
+      const activeKeys = selectActiveOutputKeyset(
+        mintUrl,
+        unit,
+        metadata.keysets,
+        mintOutputPolicy(quotes),
+      );
       const seed = await this.dependencies.loadSeed();
       const now = Date.now();
       return await this.dependencies.transactionRunner.run((tx) =>
@@ -304,7 +311,7 @@ export class BatchMintOperationService {
           operationId,
           mintUrl,
           method,
-          unit: first.unit,
+          unit,
           members: input.members,
           activeKeys,
           seed,
@@ -324,6 +331,7 @@ export class BatchMintOperationService {
     let proofs: Proof[];
     let submitted = false;
     try {
+      assertUniformMintOutputKeysets(operation.outputData, mintOutputPolicy(operation.members));
       const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,
         operation.unit,

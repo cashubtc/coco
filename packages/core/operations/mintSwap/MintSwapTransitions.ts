@@ -3,6 +3,11 @@ import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import { RepositoryTransactionConflictError } from '../../repositories/index.ts';
 import { ProofValidationError } from '../../models/Error.ts';
+import {
+  assertUniformMintOutputKeysets,
+  getOutputKeysetIds,
+  mintOutputPolicy,
+} from '../../proofs/KeysetSelection.ts';
 import { sameSpendInfo } from '../../proofs/SpendInfo.ts';
 import { getSecretsFromSerializedOutputData } from '../../utils.ts';
 import type {
@@ -240,6 +245,32 @@ export const createMintSwap = defineTransition<PreparingMintSwapOperation, MintS
   },
 );
 
+/** Recheck pinned children before adopting prepared plans or authorizing source payment. */
+async function assertPreparedOutputKeys(
+  tx: CoreTransaction,
+  source: PreparedOrLaterOperation,
+  destination: PendingOrLaterOperation,
+  input: BeginMintSwapSourceInput,
+) {
+  const sourceIds = getOutputKeysetIds(source.changeOutputData, source.swapOutputData);
+  if (sourceIds.some((id) => id !== input.sourceKeys.id))
+    throw new ProofValidationError('Mint Swap output keysets changed before payment');
+  const destinationPolicy = {
+    ...mintOutputPolicy([destination]),
+    requiredKeysetId: input.destinationKeys.id,
+  };
+  assertUniformMintOutputKeysets(destination.outputData, destinationPolicy);
+  await tx.outputs.assertActiveKeys(source.mintUrl, source.unit, input.sourceKeys, {
+    allowV3: true,
+  });
+  await tx.outputs.assertActiveKeys(
+    destination.mintUrl,
+    destination.unit,
+    input.destinationKeys,
+    destinationPolicy,
+  );
+}
+
 /** Both child plans, reservations, counters, and prepared parent commit as one write set. */
 export const prepareMintSwap = defineTransition<PrepareMintSwapInput, MintSwapOperation>(
   async (tx, input) => {
@@ -270,6 +301,7 @@ export const prepareMintSwap = defineTransition<PrepareMintSwapInput, MintSwapOp
         );
         return reconcile(tx, prepared, at);
       }
+      await assertPreparedOutputKeys(tx, existing.source, existing.destination, input);
     }
     const source = await tx.perform(prepareMelt, {
       operationId: parent.sourceOperationId,
@@ -329,19 +361,7 @@ export const beginMintSwapSource = defineTransition<
   );
   await tx.mintMetadata.assertSupports(parent.destinationMintUrl, [9, 20]);
   if (source.needsSwap) await tx.mintMetadata.assertSupports(parent.sourceMintUrl, [7, 9]);
-  await tx.outputs.assertActiveKeys(parent.sourceMintUrl, 'sat', input.sourceKeys);
-  await tx.outputs.assertActiveKeys(parent.destinationMintUrl, 'sat', input.destinationKeys);
-  if (
-    [
-      ...source.changeOutputData.keep,
-      ...(source.swapOutputData?.keep ?? []),
-      ...(source.swapOutputData?.send ?? []),
-    ].some((output) => output.blindedMessage.id !== input.sourceKeys.id) ||
-    destination.outputData.keep.some(
-      (output) => output.blindedMessage.id !== input.destinationKeys.id,
-    )
-  )
-    throw new ProofValidationError('Mint Swap output keysets changed before payment');
+  await assertPreparedOutputKeys(tx, source, destination, input);
   await requireBounds(tx, parent, source);
   const started = await tx.perform(beginMeltExecution, { operationId: source.id, now });
   if (!started.changed || started.operation.state !== 'executing')

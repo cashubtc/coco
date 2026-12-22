@@ -6,6 +6,7 @@ import {
   ProofValidationError,
 } from '../../models/Error.ts';
 import { assertOutputProofs } from '../../proofs/OutputProofs.ts';
+import { assertUniformMintOutputKeysets, mintOutputPolicy } from '../../proofs/KeysetSelection.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import { assessMintQuoteClaim } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
@@ -117,6 +118,7 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
       mintUrl,
       unit,
       activeKeys: input.activeKeys,
+      policy: mintOutputPolicy(members),
       seed: input.seed,
       keepAmount: members.reduce((sum, member) => sum.add(member.amount), Amount.zero()),
       sendAmount: Amount.zero(),
@@ -252,6 +254,7 @@ function sameRequest(a: BatchMintOperation, b: BatchMintOperation): boolean {
 }
 
 function assertBatchMintOutputPlan(operation: BatchMintOperation): void {
+  assertUniformMintOutputKeysets(operation.outputData, mintOutputPolicy(operation.members));
   const outputs = operation.outputData.keep;
   const outputAmount = outputs.reduce(
     (sum, output) => sum.add(Amount.from(output.blindedMessage.amount)),
@@ -265,7 +268,6 @@ function assertBatchMintOutputPlan(operation: BatchMintOperation): void {
     outputs.length === 0 ||
     !outputAmount.equals(memberAmount) ||
     operation.outputData.send.length !== 0 ||
-    new Set(outputs.map((output) => output.blindedMessage.id)).size !== 1 ||
     new Set(outputs.map((output) => output.secret)).size !== outputs.length
   ) {
     throw new ProofValidationError('Batch Mint output plan does not match member amounts');

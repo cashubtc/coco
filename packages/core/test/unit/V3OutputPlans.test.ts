@@ -31,7 +31,7 @@ const keyset = {
   feePpk: 0,
   updatedAt: 1,
 };
-const input = { mintUrl, unit: 'sat', seed: v3Seed, activeKeys: v3Keys };
+const input = { mintUrl, unit: 'sat', seed: v3Seed, activeKeys: v3Keys, policy: { allowV3: true } };
 const amount = Amount.from(8);
 
 describe('v3 Output Allocation', () => {

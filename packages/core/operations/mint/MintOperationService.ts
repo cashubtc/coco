@@ -25,12 +25,7 @@ import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
 import { generateSubId, normalizeMintUrl } from '../../utils';
-import {
-  MintOperationError,
-  OperationInProgressError,
-  ProofValidationError,
-  UnknownMintError,
-} from '../../models/Error';
+import { MintOperationError, OperationInProgressError, UnknownMintError } from '../../models/Error';
 import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
 import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
@@ -54,7 +49,11 @@ import {
   deferMintRecovery,
 } from './MintTransitions.ts';
 import type { PrepareMintResult } from './MintTransitionTypes.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import {
+  assertUniformMintOutputKeysets,
+  mintOutputPolicy,
+  selectActiveOutputKeyset,
+} from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 export interface ClaimMintQuoteOptions {
@@ -177,10 +176,12 @@ export class MintOperationService {
         quote.method === 'onchain' ? quote.unit : { amount, unit: quote.unit },
       );
       const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
-      const activeKeys = createKeyChain(quote.mintUrl, quote.unit, metadata.keysets)
-        .getCheapestKeyset()
-        .toMintKeys();
-      if (!activeKeys) throw new ProofValidationError('Active keyset is missing mint keys');
+      const activeKeys = selectActiveOutputKeyset(
+        quote.mintUrl,
+        quote.unit,
+        metadata.keysets,
+        mintOutputPolicy([quote]),
+      );
       const seed = await this.dependencies.loadSeed();
       const operationId = generateSubId();
       const now = Date.now();
@@ -536,6 +537,7 @@ export class MintOperationService {
         return;
       }
 
+      assertUniformMintOutputKeysets(executing.outputData, mintOutputPolicy([executing]));
       const handler = this.dependencies.handlerProvider.get(executing.method);
       const wallet = await this.dependencies.walletService.getWallet(
         executing.mintUrl,

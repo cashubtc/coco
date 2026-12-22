@@ -8,13 +8,20 @@ import type {
   SendOperation,
 } from '@core/operations/send/SendOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import type { OutputKeysetPolicy } from '@core/proofs/KeysetSelection.ts';
 import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { CoreProof } from '@core/types.ts';
+import type { SendMethod } from './SendMethodHandler.ts';
 import type {
   ApplySendResultInput,
   ExecuteExactSendInput,
   ExecuteExactSendResult,
 } from './SendTransitionTypes.ts';
+
+/** P2PK Sends use legacy NUT-11 JSON secrets, including when their inputs are bearer proofs. */
+export function sendOutputPolicy(method: SendMethod): OutputKeysetPolicy {
+  return { allowV3: method === 'default' };
+}
 
 /** Completion can resume after an old finalizer released spent inputs before crashing. */
 export function canCompleteWithInput(proof: CoreProof, operationId: string): boolean {

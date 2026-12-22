@@ -7,7 +7,11 @@ import {
 } from '@cashu/cashu-ts';
 import type { MintService } from '@core/services/MintService.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
-import { assertSubmittableOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  assertSubmittableOutputKeysets,
+  createKeyChain,
+  selectActiveOutputKeyset,
+} from '@core/proofs/KeysetSelection.ts';
 import { feeCoveredSendAmount } from '@core/proofs/ProofSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
@@ -78,7 +82,7 @@ import { OperationIdLock } from '../OperationIdLock';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 import type { SendOperationQueries } from './SendOperationQueries.ts';
 import type { SendRemote, SendRemoteSession } from './SendRemote.ts';
-import { canCompleteWithInput } from './SendValidation.ts';
+import { canCompleteWithInput, sendOutputPolicy } from './SendValidation.ts';
 
 /** Informational observation target; applying evidence always rechecks the persisted Send. */
 export interface SendProofObservationTarget {
@@ -279,7 +283,12 @@ export class SendOperationService {
           throw new UnknownMintError(`Mint ${operation.mintUrl} is not trusted`);
         }
         const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
-        const keys = this.activeKeys(metadata, operation.unit);
+        const keys = selectActiveOutputKeyset(
+          operation.mintUrl,
+          operation.unit,
+          metadata.keysets,
+          sendOutputPolicy(operation.method),
+        );
         const seed = await this.loadSeed();
         const receiverAmount = options.coverReceiverFees ? operation.amount : undefined;
         // P2PK outputs are randomized in preflight. Unlocked Sends defer fee planning until
@@ -401,6 +410,7 @@ export class SendOperationService {
       operation.mintUrl,
       metadata.keysets,
       operation.unit,
+      sendOutputPolicy(operation.method),
       operation.outputData,
     );
     const remote = this.remote.open(metadata, operation.unit);
@@ -747,7 +757,14 @@ export class SendOperationService {
     metadata: MintMetadata,
   ): Promise<BeginSendReclaimResult> {
     const updatedAt = Date.now();
-    const activeKeys = this.activeKeys(metadata, operation.unit);
+    const activeKeys = selectActiveOutputKeyset(
+      operation.mintUrl,
+      operation.unit,
+      metadata.keysets,
+      {
+        allowV3: true,
+      },
+    );
     const seed = await this.loadSeed();
     const begun = await this.transactionRunner.run(async (tx) => {
       if (operation.state === 'rolling_back') {
@@ -1608,14 +1625,6 @@ export class SendOperationService {
       });
       this.logger?.info('Send operation finalized', { operationId: result.operation.id });
     }
-  }
-
-  private activeKeys(metadata: MintMetadata, unit: string) {
-    const keys = createKeyChain(metadata.mint.mintUrl, unit, metadata.keysets)
-      .getCheapestKeyset()
-      .toMintKeys();
-    if (!keys) throw new ProofValidationError('Active keyset is missing mint keys');
-    return keys;
   }
 
   private isDefinitiveSwapFailure(error: unknown): error is MintOperationError {

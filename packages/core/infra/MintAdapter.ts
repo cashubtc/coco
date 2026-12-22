@@ -1,10 +1,12 @@
 import {
+  CTSError,
+  HttpResponseError,
   Keyset as CashuKeyset,
   Mint,
   MintInfo as CashuMintInfo,
+  NetworkError,
   isBlsKeyset,
   type CheckStatePayload,
-  type Keys,
   type OutputDataLike,
   type Proof,
   type MeltQuoteBolt11Response,
@@ -19,10 +21,15 @@ import {
 } from '@cashu/cashu-ts';
 import type { Logger } from '../logging/Logger.ts';
 import type { MintInfo } from '../types';
-import type { MintRequestProvider } from './MintRequestProvider.ts';
+import type { MintRequestFn, MintRequestProvider } from './MintRequestProvider.ts';
 import type { Keyset, KeysetKeypairs } from '../models/Keyset.ts';
 import type { MintMetadataObservation } from '../mints/MintMetadata.ts';
 import { KeysetSyncError, KeysetVerificationError, MintFetchError } from '../models/Error.ts';
+import {
+  fromMintKeyset,
+  validateKeyset,
+  validateKeysetMetadata,
+} from '../proofs/KeysetValidation.ts';
 import type { MintMethod } from '../operations/mint/MintMethodHandler.ts';
 
 type NormalizedMintQuoteSnapshot<M extends MintMethod> = M extends 'bolt11'
@@ -73,21 +80,48 @@ export class MintAdapter {
 
   async fetchKeysets(mintUrl: string): Promise<GetKeysetsResponse> {
     const cashuMint = this.getCashuMint(mintUrl);
-    return await cashuMint.getKeySets();
+    const request = this.requestProvider.getRequestFn(mintUrl);
+    // RC.15 normalizes the entire list at once. Isolate a bad fee or expiry before that
+    // step, keeping the ID for omission tracking and the original list size for SDK limits.
+    const customRequest: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+      const response = await request<GetKeysetsResponse>(options);
+      if (!Array.isArray(response?.keysets)) return response as T;
+      const keysets = response.keysets.map((entry) => {
+        try {
+          CashuKeyset.fromMintApi(entry);
+          return entry;
+        } catch (error) {
+          if (!(error instanceof CTSError)) throw error;
+          return { id: entry.id };
+        }
+      });
+      return { ...response, keysets } as T;
+    };
+    return cashuMint.getKeySets({ customRequest });
   }
 
   /**
    * Fetches the keys a mint publishes for one of its advertised keysets.
    *
    * Takes the `/v1/keysets` entry rather than a bare id because a keyset id commits to its keys
-   * (NUT-02) and a v2 id also commits to `unit`, `input_fee_ppk` and `final_expiry`. `/v1/keys`
-   * may omit `final_expiry`, so derivation uses the advertised entry's metadata.
-   * `Keyset.fromMintApi` reconciles the two responses and `verify` derives the id from the keys,
-   * so keys that contradict or do not derive the advertised keyset are rejected.
+   * (NUT-02), v2 and v3 commit to unit and fee, and v2 also commits to expiry. Reconcile
+   * the two responses, then verify every point and the advertised entry's commitments.
    */
   async fetchKeysForId(mintUrl: string, keyset: MintKeyset): Promise<KeysetKeypairs> {
+    const advertised = fromMintKeyset(mintUrl, keyset, {});
+    if (typeof keyset.active !== 'boolean' || !validateKeysetMetadata(advertised))
+      throw new KeysetVerificationError(mintUrl, keyset.id, 'Invalid keyset metadata');
     const cashuMint = this.getCashuMint(mintUrl);
-    const { keysets } = await cashuMint.getKeys(keyset.id);
+    const { keysets } = await cashuMint.getKeys(keyset.id).catch((error: unknown) => {
+      // The SDK validates the response shape before returning it. Preserve transport failures.
+      if (
+        error instanceof CTSError &&
+        !(error instanceof HttpResponseError) &&
+        !(error instanceof NetworkError)
+      )
+        throw new KeysetVerificationError(mintUrl, keyset.id, 'Invalid keys response', error);
+      throw error;
+    });
     const [fetched] = keysets;
     if (keysets.length !== 1 || !fetched) {
       throw new KeysetVerificationError(
@@ -96,9 +130,8 @@ export class MintAdapter {
         `Expected 1 keyset for ${keyset.id}, got ${keysets.length}`,
       );
     }
-    let advertised;
     try {
-      advertised = CashuKeyset.fromMintApi(keyset, fetched);
+      CashuKeyset.fromMintApi(keyset, fetched);
     } catch (error) {
       throw new KeysetVerificationError(
         mintUrl,
@@ -107,14 +140,14 @@ export class MintAdapter {
         error,
       );
     }
-    if (!advertised.verify()) {
+    if (!validateKeyset({ ...advertised, keypairs: fetched.keys })) {
       throw new KeysetVerificationError(
         mintUrl,
         keyset.id,
-        `Keys returned for keyset ${keyset.id} do not derive its id`,
+        `Keys returned for keyset ${keyset.id} are invalid or do not derive its id`,
       );
     }
-    return fetched.keys as KeysetKeypairs;
+    return fetched.keys;
   }
 
   /** Fetches a metadata observation, reusing known keys without accessing Wallet storage. */
@@ -129,41 +162,31 @@ export class MintAdapter {
     const result = await this.fetchKeysets(mintUrl).catch((error: unknown) => {
       throw new MintFetchError(mintUrl, 'Failed to fetch keysets', error);
     });
-    const advertised = result.keysets.filter((keyset) => !isBlsKeyset(keyset.id));
+    const advertised = result.keysets.filter(
+      (keyset) => typeof keyset.id === 'string' && !isBlsKeyset(keyset.id),
+    );
     const advertisedKeysetIds = advertised.map(({ id }) => id);
     const observed = await Promise.all(
       advertised.map(async (keyset) => {
         const known = knownKeysets.find((candidate) => candidate.id === keyset.id);
-        // Stored keys are reused only while they still derive the advertised entry. A keyset
-        // recorded without keys fails this, and so does one whose advertised unit, fee or
-        // expiry changed, which an `01`-prefixed id commits to and so cannot change under it.
-        const keypairs =
-          known && CashuKeyset.verifyKeysetId({ ...keyset, keys: known.keypairs as Keys })
-            ? known.keypairs
-            : await this.fetchKeysForId(mintUrl, keyset).catch((error: unknown) => {
-                // Refusing one keyset's keys must not cost the Wallet the keysets that did
-                // verify, or one bad keyset makes every balance at this mint unreachable.
-                if (error instanceof KeysetVerificationError) {
-                  this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
-                    mintUrl,
-                    keysetId: keyset.id,
-                    error,
-                  });
-                  return null;
-                }
-                if (error instanceof KeysetSyncError) throw error;
-                throw new KeysetSyncError(mintUrl, keyset.id, undefined, error);
-              });
-        if (keypairs === null) return null;
-        return {
-          mintUrl,
-          id: keyset.id,
-          unit: keyset.unit,
-          active: keyset.active,
-          feePpk: keyset.input_fee_ppk || 0,
-          finalExpiry: keyset.final_expiry,
-          keypairs,
-        };
+        // Validate retained points against the new advertisement before reusing them.
+        const candidate = fromMintKeyset(mintUrl, keyset, known?.keypairs ?? {});
+        if (typeof keyset.active === 'boolean' && validateKeyset(candidate)) return candidate;
+        try {
+          return { ...candidate, keypairs: await this.fetchKeysForId(mintUrl, keyset) };
+        } catch (error) {
+          // A bad advertisement must neither discard other keysets nor count as an omission.
+          if (error instanceof KeysetVerificationError) {
+            this.logger?.warn('Skipping keyset whose keys failed NUT-02 verification', {
+              mintUrl,
+              keysetId: keyset.id,
+              error,
+            });
+            return null;
+          }
+          if (error instanceof KeysetSyncError) throw error;
+          throw new KeysetSyncError(mintUrl, keyset.id, undefined, error);
+        }
       }),
     );
     const keysets = observed.filter((keyset) => keyset !== null);
