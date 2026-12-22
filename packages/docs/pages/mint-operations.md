@@ -378,7 +378,7 @@ const operation = await coco.ops.mint.batch.execute({
 
 if (operation.state === 'executing') {
   // Ambiguous outcome: the request may have reached the mint. Recover later.
-  await coco.ops.mint.batch.recovery.run();
+  await coco.ops.mint.batch.refresh(operation.id);
 }
 ```
 
@@ -389,6 +389,8 @@ if (operation.state === 'executing') {
   `quote_amounts`.
 - `get(operationId)`, `listByQuote({ mintUrl, quoteId })` and `listInFlight()`
   load persisted batches.
+- `refresh(operationId)` recovers only that batch and returns its latest state.
+  Terminal batches return without contacting the mint. An unknown ID rejects.
 - `recovery.run()` recovers every `executing` batch. Startup recovery also runs
   it together with mint recovery.
 

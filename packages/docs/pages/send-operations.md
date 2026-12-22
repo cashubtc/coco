@@ -36,14 +36,14 @@ A reclaim that finds the token already claimed finalizes the operation.
 
 ## Lifecycle Actions
 
-| Action                                  | Valid input state              | Resulting state                       | Use when                                                          |
-| --------------------------------------- | ------------------------------ | ------------------------------------- | ----------------------------------------------------------------- |
-| `prepare({ mintUrl, amount, target? })` | none                           | `prepared`                            | You want to reserve proofs and show fees before creating a token. |
-| `execute(operationOrId, options?)`      | `prepared`                     | `pending`                             | The user confirmed the send and you need the shareable token.     |
-| `refresh(operationId)`                  | any, actively checks `pending` | latest stored state                   | You are resuming stale persisted state or building recovery UI.   |
-| `cancel(operationId)`                   | `prepared`                     | `rolled_back`                         | The user abandons the send before a token is created.             |
-| `reclaim(operationId)`                  | `pending`                      | `rolled_back`; `finalized` if claimed | The token was created but should be reclaimed before receipt.     |
-| `finalize(operationId)`                 | `pending`                      | `finalized`                           | You know the token was claimed and want to finalize explicitly.   |
+| Action                                  | Valid input state | Resulting state                       | Use when                                                          |
+| --------------------------------------- | ----------------- | ------------------------------------- | ----------------------------------------------------------------- |
+| `prepare({ mintUrl, amount, target? })` | none              | `prepared`                            | You want to reserve proofs and show fees before creating a token. |
+| `execute(operationOrId, options?)`      | `prepared`        | `pending`                             | The user confirmed the send and you need the shareable token.     |
+| `refresh(operationId)`                  | any               | latest stored state                   | You are resuming stale persisted state or building recovery UI.   |
+| `cancel(operationId)`                   | `prepared`        | `rolled_back`                         | The user abandons the send before a token is created.             |
+| `reclaim(operationId)`                  | `pending`         | `rolled_back`; `finalized` if claimed | The token was created but should be reclaimed before receipt.     |
+| `finalize(operationId)`                 | `pending`         | `finalized`                           | You know the token was claimed and want to finalize explicitly.   |
 
 With the default proof-state watcher enabled, most apps do not need to poll
 `refresh()` during the happy path. Render from the operation returned by
@@ -247,11 +247,15 @@ coco.on('send:finalized', ({ operationId, operation }) => {
 
 ## Crash Recovery
 
-On startup, Coco automatically recovers pending operations:
+Use `await coco.ops.send.refresh(operationId)` to recover one interrupted execution or reclaim,
+or to check whether the recipient has spent a pending token. If execution produces a pending
+token, this call stops there. Other states return without contacting the mint.
+
+A full sweep repairs interrupted operations and completes Sends with sufficient local proof
+evidence. It then checks remaining pending tokens with the mint. Coco runs this sweep on startup.
+You can also run it explicitly.
 
 ```ts
-// This is called automatically by initializeCoco()
-// If using Manager directly, call it manually:
 await coco.ops.send.recovery.run();
 ```
 
@@ -326,9 +330,10 @@ For recovery triggered after initialization, subscribe to `send:pending` before 
 immediately if its token has already been spent; finalized operations are available through `get`.
 
 Older P2PK recovery could leave a `pending` operation without a token or local output proofs after
-its outputs were spent. Coco checks every saved send output with the mint and finalizes only when
-all are spent. It does not create a replacement token. Unspent, pending, incomplete, or unavailable
-mint responses leave the operation pending for a later check.
+its outputs were spent. Recovery can finalize locally when the Wallet retains every allocated
+output as a matching, Send-owned spent proof. If any row is missing, Coco checks the entire
+allocation with the mint and requires every output to be spent. It never creates a replacement
+token or fabricates missing proofs.
 
 ## Events
 

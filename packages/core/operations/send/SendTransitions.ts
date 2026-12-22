@@ -53,6 +53,7 @@ import type {
 } from './SendTransitionTypes.ts';
 import {
   canCompleteWithInput,
+  matchesLegacyP2pkOutputs,
   sameProofSet,
   assertExactInputs,
   assertSwapResult,
@@ -442,40 +443,43 @@ export const completePendingSend = defineTransition<
   if (!legacyObservation && sendBySecret.size !== expectedSecrets.length) {
     throw new ProofValidationError('Cannot complete Send operation: missing send proof metadata');
   }
-  if (
-    !legacyObservation &&
-    (!current.token ||
+  if (isLegacyTokenlessP2pkSend(current)) {
+    if (
+      !matchesLegacyP2pkOutputs(
+        current,
+        expectedSecrets,
+        sendBySecret,
+        legacyObservation ? 'mint' : 'local',
+      )
+    ) {
+      throw new ProofValidationError(
+        'Legacy P2PK proofs do not match allocated outputs or spent evidence',
+      );
+    }
+  } else {
+    if (
+      !current.token ||
       current.token.mint !== current.mintUrl ||
       normalizeUnit(current.token.unit) !== normalizeUnit(current.unit) ||
-      !sameProofSet(current.token.proofs, sendProofs))
-  ) {
-    throw new ProofValidationError('Send proofs do not match the persisted token');
-  }
-  for (const secret of expectedSecrets) {
-    const proof = sendBySecret.get(secret);
-    if (legacyObservation) {
-      // Old restore omitted spent outputs. Validate any surviving rows without recreating them.
-      if (!proof) continue;
-      const output = legacyObservation.outputData.send[expectedSecrets.indexOf(secret)]!;
-      if (
-        proof.id !== output.blindedMessage.id ||
-        !Amount.from(proof.amount).equals(Amount.from(output.blindedMessage.amount))
-      ) {
-        throw new ProofValidationError('Legacy P2PK proof does not match allocated output');
-      }
-    }
-    const owned = current.needsSwap
-      ? proof?.createdByOperationId === current.id &&
-        (proof.usedByOperationId == null || proof.usedByOperationId === current.id)
-      : proof && canCompleteWithInput(proof, current.id);
-    if (
-      !proof ||
-      !owned ||
-      proof.mintUrl !== current.mintUrl ||
-      normalizeUnit(proof.unit) !== normalizeUnit(current.unit) ||
-      (proof.state !== 'inflight' && proof.state !== 'spent')
+      !sameProofSet(current.token.proofs, sendProofs)
     ) {
-      throw new ProofValidationError(`Send proof ${secret} is not inflight and operation-owned`);
+      throw new ProofValidationError('Send proofs do not match the persisted token');
+    }
+    for (const secret of expectedSecrets) {
+      const proof = sendBySecret.get(secret);
+      const owned = current.needsSwap
+        ? proof?.createdByOperationId === current.id &&
+          (proof.usedByOperationId == null || proof.usedByOperationId === current.id)
+        : proof && canCompleteWithInput(proof, current.id);
+      if (
+        !proof ||
+        !owned ||
+        proof.mintUrl !== current.mintUrl ||
+        normalizeUnit(proof.unit) !== normalizeUnit(current.unit) ||
+        (proof.state !== 'inflight' && proof.state !== 'spent')
+      ) {
+        throw new ProofValidationError(`Send proof ${secret} is not inflight and operation-owned`);
+      }
     }
   }
 
@@ -979,12 +983,11 @@ export const recoverLegacyExactSend = defineTransition<
   };
 });
 
-export const cleanupLegacySendInit = defineTransition<string, CleanupLegacySendInitResult>(
+export const cleanupLegacySendInit = defineTransition<string, CleanupLegacySendInitResult | null>(
   async (tx, operationId) => {
     const current = await tx.sendOperations.getById(operationId);
-    if (!current || current.state !== 'init') {
-      throw new SendOperationConflictError(operationId, 'Legacy Send init operation not found');
-    }
+    // Another recovery pass can finish cleanup between enumeration and this transaction.
+    if (current?.state !== 'init') return null;
     const operationProofs = await tx.proofs.getProofsByOperationId(current.mintUrl, current.id);
     const ownedSecrets = operationProofs
       .filter((proof) => proof.usedByOperationId === current.id)

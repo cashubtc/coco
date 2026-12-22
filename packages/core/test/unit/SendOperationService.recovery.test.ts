@@ -115,7 +115,12 @@ describe('SendOperationService executing recovery', () => {
       return replayResult(request);
     });
 
-    await service.recoverPendingOperations();
+    await persistPending('waiting-recipient', false);
+    await service.repairOperations();
+    expect(remote.checkProofStates).toHaveBeenCalledTimes(1);
+    expect(remote.checkProofStates.mock.calls[0]![0].map(({ secret }) => secret)).toEqual(
+      operation.inputProofSecrets,
+    );
     await service.recoverPendingOperations();
 
     expect(remote.swap).toHaveBeenCalledTimes(1);
