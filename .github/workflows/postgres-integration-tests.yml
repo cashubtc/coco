@@ -1,0 +1,60 @@
+name: postgres-integration-tests
+
+on:
+  pull_request:
+    paths:
+      - 'packages/postgres/**'
+      - 'packages/adapter-tests/**'
+      - 'packages/core/**'
+      - 'scripts/test-integration.sh'
+      - '.github/workflows/postgres-integration-tests.yml'
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: coco_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d coco_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/coco_test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build local test dependencies
+        run: bun run build:test:core
+
+      - name: Typecheck and build the PostgreSQL adapter
+        run: |
+          bun run --filter='@cashu/coco-postgres' typecheck
+          bun run --filter='@cashu/coco-postgres' build
+
+      - name: Run PostgreSQL local adapter tests
+        working-directory: packages/postgres
+        run: >-
+          bun test src/test/phase1.test.ts src/test/contract.test.ts
+          src/test/mintSwapComposition.test.ts src/test/rls.test.ts src/test/pgParity.test.ts
+
+      - name: Run PostgreSQL integration tests
+        run: ./scripts/test-integration.sh postgres
+
+      - name: Run PostgreSQL custom-unit integration tests
+        run: ./scripts/test-integration.sh postgres --custom-unit usd

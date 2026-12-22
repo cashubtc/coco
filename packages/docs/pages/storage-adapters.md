@@ -20,8 +20,7 @@ const coco = await initializeCoco({
 
 Custom storage adapters are a supported extension path. Implement `Repositories` from
 `@cashu/coco-core/adapter` for your backend, initialize it, and pass it to
-`initializeCoco({ repo, seedGetter })`, just as with a supplied adapter. You can use this path for
-an independently implemented PostgreSQL adapter or another storage system.
+`initializeCoco({ repo, seedGetter })`, just as with a supplied adapter.
 
 Starting with **v3**, the repository implementation contract is **unstable** across minor releases.
 Normal setup and use of the supplied adapters retain semantic versioning guarantees. Before building
@@ -195,3 +194,33 @@ const coco = await initializeCoco({
 
 **Note:** This adapter is specifically designed for Bun runtime environments. For
 Node.js environments, use `@cashu/coco-sqlite` instead.
+
+## @cashu/coco-postgres
+
+Store one Wallet or multiple Wallets in PostgreSQL. Your application supplies a
+`PostgresDatabase` and owns the connection pool. See the
+[PostgreSQL adapter README](https://github.com/cashubtc/coco/blob/master/packages/postgres/README.md)
+for complete Bun.SQL and node-postgres bindings.
+
+```sh
+npm install @cashu/coco-postgres @cashu/coco-core @cashu/cashu-ts@5.0.0-rc.13
+```
+
+For a single Wallet, `init()` runs migrations in the `public` schema and uses `walletId: 'default'`.
+
+```ts
+import { initializeCoco } from '@cashu/coco-core';
+import { PostgresRepositories } from '@cashu/coco-postgres';
+import { database } from './database.js';
+
+const repo = new PostgresRepositories({ database });
+await repo.init();
+const coco = await initializeCoco({ repo, seedGetter });
+```
+
+For multiple Wallets, migrate with a schema owner using
+`await adminStorage.migrate({ runtimeRole: 'coco_runtime' })`. Connect as a separate
+`NOSUPERUSER NOBYPASSRLS` runtime role and create a shared `PostgresStorage` with
+`migrations: 'verify'`. Authorize each Wallet ID before calling `storage.forWallet(walletId)`.
+Initialize the returned repositories as above. Row-level security isolates Wallet data, while
+the host ensures only one Coco Session per Wallet store drives network effects.

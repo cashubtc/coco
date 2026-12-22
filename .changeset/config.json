@@ -9,6 +9,7 @@
       "@cashu/coco-expo-sqlite",
       "@cashu/coco-sqlite",
       "@cashu/coco-sqlite-bun",
+      "@cashu/coco-postgres",
       "@cashu/coco-adapter-tests",
       "@cashu/coco-react"
     ]
