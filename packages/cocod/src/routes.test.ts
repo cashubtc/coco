@@ -122,8 +122,16 @@ describe('routes', () => {
       const credentials = await AdministrativeCredential.loadOrBootstrap(paths);
       const plaintext = await loadClientCredential(paths.clientCredentialFile);
       let publishHistory: ((payload: unknown) => void) | undefined;
+      const spendInfo = { k: 'private-spending-key' };
+      const entry = {
+        id: 'history-1',
+        type: 'send',
+        token: { proofs: [{ amount: 8, spend_info: spendInfo }] },
+        metadata: { spendInfo, spendInfoJson: JSON.stringify(spendInfo), secretKey: spendInfo.k },
+      };
       const runtime = runningRuntime({
         mint: { getAllTrustedMints: async () => [] },
+        history: { getPaginatedHistory: async () => [entry] },
         on: (_event: string, listener: (payload: unknown) => void) => {
           publishHistory = listener;
           return () => {};
@@ -135,6 +143,9 @@ describe('routes', () => {
       });
 
       const normal = await fetch(new URL('/mints/list', server.url), {
+        headers: { Authorization: `Bearer ${plaintext}` },
+      });
+      const history = await fetch(new URL('/history', server.url), {
         headers: { Authorization: `Bearer ${plaintext}` },
       });
       const unauthorizedStream = await fetch(new URL('/events', server.url));
@@ -151,17 +162,41 @@ describe('routes', () => {
         await Bun.sleep(5);
       }
       expect(publishHistory).toBeFunction();
-      publishHistory!({ id: 'history-1' });
+      publishHistory!({ mintUrl: 'https://mint.test', entry });
       const stream = await streamResponse;
       expect(stream.status).toBe(200);
       expect(stream.headers.get('content-type')).toBe('text/event-stream');
       const chunk = await stream.body!.getReader().read();
-      expect(new TextDecoder().decode(chunk.value)).toContain('"id":"history-1"');
       abort.abort();
+      expect(history.status).toBe(200);
+      for (const body of [await history.text(), new TextDecoder().decode(chunk.value)]) {
+        expect(body).toContain('"id":"history-1"');
+        expect(body).not.toMatch(/spend_info|spendInfo|secretKey|private-spending-key/);
+      }
+      expect(entry.token.proofs[0]?.spend_info).toBe(spendInfo);
     } finally {
       await server?.stop(true);
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  test('passes spending data through to the requested bearer token delivery', async () => {
+    const token = { proofs: [{ spend_info: { k: 'private-spending-key' } }] };
+    let encoded: unknown;
+    const routes = createRouteHandlers(
+      runningRuntime({
+        ops: { send: { prepare: async () => ({}), execute: async () => ({ token }) } },
+        wallet: {
+          encodeToken: (value: unknown) => {
+            encoded = value;
+            return 'cashuBencoded';
+          },
+        },
+      }),
+    );
+    const response = await routes['/send/cashu']!.POST!(postJson('/send/cashu', { amount: 8 }));
+    expect(await response.json()).toEqual({ output: 'cashuBencoded' });
+    expect(encoded).toEqual({ proofs: [{ spend_info: { k: 'private-spending-key' } }] });
   });
 
   test('returns a generic forbidden response when a capability is missing', async () => {

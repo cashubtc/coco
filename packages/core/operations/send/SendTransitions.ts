@@ -7,6 +7,7 @@ import {
 } from '@core/models/Error.ts';
 import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -759,6 +760,7 @@ export const completeSendReclaim = defineTransition<
         existing &&
         (existing.id !== proof.id ||
           existing.C !== proof.C ||
+          !sameSpendInfo(existing.spend_info, proof.spend_info) ||
           !Amount.from(existing.amount).equals(proof.amount) ||
           normalizeUnit(existing.unit) !== normalizeUnit(current.unit) ||
           existing.createdByOperationId != null)

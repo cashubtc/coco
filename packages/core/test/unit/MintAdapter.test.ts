@@ -1,12 +1,14 @@
-import { Amount, type OutputData, type Proof } from '@cashu/cashu-ts';
+import { Amount, OutputData, type Proof } from '@cashu/cashu-ts';
 import { beforeEach, describe, expect, it, mock } from 'bun:test';
+import { v3Id, v3Proofs, v3Seed } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
 import {
   testLegacyMintKeysetId,
   testMintKeypairs,
   testMintKeysetId,
 } from '../fixtures/MintMetadata.ts';
-import type { MintRequestProvider } from '../../infra/MintRequestProvider.ts';
+import type { MintRequestFn, MintRequestProvider } from '../../infra/MintRequestProvider.ts';
+import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
 
 const mintUrl = 'https://mint.test';
 const expiry = Math.floor(Date.now() / 1000) + 3600;
@@ -300,40 +302,73 @@ describe('MintAdapter', () => {
   });
 
   it('delegates proof state checks and custom melt calls with blinded change outputs', async () => {
-    const proof = { amount: Amount.from(1), id: 'keyset-1', secret: 'secret', C: 'C' } as Proof;
-    const output = { blindedMessage: { amount: Amount.from(1), id: 'keyset-1', B_: 'B_' } };
+    const { bearer } = v3Proofs();
+    const { amount, id, secret, C } = bearer;
+    const witness = JSON.stringify({ signatures: ['signature'] });
+    const proof = { ...bearer, witness };
+    const wireProof = { amount, id, secret, C, witness };
+    const output = OutputData.createSingleDeterministicData(0, v3Seed, 1, v3Id);
 
     await expect(adapter.checkProofStates(mintUrl, ['Y1'])).resolves.toEqual([
       { Y: 'Y1', state: 'UNSPENT', witness: null },
     ]);
+    await expect(adapter.customMeltBolt11(mintUrl, [proof], [output], 'melt-11')).resolves.toEqual(
+      bolt11MeltQuote,
+    );
+    await expect(adapter.customMeltBolt12(mintUrl, [proof], [output], 'melt-12')).resolves.toEqual(
+      bolt12MeltQuote,
+    );
     await expect(
-      adapter.customMeltBolt11(mintUrl, [proof], [output as OutputData], 'melt-11'),
-    ).resolves.toEqual(bolt11MeltQuote);
-    await expect(
-      adapter.customMeltBolt12(mintUrl, [proof], [output as OutputData], 'melt-12'),
-    ).resolves.toEqual(bolt12MeltQuote);
-    await expect(
-      adapter.customMeltOnchain(mintUrl, [proof], [output as OutputData], 'melt-onchain', 7),
+      adapter.customMeltOnchain(mintUrl, [proof], [output], 'melt-onchain', 7),
     ).resolves.toEqual({ ...onchainMeltQuote, state: 'PENDING' });
 
     expect(fakeMint.check).toHaveBeenCalledWith({ Ys: ['Y1'] });
     expect(fakeMint.meltBolt11).toHaveBeenCalledWith({
       quote: 'melt-11',
-      inputs: [proof],
+      inputs: [wireProof],
       outputs: [output.blindedMessage],
     });
     expect(fakeMint.meltBolt12).toHaveBeenCalledWith({
       quote: 'melt-12',
-      inputs: [proof],
+      inputs: [wireProof],
       outputs: [output.blindedMessage],
     });
     expect(fakeMint.meltOnchain).toHaveBeenCalledWith({
       quote: 'melt-onchain',
-      inputs: [proof],
+      inputs: [wireProof],
       outputs: [output.blindedMessage],
       fee_index: 7,
       prefer_async: true,
     });
+    expect(proof.spend_info).toEqual(bearer.spend_info);
+  });
+
+  it('keeps spending data out of all three serialized Melt requests', async () => {
+    const requests: Record<string, unknown>[] = [];
+    const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+      const body = parseRequestBody(options.requestBody)!;
+      requests.push(body);
+      return { quote: body.quote, amount: 7, unit: 'sat', expiry, state: 'PENDING' } as T;
+    };
+    requestProvider.getRequestFn = () => request;
+    const wire = new MintAdapter(requestProvider);
+    const { bearer } = v3Proofs();
+    const proof = {
+      ...bearer,
+      spendInfo: bearer.spend_info,
+      witness: '{"signatures":["signature"]}',
+    };
+    const output = OutputData.createSingleDeterministicData(0, v3Seed, 1, v3Id);
+    await wire.customMeltBolt11(mintUrl, [proof], [output], 'bolt11');
+    await wire.customMeltBolt12(mintUrl, [proof], [output], 'bolt12');
+    await wire.customMeltOnchain(mintUrl, [proof], [output], 'onchain', 0);
+    expect(requests.map((body) => body.quote)).toEqual(['bolt11', 'bolt12', 'onchain']);
+    for (const body of requests) {
+      expect((body.inputs as Proof[])[0]?.witness).toBe(proof.witness);
+      expect(JSON.stringify(body)).not.toMatch(/spend_info|spendInfo/);
+      expect(JSON.stringify(body)).not.toContain(bearer.spend_info.k);
+      expect(JSON.stringify(body)).not.toContain(output.spendInfo!.k!);
+    }
   });
 
   it('normalizes wire mint info responses that omit optional method fields', async () => {

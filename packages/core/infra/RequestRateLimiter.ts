@@ -1,6 +1,11 @@
 import { JSONInt } from '@cashu/cashu-ts';
 import type { Logger } from '../logging/Logger.ts';
-import { HttpResponseError, NetworkError, MintOperationError } from '../models/Error';
+import {
+  HttpResponseError,
+  NetworkError,
+  MintOperationError,
+  ProofValidationError,
+} from '../models/Error';
 
 /**
  * A mint request body. cashu-ts may hand over a string it already serialized (NUT-22 blind auth
@@ -23,8 +28,24 @@ interface RateLimiterOptions {
   logger?: Logger;
 }
 
-function stringifyJson(value: unknown, space?: number): string {
-  const body = JSONInt.stringify(value, undefined, space);
+function checkMintField(key: string, value: unknown): unknown {
+  if (
+    value !== undefined &&
+    (key === 'spend_info' || key === 'spendInfo' || key === 'spendInfoJson' || key === 'secretKey')
+  ) {
+    throw new ProofValidationError('Mint request contains private spending information');
+  }
+  return value;
+}
+
+function mintRequestBody(value: MintRequestBody): string {
+  // Inspect NUT-22 signed bytes without rewriting them. Any missed wallet fields must fail
+  // before fetch, even if a future cashu-ts request path bypasses input preparation.
+  if (typeof value === 'string') {
+    JSON.parse(value, checkMintField);
+    return value;
+  }
+  const body = JSONInt.stringify(value, checkMintField);
   if (body === undefined) {
     throw new TypeError('Failed to serialize JSON body');
   }
@@ -105,20 +126,15 @@ export class RequestRateLimiter {
     });
     // Avoid DOM-specific BodyInit type to keep this file platform-agnostic
     let body: unknown | undefined = undefined;
-    let loggedBody: string | undefined = undefined;
     if (requestBody !== undefined) {
       finalHeaders.set('Content-Type', 'application/json');
-      // A pre-serialized body is sent and logged as it is; only an object is serialized here.
-      const preSerialized = typeof requestBody === 'string';
-      body = preSerialized ? requestBody : stringifyJson(requestBody);
-      loggedBody = preSerialized ? requestBody : stringifyJson(requestBody, 2);
+      body = mintRequestBody(requestBody);
     }
 
-    // Log request payload
+    // Bodies can contain bearer material, including in an echo from the mint.
     this.logger?.debug('Mint request', {
       method: init.method || 'GET',
       endpoint,
-      requestBody: loggedBody,
     });
 
     let response: Response;
@@ -147,11 +163,9 @@ export class RequestRateLimiter {
         // leave default errorData
       }
 
-      // Log error response
       this.logger?.debug('Mint response error', {
         endpoint,
         status: response.status,
-        errorData: stringifyJson(errorData, 2),
       });
 
       const hasProtocolError =
@@ -174,15 +188,13 @@ export class RequestRateLimiter {
 
     try {
       const responseData = await parseJsonResponse<T>(response);
-      // Log successful response
       this.logger?.debug('Mint response success', {
         endpoint,
         status: response.status,
-        responseData: stringifyJson(responseData, 2),
       });
       return responseData;
-    } catch (err) {
-      this.logger?.error('Failed to parse HTTP response', err as unknown);
+    } catch {
+      this.logger?.error('Failed to parse HTTP response', { endpoint, status: response.status });
       throw new HttpResponseError('bad response', response.status);
     }
   };

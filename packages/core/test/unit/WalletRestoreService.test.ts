@@ -8,6 +8,14 @@ import {
   type ProofState,
 } from '@cashu/cashu-ts';
 import { describe, it, beforeEach, afterEach, expect, mock } from 'bun:test';
+import {
+  v3Id,
+  v3Keys,
+  v3Proofs,
+  v3Seed,
+  v3Signature,
+  verifiesV3Swap,
+} from '../../../adapter-tests/src/fixtures/v3.ts';
 import { WalletRestoreService } from '../../services/WalletRestoreService';
 import type { ReceiveOperationService } from '../../operations/receive/ReceiveOperationService.ts';
 import type { PreparedReceiveOperation } from '../../operations/receive/ReceiveOperation.ts';
@@ -16,6 +24,7 @@ import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransact
 import { EventBus } from '../../events/EventBus.ts';
 import type { CoreEvents } from '../../events/types.ts';
 import type { MintRequestProvider } from '../../infra/MintRequestProvider';
+import { testMintInfo } from '../fixtures/MintMetadata.ts';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
 describe('WalletRestoreService', () => {
@@ -378,6 +387,43 @@ describe('WalletRestoreService', () => {
   });
 
   describe('restoreKeyset', () => {
+    it('recovers the v3 bearer from its seed and publishes its intact key after commit', async () => {
+      const { bearer } = v3Proofs();
+      const repositories = new MemoryRepositories();
+      const bus = new EventBus<CoreEvents>();
+      const saved: CoreEvents['proofs:saved'][] = [];
+      bus.on('proofs:saved', (event) => {
+        saved.push(event);
+      });
+      const restored = new WalletRestoreService(
+        receive,
+        new RepositoryCoreTransactionRunner(repositories),
+        requestProvider,
+        undefined,
+        bus,
+      );
+      const wallet = new Wallet(mintUrl, { bip39seed: v3Seed, strictCachedKeysets: true });
+      wallet.loadMintFromCache(testMintInfo, {
+        mintUrl,
+        keysets: [{ ...v3Keys, active: true, input_fee_ppk: 0 }],
+      });
+      const issued = OutputData.createSingleDeterministicData(8, v3Seed, 0, v3Id).blindedMessage;
+      wallet.mint.restore = async ({ outputs }) =>
+        outputs.some((output) => output.B_ === issued.B_)
+          ? { outputs: [issued], signatures: [v3Signature(issued.B_)] }
+          : { outputs: [], signatures: [] };
+      wallet.mint.check = async ({ Ys }) => ({
+        states: Ys.map((Y) => ({ Y, state: 'UNSPENT' as const, witness: null })),
+      });
+
+      await restored.restoreKeyset(mintUrl, wallet, v3Id);
+
+      expect(saved).toEqual([{ mintUrl, keysetId: v3Id, proofs: [bearer] }]);
+      expect((await repositories.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(1);
+      const [proof] = await repositories.proofRepository.getAvailableProofs(mintUrl);
+      expect(await verifiesV3Swap(proof!)).toBe(true);
+    }, 30_000);
+
     /**
      * A wallet whose raw NUT-09 replay signs the batches starting at the given counters, reporting
      * the given last signed counter for each, and reports every restored proof unspent.

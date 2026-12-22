@@ -23,6 +23,7 @@ import { describe, it, expect } from 'bun:test';
 import {
   runRepositoryTransactionContract,
   runKeypairAllocationContract,
+  runProofRepositoryContract,
   runAuthSessionRepositoryContract,
 } from '@cashu/coco-adapter-tests';
 import { MyAdapterRepositories } from './src';
@@ -63,10 +64,33 @@ runKeypairAllocationContract(
   },
   { describe, it, expect },
 );
+
+runProofRepositoryContract(
+  { createRepositories: createFreshRepositories },
+  { describe, it, expect },
+);
 ```
 
 The factory is responsible for providing a fresh, isolated repositories
 instance for every test and for cleaning up via `dispose()`.
+
+### Proof persistence and restarts
+
+`runProofRepositoryContract` exercises `ProofRepository.saveProofs` and the proof read paths
+with public Cashu v3 fixtures. Persist the full optional `CoreProof.spend_info` object, including
+tree leaves, in the same transaction as the proof. A nullable `spendInfoJson` column or an
+equivalent JSON value works. Leave it absent on legacy proofs. Preserve
+`SerializedOutput.spendInfo` in all operation plans, including Send reclaim and both Melt plans.
+Treat both fields as private key material.
+
+For a persistent backend, have the factory return `{ repositories, reopen, dispose }`.
+`reopen()` closes the active connection, initializes a new root on the same store and returns
+that root. The combined restart case calls it twice. Keep the store until `dispose()` closes
+the latest root and cleans up. An in-memory implementation can omit `reopen` to test reads on
+the original root. The suite checks transaction rollback and signs a Swap after reloading the
+plan, the proof, and both in sequence. It needs no running mint.
+
+### Transaction contracts
 
 Transaction contract options:
 

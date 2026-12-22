@@ -1,6 +1,8 @@
 import {
   Amount,
   OutputData,
+  classifyNutrootSpendInfo,
+  isBlsKeyset,
   splitAmount,
   type MintKeys,
   type OutputDataCreator,
@@ -167,8 +169,9 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
       positions > 0
         ? { mintUrl: input.mintUrl, keysetId: input.activeKeys.id, counter: next }
         : undefined;
+    const outputData = serializeAllocation(keep, send);
     if (counter) await this.counters.setCounter(counter.mintUrl, counter.keysetId, counter.counter);
-    return { outputData: serializeOutputData({ keep, send }), counter };
+    return { outputData, counter };
   }
 
   async allocateBlank(input: AllocateBlankOutputsInput): Promise<AllocateOutputsResult> {
@@ -195,9 +198,23 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
       keysetId: input.activeKeys.id,
       counter: next,
     };
+    const outputData = serializeAllocation(keep, []);
     await this.counters.setCounter(counter.mintUrl, counter.keysetId, counter.counter);
-    return { outputData: serializeOutputData({ keep, send: [] }), counter };
+    return { outputData, counter };
   }
+}
+
+function serializeAllocation(keep: OutputDataLike[], send: OutputDataLike[]): SerializedOutputData {
+  const plan = serializeOutputData({ keep, send });
+  for (const output of [...plan.keep, ...plan.send]) {
+    if (
+      isBlsKeyset(output.blindedMessage.id) &&
+      classifyNutrootSpendInfo({ spend_info: output.spendInfo }) === 'none'
+    ) {
+      throw new ProofValidationError('Missing spending information for v3 output');
+    }
+  }
+  return plan;
 }
 
 function includeProofFees(amount: Amount, activeKeys: MintKeys, feePpk: number): Amount {

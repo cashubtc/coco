@@ -1308,4 +1308,7 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
     coco_cashu_batch_mint_members:
       '&[operationId+ordinal], &[operationId+mintUrl+quoteId], operationId, [mintUrl+quoteId]',
   });
+
+  // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
+  db.version(37).stores({});
 }

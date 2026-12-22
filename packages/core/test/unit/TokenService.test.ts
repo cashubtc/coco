@@ -39,7 +39,13 @@ describe('TokenService', () => {
         keysets: [],
       })),
     } as unknown as MintService;
-    const service = new TokenService(mintService);
+    const warn = mock(() => {});
+    const service = new TokenService(mintService, {
+      warn,
+      info: mock(),
+      error: mock(),
+      debug: mock(),
+    });
     const token: Token = {
       mint: mintUrl,
       proofs: [
@@ -48,10 +54,16 @@ describe('TokenService', () => {
           amount: Amount.from(1),
           secret: 'secret-v3',
           C: 'C-v3',
+          spend_info: { k: 'wallet-only-spending-key' },
         },
       ],
     };
 
     await expect(service.decodeToken(token, mintUrl)).rejects.toBeInstanceOf(ProofValidationError);
+    await expect(service.decodeToken(token, '')).rejects.toThrow();
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+      /spend_info|wallet-only-spending-key|secret-v3/,
+    );
   });
 });

@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { initializeCoco } from '@cashu/coco-core';
+import { legacyMintPlan, v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { SqlStorageRepositories } from '../repositories.ts';
 import {
   ensureSchemaUpTo,
@@ -61,6 +62,7 @@ const EXPECTED_MIGRATION_IDS = [
   '044_receive_operation_revision',
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
+  '047_proof_spend_info',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1346,6 +1348,53 @@ describe('shared SQL schema migrations', () => {
   );
 });
 
+itWithDatabase(
+  'adds nullable proof spending data and preserves legacy proofs and pending Mint plans',
+  async (db) => {
+    const { script } = v3Proofs();
+    const { mintUrl } = script;
+    await ensureSchemaUpTo(db, '047_proof_spend_info');
+    await db.run(
+      `INSERT INTO coco_cashu_proofs
+      (mintUrl, id, unit, amount, secret, C, state, createdAt, usedByOperationId, createdByOperationId)
+      VALUES (?, '0011223344556677', 'sat', '8', 'legacy', 'C', 'inflight', 1, 'send', 'mint')`,
+      [mintUrl],
+    );
+    const before = await db.get('SELECT * FROM coco_cashu_proofs');
+    expect(before).not.toHaveProperty('spendInfoJson');
+    await db.run(
+      `INSERT INTO coco_cashu_mint_operations
+      (id, mintUrl, quoteId, state, createdAt, updatedAt, method, methodDataJson, amount, unit, request, outputDataJson)
+      VALUES ('pending-mint', ?, 'old-quote', 'pending', 1, 1, 'bolt11', '{}', '8', 'sat', 'lnbc', ?)`,
+      [mintUrl, JSON.stringify(legacyMintPlan)],
+    );
+
+    await ensureSchemaUpTo(db);
+    await ensureSchemaUpTo(db);
+    expect(await db.get('SELECT * FROM coco_cashu_proofs')).toEqual({
+      ...before,
+      spendInfoJson: null,
+    });
+    const { proofRepository, mintOperationRepository } = new SqlStorageRepositories({
+      database: db,
+    });
+    expect(await mintOperationRepository.getById('pending-mint')).toMatchObject({
+      state: 'pending',
+      outputData: legacyMintPlan,
+    });
+    expect(await proofRepository.getProofBySecret(mintUrl, 'legacy')).not.toHaveProperty(
+      'spend_info',
+    );
+    await proofRepository.saveProofs(mintUrl, [script]);
+    const row = await db.get<{ spendInfoJson: string }>(
+      'SELECT spendInfoJson FROM coco_cashu_proofs WHERE secret = ?',
+      [script.secret],
+    );
+    expect(JSON.parse(row!.spendInfoJson)).toEqual(script.spend_info);
+    expect(await proofRepository.getProofBySecret(mintUrl, script.secret)).toEqual(script);
+  },
+);
+
 describe('Batch Mint migration', () => {
   itWithDatabase(
     'adds indexed Batch Mint tables and keeps existing Mint Operations',
@@ -1436,7 +1485,9 @@ describe('pending proof migration', () => {
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'coco_cashu_proofs' ORDER BY name",
       );
       await ensureSchemaUpTo(db);
-      expect(await db.all('SELECT * FROM coco_cashu_proofs')).toEqual(before);
+      expect(await db.all('SELECT * FROM coco_cashu_proofs')).toEqual(
+        before.map((row) => ({ ...row, spendInfoJson: null })),
+      );
       expect(
         (await repositories.counterRepository.getCounter('https://mint.test', 'old'))?.counter,
       ).toBe(47);

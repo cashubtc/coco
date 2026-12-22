@@ -6,11 +6,13 @@ import {
   type OutputDataLike,
   type Proof,
   type SerializedBlindedSignature,
+  type SpendInfo,
   type Token,
 } from '@cashu/cashu-ts';
 import type { CoreProof, ProofState } from './types';
 import type { Logger } from './logging/Logger.ts';
 import { TokenValidationError } from './models/Error.ts';
+import { copySpendInfo, outputSpendInfo } from './proofs/SpendInfo.ts';
 import { normalizeUnit } from './amounts.ts';
 
 // ============================================================================
@@ -34,6 +36,8 @@ export interface SerializedOutput {
   blindingFactor: string; // hex-encoded bigint
   secret: string; // hex-encoded Uint8Array
   ephemeralE?: string;
+  /** Wallet-private v3 spending material. Omitted on legacy outputs. */
+  spendInfo?: SpendInfo;
 }
 
 /**
@@ -96,6 +100,7 @@ function hexToUint8Array(hex: string): Uint8Array {
  * @see {@link https://github.com/cashubtc/coco/blob/master/packages/core/README.md#repository-compatibility | Repository compatibility policy}
  */
 export function serializeOutput(output: OutputDataLike): SerializedOutput {
+  const spendInfo = outputSpendInfo(output);
   return {
     blindedMessage: {
       amount: serializeAmount(output.blindedMessage.amount),
@@ -105,6 +110,7 @@ export function serializeOutput(output: OutputDataLike): SerializedOutput {
     blindingFactor: output.blindingFactor.toString(16),
     secret: uint8ArrayToHex(output.secret),
     ...(output.ephemeralE === undefined ? {} : { ephemeralE: output.ephemeralE }),
+    ...(spendInfo && { spendInfo }),
   };
 }
 
@@ -127,6 +133,8 @@ export function deserializeOutput(serialized: SerializedOutput): OutputData {
     BigInt('0x' + serialized.blindingFactor),
     hexToUint8Array(serialized.secret),
     serialized.ephemeralE,
+    undefined,
+    serialized.spendInfo && copySpendInfo(serialized.spendInfo),
   );
 }
 

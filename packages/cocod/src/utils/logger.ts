@@ -46,7 +46,11 @@ const REDACTED_KEYS = new Set([
   'passphrase',
   'request',
   'recoveryMaterial',
+  'secretKey',
   'seed',
+  'spend_info',
+  'spendInfo',
+  'spendInfoJson',
   'token',
   'xCashuHeader',
 ]);
@@ -277,7 +281,17 @@ function sanitizeValue(value: unknown, key?: string, depth = 0): unknown {
     return value.map((item) => sanitizeValue(item, undefined, depth + 1));
   }
 
-  if (isPlainObject(value)) {
+  if (value instanceof Uint8Array) {
+    return `[Uint8Array:${value.byteLength}]`;
+  }
+
+  // SDK output instances can hold both the structured spending data and the raw secret key.
+  if (
+    isPlainObject(value) ||
+    (value !== null &&
+      typeof value === 'object' &&
+      Object.keys(value).some((key) => REDACTED_KEYS.has(key)))
+  ) {
     const sanitized: Record<string, unknown> = {};
 
     for (const [nestedKey, nestedValue] of Object.entries(value)) {
@@ -289,10 +303,6 @@ function sanitizeValue(value: unknown, key?: string, depth = 0): unknown {
 
   if (typeof value === 'bigint') {
     return value.toString();
-  }
-
-  if (value instanceof Uint8Array) {
-    return `[Uint8Array:${value.byteLength}]`;
   }
 
   return value;

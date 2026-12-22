@@ -28,11 +28,12 @@ import {
 } from '@cashu/coco-adapter-tests';
 import { RepositoryTransactionConflictError } from '@cashu/coco-core/adapter';
 import { runSqlDatabaseContract } from '@cashu/coco-sql-storage/test';
+import { createSqliteStore } from '../../../adapter-tests/src/internal/sqliteStore.ts';
 import { SqliteRepositories as Repositories } from '../index.ts';
 import { SqliteDb } from '../db.ts';
 
-async function createRepositories() {
-  const rawDatabase = new Database(':memory:');
+async function createRepositories(filename = ':memory:') {
+  const rawDatabase = new Database(filename);
   const repositories = new Repositories({ database: rawDatabase });
   await repositories.init();
   return {
@@ -321,7 +322,10 @@ describe('synchronous SQLite contention', () => {
 
 runAuthSessionRepositoryContract({ createRepositories }, { describe, it, expect });
 
-runProofRepositoryContract({ createRepositories }, { describe, it, expect });
+runProofRepositoryContract(
+  { createRepositories: () => createSqliteStore(createRepositories) },
+  { describe, it, expect },
+);
 runKeysetRepositoryContract(
   { createRepositories, createSharedRepositories },
   { describe, it, expect },

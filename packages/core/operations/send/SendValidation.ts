@@ -8,6 +8,7 @@ import type {
   SendOperation,
 } from '@core/operations/send/SendOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { CoreProof } from '@core/types.ts';
 import type {
   ApplySendResultInput,
@@ -149,6 +150,7 @@ function sameProof(left: Proof, right: Proof): boolean {
     left.id === right.id &&
     left.secret === right.secret &&
     left.C === right.C &&
+    sameSpendInfo(left.spend_info, right.spend_info) &&
     Amount.from(left.amount).equals(Amount.from(right.amount)) &&
     left.witness === right.witness &&
     JSON.stringify(left.dleq) === JSON.stringify(right.dleq)

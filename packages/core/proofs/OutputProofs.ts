@@ -3,6 +3,7 @@ import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
 import type { CoreProof } from '@core/types.ts';
 import { getSecretsFromSerializedOutputData, type SerializedOutputData } from '@core/utils.ts';
+import { sameSpendInfo } from './SpendInfo.ts';
 
 export function assertOutputProofs(input: {
   mintUrl: string;
@@ -30,6 +31,7 @@ export function assertOutputProofs(input: {
       {
         id: output.blindedMessage.id,
         amount: Amount.from(output.blindedMessage.amount),
+        spendInfo: output.spendInfo,
       },
     ]),
   );
@@ -38,6 +40,7 @@ export function assertOutputProofs(input: {
     if (
       !output ||
       proof.id !== output.id ||
+      !sameSpendInfo(proof.spend_info, output.spendInfo) ||
       !Amount.from(proof.amount).equals(output.amount) ||
       proof.mintUrl !== input.mintUrl ||
       normalizeUnit(proof.unit) !== normalizeUnit(input.unit) ||

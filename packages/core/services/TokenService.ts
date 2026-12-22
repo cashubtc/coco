@@ -21,12 +21,12 @@ export class TokenService {
    */
   async decodeToken(token: Token | string, mintUrl: string, expectedUnit?: string): Promise<Token> {
     if (!token) {
-      this.logger?.warn('No token provided for decoding', { token });
+      this.logger?.warn('No token provided for decoding');
       throw new TokenValidationError('Token is required');
     }
 
     if (!mintUrl) {
-      this.logger?.warn('No mint URL provided for token decoding', { token });
+      this.logger?.warn('No mint URL provided for token decoding');
       throw new TokenValidationError('Mint URL is required for token decoding');
     }
 
@@ -38,7 +38,6 @@ export class TokenService {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unable to retrieve mint keysets';
       this.logger?.warn('Failed to get updated keysets for mint', {
-        token,
         mintUrl,
         err: errMsg,
       });
@@ -49,7 +48,7 @@ export class TokenService {
       return decodeTokenWithKeysets(token, mintKeysets, expectedUnit);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unknown error during token decoding';
-      this.logger?.warn('Failed to decode token', { token, mintUrl, err: errMsg });
+      this.logger?.warn('Failed to decode token', { mintUrl });
       throw new ProofValidationError(errMsg);
     }
   }

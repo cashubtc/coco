@@ -37,6 +37,7 @@ function rowToProof(r: ProofRow): CoreProof {
     C: r.C,
     ...(r.dleqJson ? { dleq: JSON.parse(r.dleqJson) } : {}),
     ...(r.witness ? { witness: JSON.parse(r.witness) } : {}),
+    ...(r.spendInfoJson != null ? { spend_info: JSON.parse(r.spendInfoJson) } : {}),
   };
   return {
     ...base,
@@ -80,6 +81,7 @@ export class IdbProofRepository implements ProofRepository {
           C: p.C,
           dleqJson: p.dleq ? JSON.stringify(p.dleq) : null,
           witness: p.witness ? JSON.stringify(p.witness) : null,
+          ...(p.spend_info ? { spendInfoJson: JSON.stringify(p.spend_info) } : {}),
           state: p.state,
           createdAt: now,
           usedByOperationId: p.usedByOperationId ?? null,
