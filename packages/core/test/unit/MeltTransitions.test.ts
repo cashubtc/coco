@@ -197,10 +197,10 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
     );
   }
 
-  async function saveReadyProof(amount: number, secret = `input-${amount}`) {
+  async function saveReadyProof(amount: number, secret = `input-${amount}`, id = keysetId) {
     await repositories.proofRepository.saveProofs(mintUrl, [
       {
-        id: keysetId,
+        id,
         amount: Amount.from(amount),
         secret,
         C: testMintKeypairs['1'],
@@ -889,17 +889,24 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
     }
   });
 
-  it('includes the future Melt input fee in pre-swap send outputs', async () => {
-    await repositories.keysetRepository.updateKeyset({
+  async function feeInput(amount: number, feePpk: number, operationId?: string) {
+    const id = testMintKeysetId('sat', { input_fee_ppk: feePpk });
+    await repositories.keysetRepository.addKeyset({
       mintUrl,
-      id: keysetId,
+      id,
       unit: 'sat',
       active: true,
-      feePpk: 100,
+      feePpk,
+      keypairs: testMintKeypairs,
     });
-    await saveReadyProof(16);
+    await saveReadyProof(amount, undefined, id);
+    return { ...input(operationId), activeKeys: { id, unit: 'sat', keys: testMintKeypairs } };
+  }
 
-    const prepared = await runner.run((tx) => tx.perform(prepareMelt, input()));
+  it('includes the future Melt input fee in pre-swap send outputs', async () => {
+    const request = await feeInput(16, 100);
+
+    const prepared = await runner.run((tx) => tx.perform(prepareMelt, request));
     const outputs = deserializeOutputData(prepared.operation.swapOutputData!);
     const keepAmount = Amount.sum(outputs.keep.map((output) => output.blindedMessage.amount));
     const sendAmount = Amount.sum(outputs.send.map((output) => output.blindedMessage.amount));
@@ -918,17 +925,10 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
   ] as const)(
     'funds both pre-swap and future Melt input fees from a %i-sat proof',
     async (inputAmount, expectedKeep) => {
-      await repositories.keysetRepository.updateKeyset({
-        mintUrl,
-        id: keysetId,
-        unit: 'sat',
-        active: true,
-        feePpk: 500,
-      });
       await saveQuote('UNPAID', 1_000, [], { amount: 2, feeReserve: 0 });
-      await saveReadyProof(inputAmount);
+      const request = await feeInput(inputAmount, 500);
 
-      const prepared = await runner.run((tx) => tx.perform(prepareMelt, input()));
+      const prepared = await runner.run((tx) => tx.perform(prepareMelt, request));
       const outputs = deserializeOutputData(prepared.operation.swapOutputData!);
       const keepAmount = Amount.sum(outputs.keep.map((output) => output.blindedMessage.amount));
       const sendAmount = Amount.sum(outputs.send.map((output) => output.blindedMessage.amount));
@@ -944,38 +944,26 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
   );
 
   it('rejects a pre-swap that cannot fund both input fees before reserving or allocating', async () => {
-    await repositories.keysetRepository.updateKeyset({
-      mintUrl,
-      id: keysetId,
-      unit: 'sat',
-      active: true,
-      feePpk: 500,
-    });
     await saveQuote('UNPAID', 1_000, [], { amount: 2, feeReserve: 0 });
-    await saveReadyProof(3);
+    const request = await feeInput(3, 500, 'insufficient-both-fees');
 
-    await expect(
-      runner.run((tx) => tx.perform(prepareMelt, input('insufficient-both-fees'))),
-    ).rejects.toThrow('Melt amount is not sufficient after fees');
+    await expect(runner.run((tx) => tx.perform(prepareMelt, request))).rejects.toThrow(
+      'Melt amount is not sufficient after fees',
+    );
 
     expect(
       (await repositories.proofRepository.getProofBySecret(mintUrl, 'input-3'))?.usedByOperationId,
     ).toBeUndefined();
-    expect(await repositories.counterRepository.getCounter(mintUrl, keysetId)).toBeNull();
+    expect(
+      await repositories.counterRepository.getCounter(mintUrl, request.activeKeys.id),
+    ).toBeNull();
     expect(await repositories.meltOperationRepository.getById('insufficient-both-fees')).toBeNull();
   });
 
   it('finds the smallest stable future Melt fee when denomination counts are non-monotonic', async () => {
-    await repositories.keysetRepository.updateKeyset({
-      mintUrl,
-      id: keysetId,
-      unit: 'sat',
-      active: true,
-      feePpk: 1001,
-    });
-    await saveReadyProof(16);
+    const request = await feeInput(16, 1001);
 
-    const prepared = await runner.run((tx) => tx.perform(prepareMelt, input()));
+    const prepared = await runner.run((tx) => tx.perform(prepareMelt, request));
     const outputs = deserializeOutputData(prepared.operation.swapOutputData!);
     const sendAmount = Amount.sum(outputs.send.map((output) => output.blindedMessage.amount));
 

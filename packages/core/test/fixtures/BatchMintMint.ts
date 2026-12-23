@@ -1,9 +1,12 @@
 import {
   Amount,
   createBlindSignature,
+  createBlindSignatureBls,
   createNewMintKeys,
   hashToCurve,
+  isBlsKeyset,
   pointFromHex,
+  pointFromHexG1,
   serializeMintKeys,
   schnorrVerifyDigest,
   verifyMintQuoteSignature,
@@ -425,14 +428,14 @@ export class FakeBatchMint {
   private sign(outputs: WireOutput[]): WireSignature[] {
     return outputs.map((output) => {
       const keyset = this.keysets.find(({ keys }) => keys.keysetId === output.id)!;
+      const privateKey = keyset.keys.privKeys[String(output.amount)]!;
+      const signed = isBlsKeyset(output.id)
+        ? createBlindSignatureBls(pointFromHexG1(output.B_), privateKey, output.id)
+        : createBlindSignature(pointFromHex(output.B_), privateKey, output.id);
       const signature = {
         id: output.id,
         amount: Number(output.amount),
-        C_: createBlindSignature(
-          pointFromHex(output.B_),
-          keyset.keys.privKeys[String(output.amount)]!,
-          output.id,
-        ).C_.toHex(true),
+        C_: signed.C_.toHex(true),
       };
       this.signed.set(output.B_, signature);
       return signature;

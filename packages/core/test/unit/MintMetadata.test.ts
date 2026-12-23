@@ -1,5 +1,7 @@
+import { Amount, deriveKeysetId, type MintKeys } from '@cashu/cashu-ts';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { v3Id, v3Keys } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
@@ -15,6 +17,7 @@ import {
   createMintServiceForMetadata,
 } from '../fixtures/MintMetadataRefresh.ts';
 import { StoredMintQueries } from '../../mints/MintMetadata.ts';
+import { KeysetVerificationError, ProofValidationError } from '../../models/Error.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -66,6 +69,178 @@ describe.each(['memory', 'sqlite'] as const)(
     });
 
     afterEach(() => database?.close());
+
+    it('isolates malformed numeric metadata without retiring a previously verified keyset', async () => {
+      await repositories.mintRepository.addNewMint(original);
+      await repositories.keysetRepository.addKeyset(keyset);
+      const current = testMintKeysetId('sat', { input_fee_ppk: 100 });
+      const provider = new MintRequestProvider();
+      provider.getRequestFn =
+        () =>
+        async <T>({ endpoint }: { endpoint: string }): Promise<T> => {
+          if (endpoint.endsWith('/info')) return testMintInfo as T;
+          if (endpoint.endsWith('/keysets'))
+            return {
+              keysets: [
+                { id: keyset.id, unit: 'sat', active: false, input_fee_ppk: -1 },
+                { id: v3Id, unit: 'sat', active: true, final_expiry: 'not-a-number' },
+                { id: current, unit: 'sat', active: true, input_fee_ppk: '100' },
+              ],
+            } as T;
+          expect(endpoint).toBe(`${mintUrl}/v1/keys/${current}`);
+          return { keysets: [{ id: current, unit: 'sat', keys: testMintKeypairs }] } as T;
+        };
+      const observed = await new MintAdapter(provider).fetchMintMetadata(
+        mintUrl,
+        await repositories.keysetRepository.getKeysetsByMintUrl(mintUrl),
+      );
+      expect(observed.advertisedKeysetIds).toEqual([keyset.id, current]);
+      expect(observed.keysets.map(({ id }) => id)).toEqual([current]);
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      const { metadata } = await runner.run((tx) => tx.mintMetadata.applyObservation(observed));
+      expect(metadata.keysets.find(({ id }) => id === keyset.id)).toMatchObject({
+        active: true,
+        feePpk: 0,
+      });
+      expect(metadata.keysets.find(({ id }) => id === current)).toMatchObject({
+        active: true,
+        feePpk: 100,
+      });
+    });
+
+    it('checks individual key responses and isolates bad advertisements during refresh', async () => {
+      const badSecp = { 1: '02' + '00'.repeat(32) };
+      const badG2 = { 1: 'c0' + '00'.repeat(95) };
+      const invalid = [
+        { id: deriveKeysetId(badSecp), keys: badSecp },
+        { id: deriveKeysetId(badG2, { versionByte: 2 }), keys: badG2 },
+        { id: '03' + v3Id.slice(2), keys: testMintKeypairs },
+        { id: 'ff' + v3Id.slice(2), keys: testMintKeypairs },
+      ];
+      const entries: MintKeys[] = [
+        { id: keyset.id, keys: testMintKeypairs },
+        v3Keys,
+        ...invalid,
+      ].map((entry) => ({ ...entry, unit: 'sat' }));
+      const requested: string[] = [];
+      const provider = new MintRequestProvider();
+      provider.getRequestFn =
+        () =>
+        async <T>({ endpoint }: { endpoint: string }): Promise<T> => {
+          if (endpoint.endsWith('/info')) return testMintInfo as T;
+          if (endpoint.endsWith('/keysets'))
+            return {
+              keysets: entries.map(({ id, unit }) => ({ id, unit, active: true })),
+            } as T;
+          const id = endpoint.split('/').at(-1)!;
+          requested.push(id);
+          return { keysets: entries.filter((entry) => entry.id === id) } as T;
+        };
+      const remote = new MintAdapter(provider);
+      const metadata = { id: v3Id, unit: 'sat', active: true };
+      await expect(
+        remote.fetchKeysForId(mintUrl, { ...metadata, final_expiry: 1 }),
+      ).resolves.toEqual(v3Keys.keys);
+      for (const change of [{ input_fee_ppk: 1 }, { unit: 'usd' }, ...invalid]) {
+        await expect(
+          remote.fetchKeysForId(mintUrl, { ...metadata, ...change }),
+        ).rejects.toBeInstanceOf(KeysetVerificationError);
+      }
+
+      // The pre-existing invalid point still derives its ID, so ID-only reuse would accept it.
+      const badId = invalid[0]!.id;
+      await repositories.keysetRepository.addKeyset({ ...keyset, id: badId, keypairs: badSecp });
+      requested.length = 0;
+      const result = await remote.fetchMintMetadata(
+        mintUrl,
+        await repositories.keysetRepository.getKeysetsByMintUrl(mintUrl),
+      );
+      expect(requested.sort()).toEqual([keyset.id, badId].sort());
+      expect(result.keysets.map(({ id }) => id)).toEqual([keyset.id]);
+      expect(result.advertisedKeysetIds).toContain(badId);
+      expect(result.advertisedKeysetIds).not.toContain(v3Id);
+    });
+
+    it('keeps stored v3 keys out of committed and superseded public snapshots', async () => {
+      await repositories.mintRepository.addNewMint(original);
+      await repositories.keysetRepository.addKeyset({ ...keyset, id: v3Id, keypairs: v3Keys.keys });
+      const queries = new StoredMintQueries(
+        repositories.mintRepository,
+        repositories.keysetRepository,
+      );
+      expect((await queries.getMetadata(mintUrl))?.keysets).toEqual([]);
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      for (const applied of [true, false]) {
+        const result = await runner.run((tx) => tx.mintMetadata.applyObservation(observation));
+        expect(result.applied).toBe(applied);
+        expect(result.metadata.keysets.map(({ id }) => id)).toEqual([keyset.id]);
+      }
+      expect((await repositories.keysetRepository.getKeysetById(mintUrl, v3Id))?.active).toBe(true);
+    });
+
+    it('distinguishes verified retirement from ineligible and unverifiable output keys', async () => {
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      const stored = { ...keyset, id: v3Id, keypairs: v3Keys.keys };
+      await repositories.keysetRepository.addKeyset(stored);
+      const check = (allowV3: boolean) =>
+        runner.run((tx) => tx.outputs.assertActiveKeys(mintUrl, 'sat', v3Keys, { allowV3 }));
+      const inactive = (allowV3: boolean) =>
+        runner.run((tx) =>
+          tx.mintMetadata.findInactiveKeysets(mintUrl, 'sat', [v3Id], { allowV3 }),
+        );
+      await check(true);
+      await expect(check(false)).rejects.toBeInstanceOf(ProofValidationError);
+      expect(await inactive(true)).toEqual([]);
+      await repositories.keysetRepository.updateKeyset({ ...stored, active: false });
+      expect(await inactive(true)).toEqual([v3Id]);
+      await expect(inactive(false)).rejects.toBeInstanceOf(ProofValidationError);
+      await repositories.keysetRepository.updateKeyset({ ...stored, active: false, feePpk: 10 });
+      await expect(inactive(true)).rejects.toBeInstanceOf(ProofValidationError);
+      await repositories.keysetRepository.updateKeyset({ ...stored, feePpk: 10 });
+      await expect(check(true)).rejects.toBeInstanceOf(ProofValidationError);
+    });
+
+    it('never allocates, prices or retires a plan on an invalid point with a matching ID', async () => {
+      const runner = new RepositoryCoreTransactionRunner(repositories);
+      const keys = { 1: 'c0' + '00'.repeat(95) };
+      const id = deriveKeysetId(keys, { versionByte: 2 });
+      const stored = { ...keyset, id, keypairs: keys };
+      await repositories.keysetRepository.addKeyset(stored);
+      const { unit } = keyset;
+      const policy = { allowV3: true };
+      const activeKeys = { id, keys, unit };
+      const input = {
+        mintUrl,
+        unit,
+        activeKeys,
+        policy,
+        seed: new Uint8Array(64),
+        amount: Amount.from(1),
+      };
+      await expect(
+        runner.run((tx) => tx.outputs.assertActiveKeys(mintUrl, unit, activeKeys, policy)),
+      ).rejects.toBeInstanceOf(ProofValidationError);
+      await expect(runner.run((tx) => tx.outputs.includeInputFees(input))).rejects.toBeInstanceOf(
+        ProofValidationError,
+      );
+      await expect(runner.run((tx) => tx.outputs.allocateBlank(input))).rejects.toBeInstanceOf(
+        ProofValidationError,
+      );
+      await expect(
+        runner.run((tx) =>
+          tx.outputs.allocate({
+            ...input,
+            keepAmount: input.amount,
+            sendAmount: Amount.zero(),
+          }),
+        ),
+      ).rejects.toBeInstanceOf(ProofValidationError);
+      expect(await repositories.counterRepository.getCounter(mintUrl, id)).toBeNull();
+      await repositories.keysetRepository.updateKeyset({ ...stored, active: false });
+      await expect(
+        runner.run((tx) => tx.mintMetadata.findInactiveKeysets(mintUrl, unit, [id], policy)),
+      ).rejects.toBeInstanceOf(ProofValidationError);
+    });
 
     for (const failWrite of [false, true]) {
       it(`backfills verified keys through stale refresh (persistence failure: ${failWrite})`, async () => {
@@ -405,7 +580,9 @@ describe.each(['memory', 'sqlite'] as const)(
         keypairs: testMintKeypairs,
       });
       expect(
-        await runner.run((tx) => tx.mintMetadata.findInactiveKeysets(mintUrl, 'sat', [keyset.id])),
+        await runner.run((tx) =>
+          tx.mintMetadata.findInactiveKeysets(mintUrl, 'sat', [keyset.id], { allowV3: true }),
+        ),
       ).toEqual([keyset.id]);
       await runner.run((tx) =>
         tx.mintMetadata.applyObservation({ ...observation, observedAt: 22, keysets: [keyset] }),

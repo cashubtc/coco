@@ -79,10 +79,14 @@ export const prepareMelt = defineTransition<PrepareMeltInput, PrepareMeltResult>
 
     const feeReserve = getFeeReserve(quote, input);
     const required = quote.amount.add(feeReserve);
-    const swapAmount = await tx.outputs.includeInputFees({
+    const outputKeys = {
       mintUrl,
       unit,
       activeKeys: input.activeKeys,
+      policy: { allowV3: true },
+    };
+    const swapAmount = await tx.outputs.includeInputFees({
+      ...outputKeys,
       amount: required,
     });
     const reservation = await tx.proofs.selectAndReserveForMelt({
@@ -101,9 +105,7 @@ export const prepareMelt = defineTransition<PrepareMeltInput, PrepareMeltResult>
 
     const meltInputAmount = reservation.needsSwap ? swapAmount : reservation.inputAmount;
     const changeAllocation = await tx.outputs.allocateBlank({
-      mintUrl,
-      unit,
-      activeKeys: input.activeKeys,
+      ...outputKeys,
       seed: input.seed,
       amount: meltInputAmount.subtract(quote.amount),
     });
@@ -113,9 +115,7 @@ export const prepareMelt = defineTransition<PrepareMeltInput, PrepareMeltResult>
     if (reservation.needsSwap) {
       const keepAmount = reservation.inputAmount.subtract(swapAmount).subtract(swapFee);
       const swapAllocation = await tx.outputs.allocate({
-        mintUrl,
-        unit,
-        activeKeys: input.activeKeys,
+        ...outputKeys,
         seed: input.seed,
         keepAmount,
         sendAmount: swapAmount,
@@ -175,6 +175,7 @@ export const beginMeltExecution = defineTransition<
     current.mintUrl,
     current.unit,
     getOutputKeysetIds(current.changeOutputData, current.swapOutputData),
+    { allowV3: true },
   );
   if (inactiveKeysetIds.length > 0) {
     throw new OutputKeysetInactiveError('melt', current.id, current.mintUrl, inactiveKeysetIds);

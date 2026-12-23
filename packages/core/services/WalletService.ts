@@ -17,7 +17,14 @@ import type { Logger } from '../logging/Logger.ts';
 import type { SeedService } from './SeedService.ts';
 import type { MintRequestProvider } from '../infra/MintRequestProvider.ts';
 import { DEFAULT_UNIT, normalizeUnit } from '../amounts.ts';
-import { normalizeKeysetUnit, toCachedKeyset } from '../proofs/KeysetSelection.ts';
+import { ProofValidationError } from '../models/Error.ts';
+import {
+  normalizeKeysetUnit,
+  selectActiveOutputKeyset,
+  toCachedKeyset,
+  type OutputKeysetPolicy,
+} from '../proofs/KeysetSelection.ts';
+import { fromMintKeyset } from '../proofs/KeysetValidation.ts';
 import { normalizeMintUrl } from '../utils.ts';
 
 interface CachedWallet {
@@ -104,6 +111,7 @@ export class WalletService {
     mintUrl: string,
     unit: string,
     defer?: DeferPublication,
+    policy: OutputKeysetPolicy = { allowV3: true },
   ): Promise<{
     wallet: Wallet;
     keysetId: string;
@@ -113,26 +121,18 @@ export class WalletService {
   }> {
     const normalizedUnit = normalizeUnit(unit);
     const wallet = await this.getWallet(mintUrl, normalizedUnit, defer);
-    const keyset = wallet.keyChain.getCheapestKeyset();
-    const mintKeys = keyset.toMintKeys();
-    const mintKeyset = keyset.toMintKeyset();
-
-    if (mintKeys === null) {
-      throw new Error('MintKeys is null. Cannot return a valid response.');
-    }
-
-    const keysetUnit = normalizeKeysetUnit(mintKeyset.unit);
-    if (keysetUnit !== normalizedUnit) {
-      throw new Error(
-        `Active keyset ${keyset.id} unit ${keysetUnit} does not match requested unit ${normalizedUnit}`,
-      );
-    }
+    // Choose from the exact Wallet Instance snapshot, even if a refresh raced this read.
+    const url = normalizeMintUrl(mintUrl);
+    const keysets = wallet.keyChain
+      .getKeysets()
+      .map((keyset) => fromMintKeyset(url, keyset.toMintKeyset(), keyset.keys));
+    const keys = selectActiveOutputKeyset(url, normalizedUnit, keysets, policy);
 
     return {
       wallet,
-      keysetId: keyset.id,
-      keyset: mintKeyset,
-      keys: mintKeys,
+      keysetId: keys.id,
+      keyset: wallet.keyChain.getKeyset(keys.id).toMintKeyset(),
+      keys,
       unit: normalizedUnit,
     };
   }
@@ -217,7 +217,7 @@ export class WalletService {
     );
 
     if (validKeysets.length === 0) {
-      throw new Error(
+      throw new ProofValidationError(
         `No valid keysets found for mint ${normalizedMintUrl} and unit ${normalizedUnit}`,
       );
     }

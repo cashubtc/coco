@@ -21,7 +21,11 @@ import type { MintSwapOperation } from './MintSwapOperation.ts';
 import { isMintSwapAutomaticState, isMintSwapTerminalState } from './MintSwapOperation.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import type { MintScopedLock } from '../MintScopedLock.ts';
-import { createKeyChain, normalizeKeysetUnit } from '../../proofs/KeysetSelection.ts';
+import {
+  assertUniformMintOutputKeysets,
+  mintOutputPolicy,
+  selectActiveOutputKeyset,
+} from '../../proofs/KeysetSelection.ts';
 import { generateSubId, getSecretsFromSerializedOutputData } from '../../utils.ts';
 import { OperationInProgressError, ProofValidationError } from '../../models/Error.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
@@ -394,30 +398,20 @@ export class MintSwapOperationService {
       parent.destinationMintUrl,
       this.deferPublication(parent.id),
     );
-    if (
-      !(
-        [
-          [source, sourceKeysetId],
-          [destination, destinationKeysetId],
-        ] as const
-      ).every(([metadata, keysetId]) =>
-        metadata.keysets.some(
-          (keyset) =>
-            keyset.active &&
-            normalizeKeysetUnit(keyset.unit) === 'sat' &&
-            (keysetId === undefined || keyset.id === keysetId),
-        ),
-      )
-    )
-      throw new ProofValidationError('Mint Swap active keys are unavailable');
-    const sourceKeys = createKeyChain(parent.sourceMintUrl, 'sat', source.keysets)
-      .getKeyset(sourceKeysetId)
-      .toMintKeys();
-    const destinationKeys = createKeyChain(parent.destinationMintUrl, 'sat', destination.keysets)
-      .getKeyset(destinationKeysetId)
-      .toMintKeys();
-    if (!sourceKeys || !destinationKeys)
-      throw new ProofValidationError('Mint Swap active keys are unavailable');
+    const sourceKeys = selectActiveOutputKeyset(parent.sourceMintUrl, 'sat', source.keysets, {
+      allowV3: true,
+      requiredKeysetId: sourceKeysetId,
+    });
+    // Mint Swap always creates a locked destination quote and verifies ownership in scope.
+    const destinationKeys = selectActiveOutputKeyset(
+      parent.destinationMintUrl,
+      'sat',
+      destination.keysets,
+      {
+        allowV3: true,
+        requiredKeysetId: destinationKeysetId,
+      },
+    );
     return { sourceKeys, destinationKeys };
   }
 
@@ -715,6 +709,7 @@ export class MintSwapOperationService {
       );
       if (parent.state !== 'destination_pending' || child?.state !== 'executing') return parent;
       const operation = child as ExecutingMintOperation<'bolt11'>;
+      assertUniformMintOutputKeysets(operation.outputData, mintOutputPolicy([operation]));
       const handler = this.dependencies.mintHandlerProvider.get('bolt11');
       const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,

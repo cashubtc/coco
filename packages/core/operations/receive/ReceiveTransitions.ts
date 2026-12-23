@@ -53,6 +53,7 @@ export const prepareReceive = defineTransition(
       mintUrl: operation.mintUrl,
       unit: operation.unit,
       activeKeys: input.activeKeys,
+      policy: { allowV3: true },
       seed: input.seed,
       keepAmount: operation.amount.subtract(fee),
       sendAmount: Amount.zero(),
@@ -87,6 +88,7 @@ export const beginReceiveExecution = defineTransition(
       current.mintUrl,
       current.unit,
       getOutputKeysetIds(current.outputData),
+      { allowV3: true },
     );
     if (inactiveKeysetIds.length > 0) {
       throw new OutputKeysetInactiveError(

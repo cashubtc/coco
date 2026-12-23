@@ -4,7 +4,8 @@ import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { Amount, createNewMintKeys } from '@cashu/cashu-ts';
+import { Amount, createNewMintKeys, deriveKeysetId, serializeMintKeys } from '@cashu/cashu-ts';
+import { v3Id, v3Keys, v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { afterEach, describe, expect, it, setSystemTime } from 'bun:test';
 import {
   MintOperationError,
@@ -143,6 +144,76 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     );
     return { sender, receiver: await setup({ mint: sender.mint }), token };
   };
+
+  it.each([12000, 12999])(
+    'refreshes after %i and skips unknown versions, unusable points and v3',
+    async (code) => {
+      const h = await setup();
+      await fund(h, 'fund', 8);
+      const prepared = await h.coco.ops.send.prepare({ mintUrl, amount: 3 });
+      h.mint.rotateSatKeyset();
+      const current = h.mint.keysetId();
+      const unknown = '03' + current.slice(2);
+      h.mint.advertisedKeysets.push({ id: unknown, unit: 'sat', active: true, input_fee_ppk: 0 });
+      const bad = createNewMintKeys(4, new Uint8Array(32).fill(10));
+      bad.pubKeys['1'] = new Uint8Array(33);
+      bad.pubKeys['1'][0] = 2;
+      bad.keysetId = deriveKeysetId(serializeMintKeys(bad.pubKeys));
+      const bls = createNewMintKeys(4, new Uint8Array(32).fill(11), { versionByte: 2 });
+      h.mint.keysets.push(
+        { unit: 'sat', keys: bad, active: true },
+        { unit: 'sat', keys: bls, active: true },
+      );
+      h.mint.swapRejections.push({ code });
+      expectMintError(
+        await h.coco.ops.send.execute(prepared.id).catch((error: unknown) => error),
+        code,
+      );
+
+      const start = h.mint.requests.length;
+      await fund(h, 'next', 4);
+      expect(paths(h, start)).toEqual([
+        ...metadataRefresh,
+        `/v1/keys/${current}`,
+        `/v1/keys/${bad.keysetId}`,
+        '/v1/mint/bolt11',
+      ]);
+      const stored = await h.repo.keysetRepository.getKeysetsByMintUrl(mintUrl);
+      expect(
+        stored.filter((keyset) => keyset.active && keyset.unit === 'sat').map(({ id }) => id),
+      ).toEqual([current]);
+      for (const id of [unknown, bad.keysetId, bls.keysetId])
+        expect(stored.some((keyset) => keyset.id === id)).toBe(false);
+    },
+  );
+
+  it('refuses v3 tokens and new outputs after a timed refresh leaves only v3 active', async () => {
+    const h = await setup();
+    await h.repo.keysetRepository.addKeyset({
+      mintUrl,
+      unit: 'sat',
+      id: v3Id,
+      active: true,
+      feePpk: 0,
+      keypairs: v3Keys.keys,
+    });
+    await expect(
+      h.coco.wallet.receive({ mint: mintUrl, unit: 'sat', proofs: [v3Proofs().bearer] }),
+    ).rejects.toThrow('BLS v3 keysets are not supported');
+    h.mint.keysets.find(({ unit }) => unit === 'sat')!.active = false;
+    h.mint.advertisedKeysets.push({ id: v3Id, unit: 'sat', active: true, input_fee_ppk: 0 });
+    await h.quote({ quote: 'q', method: 'bolt11', amount: 4, amountPaid: 4 });
+    setSystemTime(new Date(Date.now() + 6 * 60_000));
+    const start = h.mint.requests.length;
+    await expect(
+      h.coco.ops.mint.prepare({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+        amount: 4,
+      }),
+    ).rejects.toBeInstanceOf(ProofValidationError);
+    expect(paths(h, start)).toEqual(metadataRefresh);
+    expect(await h.repo.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
+  });
 
   it('fails a Send with the mint error, releases inputs, and refreshes lazily on the next operation (same second)', async () => {
     const h = await setup();
@@ -623,6 +694,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     'last active keyset',
     'interrupted Restore',
     'omitted keyset',
+    'historical base64 ID',
   ] as const)('restores a complete Mint without issuance (%s)', async (mode) => {
     const h = await setup();
     await h.quote({ quote: 'q-complete-retired', method: 'bolt11', amount: 8, amountPaid: 8 });
@@ -630,6 +702,22 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
       quote: { mintUrl, method: 'bolt11', quoteId: 'q-complete-retired' },
       amount: 8,
     });
+    if (mode === 'historical base64 ID') {
+      // Reconstruct a pre-upgrade request already issued using these same signing keys.
+      const { keys } = h.mint.keysets.find(({ unit }) => unit === 'sat')!;
+      const keypairs = serializeMintKeys(keys.pubKeys);
+      keys.keysetId = deriveKeysetId(keypairs, { isDeprecatedBase64: true });
+      await h.repo.keysetRepository.addKeyset({
+        mintUrl,
+        id: keys.keysetId,
+        unit: 'sat',
+        keypairs,
+        active: false,
+        feePpk: 0,
+      });
+      for (const output of operation.outputData.keep) output.blindedMessage.id = keys.keysetId;
+      await h.repo.mintOperationRepository.update(operation);
+    }
     const originalKeyset = h.mint.keysetId();
 
     const issueRes = await fetch(`${mintUrl}/v1/mint/bolt11`, {

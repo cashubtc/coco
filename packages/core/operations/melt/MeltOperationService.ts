@@ -31,7 +31,6 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils';
-import { ProofValidationError } from '../../models/Error';
 import type { MintAdapter } from '@core/infra';
 import type { MeltHandlerProvider } from '../../infra/handlers/melt';
 import { MintScopedLock } from '../MintScopedLock';
@@ -51,7 +50,7 @@ import {
   prepareMelt,
   releaseMeltAfterNonPayment,
 } from './MeltTransitions.ts';
-import { createKeyChain } from '../../proofs/KeysetSelection.ts';
+import { selectActiveOutputKeyset } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
 type MeltOperationQueries = Pick<
@@ -181,11 +180,11 @@ export class MeltOperationService {
     const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
     try {
       const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
-      const activeKeys = createKeyChain(quote.mintUrl, quote.unit, metadata.keysets)
-        .getCheapestKeyset()
-        .toMintKeys();
-      if (!activeKeys) throw new ProofValidationError('Active keyset is missing mint keys');
+      const activeKeys = selectActiveOutputKeyset(quote.mintUrl, quote.unit, metadata.keysets, {
+        allowV3: true,
+      });
       const seed = await this.dependencies.loadSeed();
+      const methodData = this.methodDataFromMeltQuote(quote, options);
       const now = Date.now();
       const result = await this.runChecked(
         quote,
@@ -194,7 +193,7 @@ export class MeltOperationService {
             operationId,
             mintUrl: quote.mintUrl,
             method: quote.method,
-            methodData: this.methodDataFromMeltQuote(quote, options),
+            methodData,
             quoteId: quote.quoteId,
             unit: quote.unit,
             activeKeys,

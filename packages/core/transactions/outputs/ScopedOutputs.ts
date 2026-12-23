@@ -11,14 +11,18 @@ import {
 import { normalizeUnit } from '@core/amounts.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
-import { normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
+import { isEligibleOutputKeyset, type OutputKeysetPolicy } from '@core/proofs/KeysetSelection.ts';
 import type { CounterRepository, KeysetRepository } from '@core/repositories';
 import { normalizeMintUrl, serializeOutputData, type SerializedOutputData } from '@core/utils.ts';
 
-export interface AllocateOutputsInput {
+interface OutputKeysetInput {
   mintUrl: string;
   unit: string;
   activeKeys: MintKeys;
+  policy: OutputKeysetPolicy;
+}
+
+export interface AllocateOutputsInput extends OutputKeysetInput {
   seed: Uint8Array;
   keepAmount: Amount;
   sendAmount: Amount;
@@ -32,10 +36,7 @@ export interface AllocateOutputsResult {
   counter?: Counter;
 }
 
-export interface AllocateBlankOutputsInput {
-  mintUrl: string;
-  unit: string;
-  activeKeys: MintKeys;
+export interface AllocateBlankOutputsInput extends OutputKeysetInput {
   seed: Uint8Array;
   /** Maximum change value the blank outputs must be able to represent. */
   amount: Amount;
@@ -50,14 +51,14 @@ export interface ScopedOutputs {
     nextCounter: number,
   ): Promise<Counter | undefined>;
   getCounter(mintUrl: string, keysetId: string): Promise<Counter | null>;
-  assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void>;
+  assertActiveKeys(
+    mintUrl: string,
+    unit: string,
+    activeKeys: MintKeys,
+    policy: OutputKeysetPolicy,
+  ): Promise<void>;
   /** Calculate the proof amount whose spendable value covers `amount` after input fees. */
-  includeInputFees(input: {
-    mintUrl: string;
-    unit: string;
-    activeKeys: MintKeys;
-    amount: Amount;
-  }): Promise<Amount>;
+  includeInputFees(input: OutputKeysetInput & { amount: Amount }): Promise<Amount>;
   /** The caller must persist the returned output plan in this same transaction. */
   allocate(input: AllocateOutputsInput): Promise<AllocateOutputsResult>;
   /** The caller must persist the returned NUT-08 plan in this same transaction. */
@@ -94,36 +95,40 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     return this.counters.getCounter(mintUrl, keysetId);
   }
 
-  async assertActiveKeys(mintUrl: string, unit: string, activeKeys: MintKeys): Promise<void> {
+  async assertActiveKeys(
+    mintUrl: string,
+    unit: string,
+    activeKeys: MintKeys,
+    policy: OutputKeysetPolicy,
+  ): Promise<void> {
+    await this.requireActiveKeyset({ mintUrl, unit, activeKeys, policy });
+  }
+
+  private async requireActiveKeyset({ mintUrl, unit, activeKeys, policy }: OutputKeysetInput) {
+    mintUrl = normalizeMintUrl(mintUrl);
+    unit = normalizeUnit(unit);
     const keyset = await this.keysets.getKeysetById(mintUrl, activeKeys.id);
     if (
-      !keyset ||
-      !keyset.active ||
-      normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit) ||
-      normalizeUnit(activeKeys.unit) !== normalizeUnit(unit) ||
+      !keyset?.active ||
+      keyset.id !== activeKeys.id ||
+      !isEligibleOutputKeyset(mintUrl, unit, keyset, policy) ||
+      activeKeys.unit !== unit ||
+      !activeKeys.keys ||
       JSON.stringify(Object.entries(keyset.keypairs).sort()) !==
         JSON.stringify(Object.entries(activeKeys.keys).sort())
     ) {
       throw new ProofValidationError(`Active keyset ${activeKeys.id} changed after preflight`);
     }
+    return keyset;
   }
 
-  async includeInputFees(input: {
-    mintUrl: string;
-    unit: string;
-    activeKeys: MintKeys;
-    amount: Amount;
-  }): Promise<Amount> {
-    await this.assertActiveKeys(input.mintUrl, input.unit, input.activeKeys);
-    const keyset = await this.keysets.getKeysetById(input.mintUrl, input.activeKeys.id);
-    if (!keyset) {
-      throw new ProofValidationError(`Active keyset ${input.activeKeys.id} is missing`);
-    }
+  async includeInputFees(input: OutputKeysetInput & { amount: Amount }): Promise<Amount> {
+    const keyset = await this.requireActiveKeyset(input);
     return includeProofFees(input.amount, input.activeKeys, keyset.feePpk);
   }
 
   async allocate(input: AllocateOutputsInput): Promise<AllocateOutputsResult> {
-    await this.assertActiveKeys(input.mintUrl, input.unit, input.activeKeys);
+    const keyset = await this.requireActiveKeyset(input);
     if (input.includeSendFees && input.fixedSendOutputs) {
       throw new ProofValidationError(
         'Fee-inclusive allocation requires deterministic send outputs',
@@ -132,12 +137,7 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
     let keepAmount = input.keepAmount;
     let sendAmount = input.sendAmount;
     if (input.includeSendFees && !sendAmount.isZero()) {
-      sendAmount = await this.includeInputFees({
-        mintUrl: input.mintUrl,
-        unit: input.unit,
-        activeKeys: input.activeKeys,
-        amount: sendAmount,
-      });
+      sendAmount = includeProofFees(sendAmount, input.activeKeys, keyset.feePpk);
       const sendFee = sendAmount.subtract(input.sendAmount);
       if (keepAmount.lessThan(sendFee)) {
         throw new ProofValidationError('Keep amount is not sufficient to cover send output fees');
@@ -169,13 +169,13 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
       positions > 0
         ? { mintUrl: input.mintUrl, keysetId: input.activeKeys.id, counter: next }
         : undefined;
-    const outputData = serializeAllocation(keep, send);
+    const outputData = serializeAllocation(keep, send, keyset.id);
     if (counter) await this.counters.setCounter(counter.mintUrl, counter.keysetId, counter.counter);
     return { outputData, counter };
   }
 
   async allocateBlank(input: AllocateBlankOutputsInput): Promise<AllocateOutputsResult> {
-    await this.assertActiveKeys(input.mintUrl, input.unit, input.activeKeys);
+    const keyset = await this.requireActiveKeyset(input);
     const value = input.amount.toBigInt();
     const positions = value === 0n ? 0 : Math.max((value - 1n).toString(2).length, 1);
     if (positions === 0) {
@@ -198,15 +198,21 @@ export class RepositoryScopedOutputs implements ScopedOutputs {
       keysetId: input.activeKeys.id,
       counter: next,
     };
-    const outputData = serializeAllocation(keep, []);
+    const outputData = serializeAllocation(keep, [], keyset.id);
     await this.counters.setCounter(counter.mintUrl, counter.keysetId, counter.counter);
     return { outputData, counter };
   }
 }
 
-function serializeAllocation(keep: OutputDataLike[], send: OutputDataLike[]): SerializedOutputData {
+function serializeAllocation(
+  keep: OutputDataLike[],
+  send: OutputDataLike[],
+  keysetId: string,
+): SerializedOutputData {
   const plan = serializeOutputData({ keep, send });
   for (const output of [...plan.keep, ...plan.send]) {
+    if (output.blindedMessage.id !== keysetId)
+      throw new ProofValidationError('Output does not match the authorized keyset');
     if (
       isBlsKeyset(output.blindedMessage.id) &&
       classifyNutrootSpendInfo({ spend_info: output.spendInfo }) === 'none'

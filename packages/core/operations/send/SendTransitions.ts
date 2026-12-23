@@ -60,6 +60,7 @@ import {
   normalizeMemo,
   sameCoreProofSet,
   sameToken,
+  sendOutputPolicy,
 } from './SendValidation.ts';
 
 /** Reserve inputs and persist their output allocation and prepared Send together. */
@@ -75,6 +76,7 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
     }
 
     await tx.mintMetadata.assertTrusted(operation.mintUrl);
+    const policy = sendOutputPolicy(operation.method);
     const selected = await tx.proofs.selectAndReserve({
       mintUrl: operation.mintUrl,
       unit: operation.unit,
@@ -98,6 +100,7 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
         mintUrl: operation.mintUrl,
         unit: operation.unit,
         activeKeys: input.activeKeys,
+        policy,
         seed: input.seed,
         keepAmount: inputAmount.subtract(selected.sendAmount.add(selected.fee)),
         sendAmount: selected.sendAmount,
@@ -106,7 +109,12 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
       outputData = allocation.outputData;
       counterUpdate = allocation.counter;
     } else {
-      await tx.outputs.assertActiveKeys(operation.mintUrl, operation.unit, input.activeKeys);
+      await tx.outputs.assertActiveKeys(
+        operation.mintUrl,
+        operation.unit,
+        input.activeKeys,
+        policy,
+      );
     }
 
     if (input.receiverAmount) {
@@ -228,6 +236,7 @@ export const beginSendExecution = defineTransition<
     current.mintUrl,
     current.unit,
     getOutputKeysetIds(current.outputData),
+    sendOutputPolicy(current.method),
   );
   if (inactiveKeysetIds.length > 0) {
     throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactiveKeysetIds);
@@ -689,6 +698,7 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
             mintUrl: current.mintUrl,
             unit: current.unit,
             activeKeys: input.activeKeys,
+            policy: { allowV3: true },
             seed: input.seed,
             keepAmount: total.subtract(fee),
             sendAmount: Amount.zero(),

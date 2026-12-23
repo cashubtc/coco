@@ -1,7 +1,7 @@
 import { Amount } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
 import { MintQuoteKeyError, ProofValidationError } from '@core/models/Error.ts';
-import { getMintQuoteAmount } from '@core/models/MintQuote.ts';
+import { getMintQuoteAmount, type MintQuote } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
 import {
   canReplaceMint,
@@ -15,7 +15,12 @@ import {
   type PendingOrLaterOperation,
 } from '@core/operations/mint/MintOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
-import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
+import { hasSameMintQuoteOwnership } from '@core/quotes/MintQuoteOwnership.ts';
+import {
+  assertUniformMintOutputKeysets,
+  getOutputKeysetIds,
+  mintOutputPolicy,
+} from '@core/proofs/KeysetSelection.ts';
 import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -101,6 +106,7 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
       mintUrl,
       unit,
       activeKeys: input.activeKeys,
+      policy: mintOutputPolicy([quote]),
       seed: input.seed,
       keepAmount: input.amount,
       sendAmount: Amount.zero(),
@@ -169,16 +175,25 @@ export const reserveMintQuoteForExecution = defineTransition<
 >(async (tx, input) => {
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
-  const status = await getMintQuoteReservationStatus(tx, operation);
+  const quote = await tx.mintQuotes.getMintQuote(
+    operation.mintUrl,
+    operation.method,
+    operation.quoteId,
+  );
+  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
+  const status = await getMintQuoteReservationStatus(tx, operation, quote);
   if (status === 'waiting') return { operation, changed: false };
   assertMintOutputPlan(operation);
   // Complete accounting is positive evidence of issuance, even with a still-active local keyset.
   // Only a new submission needs eligible keys. A funded swap cannot replace a retired plan.
   if (status === 'claimable') {
+    if (!hasSameMintQuoteOwnership(quote.method, quote.pubkey, operation.pubkey))
+      throw new ProofValidationError('Mint quote lock differs from the prepared request');
     const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
       operation.mintUrl,
       operation.unit,
       getOutputKeysetIds(operation.outputData),
+      mintOutputPolicy([quote]),
     );
     if (inactiveKeysetIds.length) return { operation, changed: false, inactiveKeysetIds };
   }
@@ -195,13 +210,8 @@ export const reserveMintQuoteForExecution = defineTransition<
 async function getMintQuoteReservationStatus(
   tx: CoreTransaction,
   operation: PendingMintOperation,
+  quote: MintQuote,
 ): Promise<'waiting' | 'claimable' | 'complete'> {
-  const quote = await tx.mintQuotes.getMintQuote(
-    operation.mintUrl,
-    operation.method,
-    operation.quoteId,
-  );
-  if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
   const facts = await tx.mintQuoteClaims.getFacts(operation, {
     excludeOperationId: operation.id,
   });
@@ -316,6 +326,7 @@ function sameRequest(a: Exclude<MintOperation, { state: 'init' }>, b: ExecutingM
 }
 
 function assertMintOutputPlan(operation: PendingOrLaterOperation): void {
+  assertUniformMintOutputKeysets(operation.outputData, mintOutputPolicy([operation]));
   const outputs = operation.outputData.keep;
   const amount = outputs.reduce(
     (sum, output) => sum.add(Amount.from(output.blindedMessage.amount)),
@@ -325,7 +336,6 @@ function assertMintOutputPlan(operation: PendingOrLaterOperation): void {
     outputs.length === 0 ||
     !amount.equals(operation.amount) ||
     operation.outputData.send.length !== 0 ||
-    new Set(outputs.map((output) => output.blindedMessage.id)).size !== 1 ||
     new Set(outputs.map((output) => output.secret)).size !== outputs.length
   ) {
     throw new ProofValidationError('Mint output plan does not match operation amount');

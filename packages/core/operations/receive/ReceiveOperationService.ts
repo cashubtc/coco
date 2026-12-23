@@ -19,7 +19,11 @@ import {
   TokenValidationError,
   UnknownMintError,
 } from '@core/models/Error.ts';
-import { assertSubmittableOutputKeysets, createKeyChain } from '@core/proofs/KeysetSelection.ts';
+import {
+  assertSubmittableOutputKeysets,
+  createKeyChain,
+  selectActiveOutputKeyset,
+} from '@core/proofs/KeysetSelection.ts';
 import { prepareProofsForReceiving } from '@core/proofs/ProofPreparation.ts';
 import type { MintService } from '@core/services/MintService.ts';
 import { decodeTokenWithKeysets } from '@core/tokens/TokenDecoding.ts';
@@ -153,10 +157,12 @@ export class ReceiveOperationService {
       const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(
         operation.mintUrl,
       );
-      const activeKeys = createKeyChain(operation.mintUrl, operation.unit, metadata.keysets)
-        .getCheapestKeyset()
-        .toMintKeys();
-      if (!activeKeys) throw new ProofValidationError('Active keyset is missing mint keys');
+      const activeKeys = selectActiveOutputKeyset(
+        operation.mintUrl,
+        operation.unit,
+        metadata.keysets,
+        { allowV3: true },
+      );
       const seed = await this.deps.loadSeed();
       const updatedAt = Date.now();
       const releaseMint = await this.mintLock.acquire(operation.mintUrl);
@@ -211,6 +217,7 @@ export class ReceiveOperationService {
         current.mintUrl,
         metadata.keysets,
         current.unit,
+        { allowV3: true },
         current.outputData,
       );
       const remote = this.deps.remote.open(metadata, current.unit);

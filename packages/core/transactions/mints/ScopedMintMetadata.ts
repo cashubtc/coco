@@ -1,7 +1,7 @@
 import { Amount, isBlsKeyset } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, UnknownMintError } from '@core/models/Error.ts';
-import { checkOutputKeysets } from '@core/proofs/KeysetSelection.ts';
+import { checkOutputKeysets, type OutputKeysetPolicy } from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadataApplyResult, MintMetadataObservation } from '@core/mints/MintMetadata.ts';
 import type { MintRepository, KeysetRepository } from '@core/repositories';
 
@@ -23,6 +23,7 @@ export interface ScopedMintMetadata {
     mintUrl: string,
     unit: string,
     keysetIds: readonly string[],
+    policy: OutputKeysetPolicy,
   ): Promise<string[]>;
 }
 
@@ -83,13 +84,14 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
     mintUrl: string,
     unit: string,
     keysetIds: readonly string[],
+    policy: OutputKeysetPolicy,
   ): Promise<string[]> {
     const stored = [];
     for (const id of keysetIds) {
       const keyset = await this.keysets.getKeysetById(mintUrl, id);
       if (keyset) stored.push(keyset);
     }
-    return checkOutputKeysets(mintUrl, stored, unit, keysetIds);
+    return checkOutputKeysets(mintUrl, stored, unit, keysetIds, policy);
   }
 
   async applyObservation(

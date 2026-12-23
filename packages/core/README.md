@@ -431,10 +431,15 @@ acknowledgement. Recovery leaves the mint untrusted.
 
 A keyset rejection (NUT-00 codes 12000–12999) invalidates the mint's cached Wallet Instance.
 The next metadata check refreshes the mint even within the usual five-minute cache lifetime.
-Coco plans new outputs using verified active keysets for the requested unit. If the mint omits
-a known keyset from `/v1/keysets`, Coco marks it inactive (`active: false`) and retains its keys
-for Restore. If an advertised keyset fails verification, Coco keeps its last verified metadata
-unchanged. Missing, invalid or wrong-unit keys block submission without authorizing replacement.
+Coco verifies signing points and keyset IDs before choosing an active keyset for the requested
+unit and operation. It prefers the newest eligible version, then the lowest input fee, then the
+latest final expiry. Expiry breaks ties only. Each Mint or Batch Mint request uses one signing
+keyset. Public operations still exclude Cashu v3 (`02`) keysets.
+
+If the mint omits a known keyset from `/v1/keysets`, Coco marks it inactive (`active: false`) and
+retains its keys for spending inputs, calculating fees, Restore and late Melt change. If an
+advertised keyset fails verification, Coco keeps its last verified metadata unchanged. Missing,
+invalid, wrong-unit or incompatible keys block submission without authorizing replacement.
 
 A prepared Send, Receive or Melt that needs an inactive output keyset rejects with
 `OutputKeysetInactiveError` and stays cancellable. The one-shot `wallet.receive()` helper cancels
