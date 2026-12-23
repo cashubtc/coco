@@ -1,0 +1,64 @@
+name: v3-mint-fixture-check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+  pull_request:
+    paths:
+      - 'scripts/v3_mint/**'
+      - 'scripts/auth_mint/**'
+      - 'scripts/test-integration.sh'
+      - '.github/workflows/build-v3-mint-image.yml'
+      - '.github/workflows/v3-mint-fixture-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-mint-fixture-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    # Allow a cold native build until the first verified GHCR digest has been published.
+    timeout-minutes: ${{ vars.CDK_V3_IMAGE && 15 || 30 }}
+    env:
+      CDK_V3_IMAGE: ${{ vars.CDK_V3_IMAGE }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Typecheck the standalone probe
+        run: >-
+          bunx tsc --noEmit --strict --module preserve --target esnext --skipLibCheck
+          --noUncheckedIndexedAccess scripts/v3_mint/verify-v3-mint.ts
+
+      - name: Select the pinned image or build the candidate Dockerfile
+        run: |
+          if [[ -z "$CDK_V3_IMAGE" ]] || {
+            [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            ! git diff --quiet HEAD^ HEAD -- scripts/v3_mint/{Dockerfile,build.sh}
+          }; then
+            bun run v3:mint:build
+            echo "CDK_V3_IMAGE=$(scripts/v3_mint/build.sh --print-image)" >> "$GITHUB_ENV"
+          else
+            [[ "$CDK_V3_IMAGE" =~ ^ghcr\.io/[a-z0-9_.-]+/coco-cdk-v3:[0-9a-f]{12}@sha256:[0-9a-f]{64}$ ]]
+            docker pull "$CDK_V3_IMAGE"
+          fi
+
+      - name: Verify legacy rejection, v3 sat and usd, live rotation and v3 auth
+        run: scripts/v3_mint/check.sh
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: v3-mint-fixture-diagnostics
+          path: ${{ runner.temp }}/v3-ci-diagnostics/
+          if-no-files-found: ignore

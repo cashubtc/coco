@@ -1,0 +1,10 @@
+services:
+  mint:
+    image: ${CDK_V3_IMAGE:?Missing CDK v3 image}
+    platform: ${V3_PLATFORM:?Missing native platform}
+    # Keycloak is ready before the runner starts this service. Use the image's config init.
+    command: null
+    environment:
+      CDK_MINTD_MNEMONIC: 'test test test test test test test test test test test junk'
+    volumes:
+      - ${V3_AUTH_CONFIG:?Missing v3 auth config}:/tmp/mintd.toml:ro
