@@ -7,7 +7,7 @@ import type {
   SendOperationService,
   SendProofObservationTarget,
 } from '../../operations/send/SendOperationService';
-import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { computeYHexForProofs } from '../../utils.ts';
 
 type ProofKey = string;
 function toKey(mintUrl: string, secret: string): ProofKey {
@@ -225,8 +225,8 @@ export class ProofStateWatcherService {
     const active = [...eligible].filter((watch) => this.isCurrent(watch));
     if (!this.running || !active.length) return;
 
-    const { yHexBySecret } = buildYHexMapsForSecrets(active.map((watch) => watch.secret));
-    const byY = new Map(active.map((watch) => [yHexBySecret.get(watch.secret)!, watch]));
+    const ys = computeYHexForProofs(active);
+    const byY = new Map(active.map((watch, i) => [ys[i]!, watch]));
     const subscription = await this.subs.subscribeBatch<ProofStateNotification>(
       mintUrl,
       'proof_state',

@@ -53,7 +53,7 @@ import type {
   PaymentRequestReceiveOperationRepository,
   ReceiveOperationRepository,
 } from '../repositories';
-import { computeYHexForSecrets, generateSubId, normalizeMintUrl } from '../utils';
+import { computeYHexForProofs, generateSubId, normalizeMintUrl } from '../utils';
 import { OperationIdLock } from '../operations/OperationIdLock';
 import type {
   PaymentRequestReceiveTransportCreateInput,
@@ -889,10 +889,17 @@ export class PaymentRequestReceiveService {
       throw new PaymentRequestError('Payment request payload proofs are required');
     }
 
-    const proofs: Proof[] = raw.proofs.map(({ amount, ...proof }) => ({
-      ...structuredClone(proof),
-      amount: Amount.from(amount),
-    }));
+    const proofs: Proof[] = raw.proofs.map((input) => {
+      if (
+        typeof input?.id !== 'string' ||
+        !input.id ||
+        typeof input.secret !== 'string' ||
+        !input.secret
+      )
+        throw new PaymentRequestError('Payment request proof id and secret are required');
+      const { amount, ...proof } = input;
+      return { ...structuredClone(proof), amount: Amount.from(amount) };
+    });
     return {
       id: raw.id,
       memo: raw.memo,
@@ -944,7 +951,14 @@ export class PaymentRequestReceiveService {
   }
 
   private hashPayload(payload: ParsedPaymentRequestPayload): string {
-    const proofYHexes = computeYHexForSecrets(payload.proofs.map((proof) => proof.secret));
+    let proofYHexes: string[];
+    try {
+      proofYHexes = computeYHexForProofs(payload.proofs);
+    } catch (error) {
+      if (error instanceof ProofValidationError)
+        throw new PaymentRequestError('Invalid payment request proof', error);
+      throw error;
+    }
     const proofSummaries = payload.proofs
       .map((proof, index) => {
         const {

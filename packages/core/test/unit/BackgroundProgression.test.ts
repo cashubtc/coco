@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
@@ -17,7 +18,7 @@ import type {
 } from '../../operations/melt/MeltOperation.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
-import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { computeYHex, computeYHexForProofs } from '../../utils.ts';
 import { deferred } from '../fixtures/MintSwapRuntime.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
@@ -55,6 +56,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
   let meltChecks: Array<() => Response | Promise<Response>>;
   let mintState: 'UNPAID' | 'PAID' | 'ISSUED';
   let proofState: 'UNSPENT' | 'SPENT';
+  let spentYs: Set<string>;
+  let proofChecks: string[][];
   let socketRequests: WsRequest[];
   let receiveSocketMessage: (event: { data: string }) => void;
   let subscribed: Promise<WsRequest>;
@@ -132,6 +135,8 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     meltState = 'PENDING';
     mintState = 'PAID';
     proofState = 'SPENT';
+    spentYs = new Set();
+    proofChecks = [];
     const respond = (
       path: string,
       body: {
@@ -177,8 +182,12 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
             C_: output.B_,
           })),
         };
-      if (path === '/v1/checkstate')
-        return { states: body.Ys!.map((Y) => ({ Y, state: proofState })) };
+      if (path === '/v1/checkstate') {
+        proofChecks.push(body.Ys!);
+        return {
+          states: body.Ys!.map((Y) => ({ Y, state: spentYs.has(Y) ? 'SPENT' : proofState })),
+        };
+      }
       throw new Error(`Unexpected mint request: ${path}`);
     };
     originalFetch = globalThis.fetch;
@@ -977,19 +986,89 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     },
   );
 
-  function notifySpent(subscription: WsRequest, secret: string) {
-    const { yHexBySecret } = buildYHexMapsForSecrets([secret]);
+  function notifySpent(subscription: WsRequest, secret: string, id = keysetId) {
     receiveSocketMessage({
       data: JSON.stringify({
         jsonrpc: '2.0',
         method: 'subscribe',
         params: {
           subId: subscription.params.subId,
-          payload: { Y: yHexBySecret.get(secret), state: 'SPENT' },
+          payload: { Y: computeYHex({ id, secret }), state: 'SPENT' },
         },
       }),
     });
   }
+
+  describe.each(['WebSocket', 'polling fallback'])('mixed pending Send via %s', (transport) => {
+    it.each(['01', '02'])(
+      'bootstraps both filters and finalizes with %s spent first',
+      async (firstVersion) => {
+        const legacy = { id: keysetId, secret: 'legacy', C: keys['1'], amount: Amount.from(1) };
+        const proofs = [legacy, v3Proofs().bearer].map((proof) => ({
+          ...proof,
+          mintUrl,
+          unit: 'sat',
+          state: 'inflight' as const,
+          usedByOperationId: 'mixed',
+        }));
+        await repo.proofRepository.saveProofs(mintUrl, proofs);
+        await repo.sendOperationRepository.create(pendingSend('mixed', proofs));
+        proofState = 'UNSPENT';
+        const polling = transport === 'polling fallback';
+        if (polling) {
+          sessionConfig.webSocketFactory = () => {
+            throw new Error('Socket unavailable');
+          };
+          sessionConfig.subscriptions = { fastPollingIntervalMs: 20 };
+        }
+        await openSession({ watchers: { proofStateWatcher: {} } });
+        const ys = computeYHexForProofs(proofs);
+        expect(ys.map((y) => y.length)).toEqual([66, 96]);
+        const subscription = polling ? undefined : await subscribed;
+        if (subscription) {
+          expect(subscription.params).toMatchObject({
+            kind: 'proof_state',
+            filters: expect.arrayContaining(ys),
+          });
+          // A legacy hash for the same secret is unrelated to the v3 proof.
+          notifySpent(subscription, proofs[1]!.secret);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(
+            (await repo.proofRepository.getProofBySecret(mintUrl, proofs[1]!.secret))?.state,
+          ).toBe('inflight');
+        }
+        const spend = (index: number) => {
+          const proof = proofs[index]!;
+          if (subscription) notifySpent(subscription, proof.secret, proof.id);
+          else spentYs.add(ys[index]!);
+        };
+        const first = firstVersion === '01' ? 0 : 1;
+        const observed = deferred();
+        coco.on('proofs:state-changed', ({ secrets, state }) => {
+          if (state === 'spent' && secrets.includes(proofs[first]!.secret)) observed.resolve();
+        });
+        spend(first);
+        await observed.promise;
+        expect((await coco.ops.send.get('mixed'))?.state).toBe('pending');
+        expect(
+          (await repo.proofRepository.getProofBySecret(mintUrl, proofs[1 - first]!.secret))?.state,
+        ).toBe('inflight');
+        const finalized = deferred();
+        coco.once('send:finalized', () => finalized.resolve());
+        spend(1 - first);
+        await finalized.promise;
+        expect((await coco.ops.send.get('mixed'))?.state).toBe('finalized');
+        for (const proof of proofs)
+          expect((await repo.proofRepository.getProofBySecret(mintUrl, proof.secret))?.state).toBe(
+            'spent',
+          );
+        if (polling) {
+          expect(socketRequests).toHaveLength(0);
+          expect(proofChecks).toContainEqual(expect.arrayContaining(ys));
+        }
+      },
+    );
+  });
 
   async function watchPendingSend(secrets: string[]) {
     const proofs = secrets.map((secret) => ({
@@ -1015,7 +1094,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
 
   it('delivers repeated SPENT observations to a subscriber sharing a single proof watch', async () => {
     const subscription = await watchPendingSend(['shared']);
-    const y = buildYHexMapsForSecrets(['shared']).yHexBySecret.get('shared')!;
+    const y = computeYHex({ id: keysetId, secret: 'shared' });
     const observed: string[] = [];
     const handle = await coco.subscriptions.subscribe<{ Y: string; state: string }>(
       mintUrl,
@@ -1127,11 +1206,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     });
     await repo.sendOperationRepository.create(pendingSend('ordinary-send', [ordinary]));
 
-    const { yHexBySecret } = buildYHexMapsForSecrets([
-      ...outputs.map((proof) => proof.secret),
-      ordinary.secret,
-    ]);
-    const legacyYs = outputs.map((proof) => yHexBySecret.get(proof.secret)!);
+    const legacyYs = computeYHexForProofs(outputs);
     let releaseRecovery!: () => void;
     const recoveryGate = new Promise<void>((resolve) => {
       releaseRecovery = resolve;
@@ -1166,7 +1241,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
           (request) =>
             request.method === 'subscribe' &&
             'filters' in request.params &&
-            request.params.filters.includes(yHexBySecret.get(secret)!),
+            request.params.filters.includes(computeYHex({ id: keysetId, secret })),
         );
       const ordinarySubscription = subscriptionFor(ordinary.secret);
       expect(ordinarySubscription).toBeDefined();

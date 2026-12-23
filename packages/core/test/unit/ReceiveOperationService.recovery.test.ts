@@ -1,10 +1,14 @@
+import { Amount, OutputData, hashToCurveHex } from '@cashu/cashu-ts';
 import { describe, expect, it, mock } from 'bun:test';
+import { v3Id, v3Proofs, v3Seed } from '../../../adapter-tests/src/fixtures/v3.ts';
+import { serializeOutputData } from '../../utils.ts';
 import { MintOperationError, ReceiveOperationConflictError } from '../../models/Error.ts';
 import type { ExecutingReceiveOperation } from '../../operations/receive/ReceiveOperation.ts';
 import {
   createReceiveEnvironment,
   ReceiveTestRepositories,
   receiveMint,
+  receiveToken,
   receiveKeys,
   proofStates,
   issuedProofs,
@@ -22,7 +26,66 @@ async function executingEnvironment() {
   return { ...env, repos, executing };
 }
 
+async function mixedRecovery() {
+  const env = await createReceiveEnvironment();
+  const { receiver, bearer } = v3Proofs();
+  const output = OutputData.createSingleDeterministicData(8, v3Seed, 0, v3Id);
+  const executing: ExecutingReceiveOperation = {
+    id: 'mixed',
+    mintUrl: receiveMint,
+    unit: 'sat',
+    state: 'executing',
+    createdAt: 1,
+    updatedAt: 2,
+    inputProofs: [...receiveToken(1).proofs, receiver],
+    amount: Amount.from(9),
+    fee: Amount.from(1),
+    outputData: serializeOutputData({ keep: [output], send: [] }),
+  };
+  await env.repositories.receiveOperationRepository.create(executing);
+  env.remote.restoreOutputs.mockResolvedValue([bearer]);
+  return { ...env, executing, bearer };
+}
+
 describe('Receive recovery', () => {
+  it('recovers mixed spent inputs and a restored v3 output on restart', async () => {
+    const env = await mixedRecovery();
+    env.remote.checkProofStates.mockImplementation(async (proofs) =>
+      proofStates(proofs, proofs.length === 2 ? 'SPENT' : 'UNSPENT'),
+    );
+    await env.buildService().recoverExecutingOperation(env.executing);
+    expect((await env.service.getOperation(env.executing.id))?.state).toBe('finalized');
+    expect(
+      await env.repositories.proofRepository.getProofBySecret(receiveMint, env.bearer.secret),
+    ).toMatchObject({ id: v3Id, state: 'ready', spend_info: env.bearer.spend_info });
+  });
+
+  it.each(['input Y', 'output Y', 'input state', 'output state'])(
+    'preserves the executing request on invalid v3 %s',
+    async (kind) => {
+      const env = await mixedRecovery();
+      env.remote.checkProofStates.mockImplementation(async (proofs) => {
+        const input = proofs.length === 2;
+        const states = proofStates(proofs, input ? 'SPENT' : 'UNSPENT');
+        if (input === kind.startsWith('input')) {
+          const index = proofs.findIndex((proof) => proof.id === v3Id);
+          const evidence = states[index]!;
+          if (kind.endsWith('Y')) evidence.Y = hashToCurveHex(proofs[index]!.secret, receiveKeys);
+          else evidence.state = 'INVALID' as typeof evidence.state;
+        }
+        return states;
+      });
+      await env.buildService().recoverExecutingOperation(env.executing);
+      expect(await env.service.getOperation(env.executing.id)).toMatchObject({
+        state: 'executing',
+        inputProofs: env.executing.inputProofs,
+        outputData: env.executing.outputData,
+      });
+      expect(env.remote.restoreOutputs).toHaveBeenCalledTimes(kind.startsWith('input') ? 0 : 1);
+      expect(await env.repositories.proofRepository.getAvailableProofs(receiveMint)).toEqual([]);
+    },
+  );
+
   it('preserves a pending proof from Restore when applying unspent issuance evidence', async () => {
     const env = await executingEnvironment();
     const proofs = receivedCoreProofs(env.executing);
