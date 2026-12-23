@@ -89,6 +89,10 @@ Run what your change can affect and leave the rest to CI, which selects workflow
 
 Custom-unit runs and the auth suite (`scripts/auth_mint/test-auth-integration.sh`) run separately.
 
+Both runners default to `--mint-profile legacy`. Run `./scripts/v3_mint/check.sh` to build and
+verify the [independent v3 fixture](scripts/v3_mint/README.md) with cashu-ts. Use `--fixture-only`
+for individual v3 or mixed checks while Coco's public `02` keyset admission remains closed.
+
 The runner builds test dependencies and starts each mint on a free port. Run one suite invocation
 at a time per worktree because concurrent builds share output files. Separate worktrees can run in
 parallel. If a run is killed with `SIGKILL`, list its leftover containers with

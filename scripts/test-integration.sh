@@ -4,8 +4,12 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=v3_mint/fixture.sh
+source "$SCRIPT_DIR/v3_mint/fixture.sh"
 MINTD_IMAGE="cashubtc/mintd:0.17.0-rc.0"
-MINT_CONFIG_FILES=()
+MINT_PROFILE=${MINT_PROFILE:-legacy}
+MINT_CONFIG_DIR=""
+FIXTURE_ONLY=false
 MINT_START_ATTEMPTS=5
 MINT_MNEMONIC='abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 # The second mint needs its own seed: a shared seed gives both mints identical keyset IDs.
@@ -170,24 +174,24 @@ needs_second_mint() {
     return 1
 }
 
-# Asks the OS for a free host port. Another process can still claim it before Docker binds it, so
-# start_mint_container retries with a new port.
-find_free_port() {
-    bun -e 'const server = Bun.listen({ hostname: "0.0.0.0", port: 0, socket: { data() {} } }); console.log(server.port); server.stop(true);'
-}
-
 run_mint_container() {
     local package_name=$1
     local port=$2
     local custom_unit="${3:-}"
     local mnemonic="${4:-$MINT_MNEMONIC}"
-    local container_name
+    local profile=$5 container_name config_file
     container_name=$(mint_container_name "$package_name")
+    config_file="$MINT_CONFIG_DIR/$container_name.toml"
 
-    if [ -n "$custom_unit" ]; then
-        local config_file="${TMPDIR:-/tmp}/coco-integration-${container_name}.toml"
-        write_custom_unit_mint_config "$port" "$custom_unit" "$config_file" "$mnemonic"
-        MINT_CONFIG_FILES+=("$config_file")
+    if [[ "$profile" != legacy ]]; then
+        local version=v3
+        if [[ "$profile" == mixed ]]; then version=v2; fi
+        write_v3_mint_config "$port" "${custom_unit:-sat}" "$version" > "$config_file" || return 1
+        docker run -d --platform "$V3_PLATFORM" -p "127.0.0.1:$port:3338" \
+            --name "$container_name" -e CDK_MINTD_MNEMONIC="$mnemonic" \
+            -v "$config_file:/tmp/mintd.toml:ro" "$CDK_V3_IMAGE"
+    elif [ -n "$custom_unit" ]; then
+        write_custom_unit_mint_config "$port" "$custom_unit" "$config_file" "$mnemonic" || return 1
 
         local price_host_args=()
         if [[ "$custom_unit" == usd ]]; then
@@ -224,7 +228,9 @@ start_mint_container() {
     local custom_unit="${2:-}"
     local mnemonic="${3:-$MINT_MNEMONIC}"
     local port=""
-    local attempt
+    local attempt container_name profile=$MINT_PROFILE
+    container_name=$(mint_container_name "$package_name")
+    if [[ "$package_name" == *-b && "$profile" == mixed ]]; then profile=v3; fi
 
     if [ -n "$custom_unit" ]; then
         log_info "Mint will support custom unit: $custom_unit"
@@ -233,12 +239,12 @@ start_mint_container() {
     for ((attempt = 1; attempt <= MINT_START_ATTEMPTS; attempt++)); do
         port=$(find_free_port)
         log_info "Starting mint container for $package_name on port $port..."
-        if run_mint_container "$package_name" "$port" "$custom_unit" "$mnemonic"; then
+        if run_mint_container "$package_name" "$port" "$custom_unit" "$mnemonic" "$profile"; then
             break
         fi
 
         # A failed bind leaves the created container behind, holding the name.
-        docker rm -f "$(mint_container_name "$package_name")" >/dev/null 2>&1 || true
+        docker rm -f -v "$container_name" >/dev/null 2>&1 || true
         if [ "$attempt" -eq "$MINT_START_ATTEMPTS" ]; then
             log_error "Failed to start mint container after $MINT_START_ATTEMPTS attempts"
             return 1
@@ -248,28 +254,33 @@ start_mint_container() {
 
     local mint_url="http://localhost:${port}"
 
-    # Wait for mint to be ready
-    log_info "Waiting for mint to be ready..."
-    MAX_ATTEMPTS=150
-    ATTEMPT=0
+    # Stage 0 uses the same readiness gate as a suite. Running it against legacy must fail.
+    if [[ "$profile" != legacy || "$FIXTURE_ONLY" == true ]]; then
+        local probe=(--mode v3-only)
+        if [[ "$profile" == mixed ]]; then
+            probe=(--mode mixed --rotate-container "$container_name")
+        fi
+        if ! bun "$V3_MINT_DIR/verify-v3-mint.ts" --mint-url "$mint_url" \
+            --unit "${custom_unit:-sat}" "${probe[@]}"; then
+            mint_diagnostics "$container_name" "$mint_url" "$MINT_CONFIG_DIR/$container_name.toml"
+            return 1
+        fi
+        STARTED_MINT_URL="$mint_url"
+        return 0
+    fi
 
-    while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-        if curl -f -s "${mint_url}/v1/info" > /dev/null 2>&1; then
+    log_info "Waiting for mint to be ready..."
+    for ((attempt = 1; attempt <= 150; attempt++)); do
+        if curl --max-time 3 -fs "${mint_url}/v1/info" > /dev/null 2>&1; then
             log_info "Mint is ready!"
             STARTED_MINT_URL="$mint_url"
             return 0
         fi
-
-        ATTEMPT=$((ATTEMPT + 1))
-        if [ $ATTEMPT -eq $MAX_ATTEMPTS ]; then
-            log_error "Mint failed to start after $MAX_ATTEMPTS attempts"
-            log_info "Container logs:"
-            docker logs "$container_name"
-            return 1
-        fi
-
         sleep 0.2
     done
+    log_error "Mint failed to start after 150 attempts"
+    mint_diagnostics "$container_name" "$mint_url"
+    return 1
 }
 
 # Stop and remove a mint container
@@ -281,7 +292,17 @@ stop_mint_container() {
     log_info "Stopping mint container for $package_name..."
     # The container holds only throwaway state and mintd ignores SIGTERM, so `docker stop` would wait
     # out its 10 second grace period before killing it.
-    docker rm -f "$container_name" >/dev/null 2>&1 || true
+    docker rm -f -v "$container_name" >/dev/null 2>&1 || true
+}
+
+diagnose_test_mints() {
+    local package_name=$1 mint_url=$2 second_mint_url=${3:-} name
+    name=$(mint_container_name "$package_name")
+    mint_diagnostics "$name" "$mint_url" "$MINT_CONFIG_DIR/$name.toml"
+    if [[ -n "$second_mint_url" ]]; then
+        name=$(mint_container_name "${package_name}-b")
+        mint_diagnostics "$name" "$second_mint_url" "$MINT_CONFIG_DIR/$name.toml"
+    fi
 }
 
 # Run a specific integration test
@@ -316,10 +337,26 @@ run_test() {
 
     if needs_second_mint "$package_name"; then
         if ! start_mint_container "${package_name}-b" "$custom_unit" "$SECOND_MINT_MNEMONIC"; then
+            diagnose_test_mints "$package_name" "$mint_url"
             stop_mint_container "$package_name"
             return 1
         fi
         second_mint_url="$STARTED_MINT_URL"
+    fi
+
+    if [[ "$FIXTURE_ONLY" == true ]]; then
+        log_info "Mint fixture verified for $MINT_PROFILE (${custom_unit:-sat})"
+        return 0
+    fi
+
+    if [[ "$MINT_PROFILE" == mixed ]]; then
+        # Leave the primary issuing 01 so a suite can fund before rotating it live to 02.
+        MINT_CONTAINER=$(mint_container_name "$package_name")
+        export MINT_CONTAINER MINT_ROTATE_CMD="$V3_MINT_DIR/rotate.sh"
+        if ! CUSTOM_UNIT="$custom_unit" "$MINT_ROTATE_CMD" v2; then
+            diagnose_test_mints "$package_name" "$mint_url" "$second_mint_url"
+            return 1
+        fi
     fi
 
     # Package roots are always under packages/<name>, even when the test file
@@ -359,6 +396,7 @@ run_test() {
 
         # Set environment variables for Vitest (uses VITE_ prefix)
         export VITE_MINT_URL="$mint_url"
+        export VITE_MINT_PROFILE="$MINT_PROFILE"
         if [ -n "$log_level" ]; then
             export VITE_TEST_LOG_LEVEL="$log_level"
         else
@@ -377,6 +415,7 @@ run_test() {
         fi
 
         unset VITE_MINT_URL
+        unset VITE_MINT_PROFILE
         unset VITE_TEST_LOG_LEVEL
         unset VITE_CUSTOM_UNIT
     else
@@ -429,6 +468,9 @@ run_test() {
         log_info "Coverage report generated: $coverage_dir/lcov.info"
     fi
 
+    if [[ "$test_result" != 0 ]]; then
+        diagnose_test_mints "$package_name" "$mint_url" "$second_mint_url"
+    fi
     # Stop the mint containers
     stop_mint_container "$package_name"
     if [ -n "$second_mint_url" ]; then
@@ -453,12 +495,6 @@ run_all_tests() {
 
     local failed=0
     local total=0
-    local temp_file
-
-    # Create temp file to store results (avoids subshell variable issues)
-    temp_file=$(mktemp)
-    echo "$tests" > "$temp_file"
-
     while IFS='|' read -r package test_file; do
         [ -z "$package" ] && continue
         total=$((total + 1))
@@ -476,9 +512,7 @@ run_all_tests() {
             failed=$((failed + 1))
         fi
         echo ""
-    done < "$temp_file"
-
-    rm -f "$temp_file"
+    done <<< "$tests"
 
     if [ $failed -eq 0 ]; then
         log_info "All tests completed successfully!"
@@ -497,12 +531,10 @@ cleanup() {
     containers=$(docker ps -a --filter "name=cdk-mint-${RUN_ID}-" --format "{{.Names}}" 2>/dev/null || true)
     if [ -n "$containers" ]; then
         echo "$containers" | while read -r container; do
-            [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1 || true
+            if [[ -n "$container" ]]; then docker rm -f -v "$container" >/dev/null 2>&1 || true; fi
         done
     fi
-    for config_file in "${MINT_CONFIG_FILES[@]}"; do
-        rm -f "$config_file"
-    done
+    if [[ -n "$MINT_CONFIG_DIR" ]]; then rm -rf -- "$MINT_CONFIG_DIR"; fi
 }
 
 # Set trap to cleanup on exit
@@ -557,12 +589,20 @@ while [[ $# -gt 0 ]]; do
             CUSTOM_UNIT_VALUE="${1#*=}"
             shift
             ;;
+        --mint-profile|--v3-image)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then log_error "$1 requires a value"; exit 1; fi
+            if [[ "$1" == --mint-profile ]]; then MINT_PROFILE=$2; else CDK_V3_IMAGE=$2; fi
+            shift 2
+            ;;
+        --mint-profile=*) MINT_PROFILE=${1#*=}; shift ;;
+        --v3-image=*) CDK_V3_IMAGE=${1#*=}; shift ;;
+        --fixture-only) FIXTURE_ONLY=true; shift ;;
         list|--list)
             list_tests
             exit 0
             ;;
         help|--help|-h)
-            echo "Usage: $0 [package-name|all|list] [-t PATTERN] [-l LEVEL] [--coverage] [--custom-unit UNIT]"
+            echo "Usage: $0 [package-name|all|list] [options]"
             echo ""
             echo "Options:"
             echo "  package-name              Run integration tests for a specific package (e.g., expo-sqlite, sqlite3)"
@@ -572,6 +612,9 @@ while [[ $# -gt 0 ]]; do
             echo "  -l, --log-level           Set log level: error, warn, info, debug (default: no logging)"
             echo "  --coverage                Generate lcov.info under packages/core/coverage/integration"
             echo "  --custom-unit UNIT        Start mintd with sat plus UNIT and run the suite using UNIT"
+            echo "  --mint-profile PROFILE    legacy (default), v3 or mixed (live v2 to v3 rotation)"
+            echo "  --v3-image IMAGE          Override the native CDK v3 image"
+            echo "  --fixture-only            Run only the v3 readiness probe (fails on legacy)"
             echo "  help                      Show this help message"
             echo ""
             echo "Examples:"
@@ -617,6 +660,20 @@ if [ -n "$CUSTOM_UNIT_VALUE" ]; then
     fi
 fi
 
+case "$MINT_PROFILE" in
+    legacy) ;;
+    v3|mixed) prepare_v3_image ;;
+    *) log_error "Invalid --mint-profile, expected legacy, v3 or mixed"; exit 1 ;;
+esac
+export MINT_PROFILE
+MINT_CONFIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/coco-integration-${RUN_ID}.XXXXXX")
+
+if [[ "$FIXTURE_ONLY" == true ]]; then
+    if [[ "$COMMAND" == all ]]; then COMMAND=core; fi
+    run_test "$COMMAND" "" "" "$CUSTOM_UNIT_VALUE"
+    exit 0
+fi
+
 log_info "Building packages..."
 cd "$PROJECT_ROOT/packages/adapter-tests"
 bun run build
@@ -630,11 +687,12 @@ bun run build
 
 # Check if any browser tests will be run
 uses_browser_tests() {
+    local pkg_dir
     if [ "$COMMAND" = "all" ]; then
         # Check all packages for browser tests
         while IFS='|' read -r package test_file; do
             [ -z "$package" ] && continue
-            local pkg_dir=$(dirname "$test_file" | sed 's|/src/test||')
+            pkg_dir=$(dirname "$test_file" | sed 's|/src/test||')
             if is_browser_test_package "$pkg_dir"; then
                 echo "true"
                 return
@@ -645,7 +703,7 @@ uses_browser_tests() {
         local test_file_path
         test_file_path=$(discover_integration_tests | grep "^${COMMAND}|" | cut -d'|' -f2)
         if [ -n "$test_file_path" ]; then
-            local pkg_dir=$(dirname "$test_file_path" | sed 's|/src/test||')
+            pkg_dir=$(dirname "$test_file_path" | sed 's|/src/test||')
             if is_browser_test_package "$pkg_dir"; then
                 echo "true"
                 return
