@@ -4,6 +4,7 @@ import {
   createBlindSignature,
   createNewMintKeys,
   hashToCurve,
+  hashToCurveHex,
   pointFromHex,
   serializeMintKeys,
   sumProofs,
@@ -11,6 +12,7 @@ import {
   type Proof,
 } from '@cashu/cashu-ts';
 import { describe, expect, it, mock, spyOn } from 'bun:test';
+import { v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { CashuSendRemote } from '../../infra/handlers/send/CashuSendRemote.ts';
 import type { MintRequestFn } from '../../infra/MintRequestProvider.ts';
 import type { MintMetadata } from '../../mints/MintMetadata.ts';
@@ -64,7 +66,7 @@ function environment(
   signingKeyset = keyset,
   mintBehavior: {
     restore?: (complete: RestoreResponse) => RestoreResponse;
-    proofState?: 'UNSPENT' | 'PENDING' | 'SPENT';
+    proofState?: 'UNSPENT' | 'PENDING' | 'SPENT' | 'INVALID';
     /** The mint's answer to a swap, instead of signing its outputs. */
     swapRejection?: MintOperationError;
   } = {},
@@ -107,6 +109,28 @@ function environment(
 }
 
 describe('CashuSendRemote', () => {
+  it('checks mixed proof states without forwarding private fields', async () => {
+    const { remote, calls } = environment();
+    const proofs = [v3Proofs().bearer, inputProof()];
+    expect(proofs[1]!.id).toStartWith('01');
+    const states = await remote.open(metadata, unit).checkProofStates(proofs);
+    const ys = proofs.map(({ id, secret }) => hashToCurveHex(secret, id));
+    expect(states.map(({ Y }) => Y)).toEqual(ys);
+    expect(calls[0]?.body).toEqual({ Ys: expect.arrayContaining(ys) });
+  });
+
+  it('rejects invalid check states and malformed inputs', async () => {
+    const { remote, calls } = environment(keyset, { proofState: 'INVALID' });
+    const session = remote.open(metadata, unit);
+    await expect(session.checkProofStates([inputProof()])).rejects.toBeInstanceOf(
+      ProofValidationError,
+    );
+    await expect(
+      session.checkProofStates([{ id: '02ab', secret: 'invalid' }]),
+    ).rejects.toBeInstanceOf(ProofValidationError);
+    expect(calls).toHaveLength(1);
+  });
+
   it.each(['default', 'p2pk'] as const)(
     'replays the identical %s swap request after losing a cached response',
     async (method) => {

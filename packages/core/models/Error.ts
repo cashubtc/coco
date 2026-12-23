@@ -41,9 +41,10 @@ export class KeysetVerificationError extends KeysetSyncError {
 }
 
 export class ProofValidationError extends Error {
-  constructor(message: string) {
+  constructor(message: string, cause?: unknown) {
     super(message);
     this.name = 'ProofValidationError';
+    if (cause !== undefined) this.cause = cause;
   }
 }
 

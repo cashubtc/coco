@@ -12,6 +12,7 @@ import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import { deserializeOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
+import { checkProofStates } from '../../ProofState.ts';
 import { restoreOutputProofs } from '../../ProofRestore.ts';
 
 /** Protocol effects and unblinding. No Services, repositories, transactions, or event publisher. */
@@ -54,7 +55,7 @@ export class CashuSendRemote implements SendRemote {
           },
         );
       },
-      checkProofStates: (proofs) => wallet.checkProofsStates(proofs),
+      checkProofStates: (proofs) => checkProofStates(wallet, proofs, 'Send'),
       restoreOutputs: (outputs, options) =>
         restoreOutputProofs(wallet, metadata.keysets, unit, outputs, options),
       reclaim: (proofs, outputs) => {

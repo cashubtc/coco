@@ -3,7 +3,6 @@ import {
   createBlindSignature,
   createBlindSignatureBls,
   createNewMintKeys,
-  hashToCurve,
   isBlsKeyset,
   pointFromHex,
   pointFromHexG1,
@@ -14,7 +13,7 @@ import {
 import { bytesToHex } from '@noble/curves/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { computeYHexForSecrets } from '../../utils.ts';
+import { computeYHexForProofs, type ProofStateInput } from '../../utils.ts';
 
 type Method = 'bolt11' | 'bolt12' | 'onchain';
 type WireOutput = { id: string; amount: number; B_: string };
@@ -270,10 +269,7 @@ export class FakeBatchMint {
       if (this.hasInactiveOutput(body.outputs as WireOutput[]))
         return error(12002, 'Keyset is inactive');
       const signatures = this.sign(body.outputs as WireOutput[]);
-      for (const Y of computeYHexForSecrets(
-        (body.inputs as Array<{ secret: string }>).map(({ secret }) => secret),
-      ))
-        this.spentYs.add(Y);
+      for (const Y of computeYHexForProofs(body.inputs as ProofStateInput[])) this.spentYs.add(Y);
       if (this.droppedSwapResponses > 0) {
         this.droppedSwapResponses--;
         throw new TypeError('connection reset');
@@ -476,9 +472,4 @@ export class FakeBatchMint {
 export function quoteKey(fill: number): { secretKey: Uint8Array; publicKeyHex: string } {
   const secretKey = new Uint8Array(32).fill(fill);
   return { secretKey, publicKeyHex: bytesToHex(secp256k1.getPublicKey(secretKey, true)) };
-}
-
-/** Y values the mint reports for proof state checks. */
-export function proofY(secret: string): string {
-  return hashToCurve(new TextEncoder().encode(secret)).toHex(true);
 }

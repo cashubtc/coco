@@ -1,17 +1,19 @@
 import {
   Amount,
-  hashToCurve,
+  CTSError,
+  hashToCurveHex,
   OutputData,
   type AmountLike,
   type OutputDataLike,
   type Proof,
+  type ProofState as MintProofState,
   type SerializedBlindedSignature,
   type SpendInfo,
   type Token,
 } from '@cashu/cashu-ts';
 import type { CoreProof, ProofState } from './types';
 import type { Logger } from './logging/Logger.ts';
-import { TokenValidationError } from './models/Error.ts';
+import { ProofValidationError, TokenValidationError } from './models/Error.ts';
 import { copySpendInfo, outputSpendInfo } from './proofs/SpendInfo.ts';
 import { normalizeUnit } from './amounts.ts';
 
@@ -431,34 +433,40 @@ export function generateSubId(): string {
   return toBase64Url(bytes);
 }
 
-/**
- * Compute the Y point (hex, compressed) for a single secret using hash-to-curve.
- */
-export function computeYHexForSecrets(secrets: string[]): string[] {
-  const encoder = new TextEncoder();
-  return secrets.map((secret) => hashToCurve(encoder.encode(secret)).toHex(true));
+export function assertProofStateInput(proof: ProofStateInput): void {
+  if (typeof proof?.id !== 'string' || !proof.id)
+    throw new ProofValidationError('Proof keyset id is required');
+  if (typeof proof.secret !== 'string' || !proof.secret)
+    throw new ProofValidationError('Proof secret is required');
+  // cashu-ts otherwise treats a truncated hex v3 id as a legacy keyset.
+  // Keep 12-char legacy v0 base64 IDs valid even if they happen to start with "02" and look hex.
+  if (
+    proof.id.length !== 12 &&
+    proof.id.length !== 16 &&
+    proof.id.length !== 66 &&
+    /^02[0-9a-f]*$/i.test(proof.id)
+  )
+    throw new ProofValidationError('Invalid v3 proof keyset id length');
 }
 
-/**
- * Build bidirectional maps between secrets and their Y points (hex) using hash-to-curve.
- * - yHexBySecret: secret -> Y hex
- * - secretByYHex: Y hex -> secret
- */
-export function buildYHexMapsForSecrets(secrets: string[]): {
-  yHexBySecret: Map<string, string>;
-  secretByYHex: Map<string, string>;
-} {
-  const yHexBySecret = new Map<string, string>();
-  const secretByYHex = new Map<string, string>();
-  const yHexes = computeYHexForSecrets(secrets);
-  for (let i = 0; i < secrets.length; i++) {
-    const secret = secrets[i];
-    const yHex = yHexes[i];
-    if (!secret || !yHex) continue;
-    yHexBySecret.set(secret, yHex);
-    secretByYHex.set(yHex, secret);
+export function isValidCheckState(state: unknown): state is MintProofState['state'] {
+  return state === 'UNSPENT' || state === 'PENDING' || state === 'SPENT';
+}
+
+/** The proof's own keyset selects the curve, even after the mint rotates. */
+export function computeYHex(proof: ProofStateInput): string {
+  assertProofStateInput(proof);
+  try {
+    return hashToCurveHex(proof.secret, proof.id);
+  } catch (error) {
+    if (error instanceof CTSError)
+      throw new ProofValidationError('Invalid proof-state input', error);
+    throw error;
   }
-  return { yHexBySecret, secretByYHex };
+}
+
+export function computeYHexForProofs(proofs: readonly ProofStateInput[]): string[] {
+  return proofs.map(computeYHex);
 }
 
 /**

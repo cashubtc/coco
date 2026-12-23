@@ -15,9 +15,10 @@ import type {
   ReceiveRemote,
   ReceiveRemoteSession,
 } from '@core/operations/receive/ReceiveRemote.ts';
-import { computeYHexForSecrets, deserializeOutputData } from '@core/utils.ts';
+import { deserializeOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
+import { checkProofStates } from '../../ProofState.ts';
 
 /** Submits a persisted request through cashu-ts, without selection, signing, or allocation. */
 export class CashuReceiveRemote implements ReceiveRemote {
@@ -72,25 +73,7 @@ export class CashuReceiveRemote implements ReceiveRemote {
         });
         return result.keep;
       },
-      checkProofStates: async (proofs) => {
-        const ys = computeYHexForSecrets(proofs.map((proof) => proof.secret));
-        const states = [];
-        for (let offset = 0; offset < ys.length; offset += 100) {
-          const batch = ys.slice(offset, offset + 100);
-          const result = await mint.check({ Ys: batch });
-          if (
-            result.states.length !== batch.length ||
-            result.states.some(
-              (state, i) =>
-                state.Y !== batch[i] || !['UNSPENT', 'PENDING', 'SPENT'].includes(state.state),
-            )
-          ) {
-            throw new ProofValidationError('Invalid Receive proof-state evidence');
-          }
-          states.push(...result.states);
-        }
-        return states;
-      },
+      checkProofStates: (proofs) => checkProofStates(wallet, proofs, 'Receive'),
       restoreOutputs: async (serialized) => {
         const outputs = deserializeOutputData(serialized).keep;
         const result = await mint.restore({

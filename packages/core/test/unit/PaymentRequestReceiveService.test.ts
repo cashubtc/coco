@@ -6,6 +6,7 @@ import {
 } from '@cashu/cashu-ts';
 import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
+import { v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { PaymentRequestReceiveService } from '../../services/PaymentRequestReceiveService';
 import {
   OperationInProgressError,
@@ -40,6 +41,7 @@ describe('PaymentRequestReceiveService', () => {
   let receiveOperationService: ReceiveOperationService;
   let transportHandlerProvider: PaymentRequestReceiveTransportHandlerProvider;
   let service: PaymentRequestReceiveService;
+  let restart: () => PaymentRequestReceiveService;
 
   function createPayload(overrides: Partial<PaymentRequestPayload> = {}): PaymentRequestPayload {
     return {
@@ -131,15 +133,17 @@ describe('PaymentRequestReceiveService', () => {
     } as unknown as ReceiveOperationService;
     transportHandlerProvider = new PaymentRequestReceiveTransportHandlerProvider();
 
-    service = new PaymentRequestReceiveService(
-      new RepositoryCoreTransactionRunner(repositories),
-      operationRepository,
-      attemptRepository,
-      receiveOperationService,
-      receiveOperationRepository,
-      mintService,
-      transportHandlerProvider,
-    );
+    restart = () =>
+      new PaymentRequestReceiveService(
+        new RepositoryCoreTransactionRunner(repositories),
+        operationRepository,
+        attemptRepository,
+        receiveOperationService,
+        receiveOperationRepository,
+        mintService,
+        transportHandlerProvider,
+      );
+    service = restart();
   });
 
   it('creates active CREQB payment requests by default', async () => {
@@ -637,7 +641,7 @@ describe('PaymentRequestReceiveService', () => {
     expect((await operationRepository.getById(operation.id))?.state).toBe('completed');
   });
 
-  it('returns the existing finalized attempt for duplicate payload delivery', async () => {
+  it('retains the pre-B3 fingerprint and deduplicates legacy deliveries across restart', async () => {
     const operation = await service.create({
       amount: Amount.from(100),
       mints: [mintUrl],
@@ -646,10 +650,51 @@ describe('PaymentRequestReceiveService', () => {
     const payload = createPayload();
 
     const first = await service.claimPayload(operation.id, payload);
-    const second = await service.claimPayload(operation.id, payload);
+    expect(first.attempt.payloadHash).toBe(
+      '4becb68b305a7d74e15109397673fa7657a9d7c66a8cb22183d9aaa9fadb06d9',
+    );
+    const second = await restart().claimPayload(operation.id, payload);
 
     expect(second.attempt.id).toBe(first.attempt.id);
     expect(receiveOperationService.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('deduplicates reordered mixed deliveries using the 48-byte v3 Y', async () => {
+    await service.create({ amount: Amount.from(100), mints: [mintUrl], requestId: 'request-id' });
+    const payload = createPayload();
+    const { id, secret, amount, C } = v3Proofs().bearer;
+    const proofs = [...payload.proofs, { id, secret, amount, C }];
+    const first = await service.ingestPayload({ ...payload, proofs });
+    expect(first.attempt.payloadHash).toBe(
+      'b50b6dc2f4283d8bd7d9b6c029765aa07399ef4c6036ba286066ff3ed083e338',
+    );
+    const second = await restart().ingestPayload({ ...payload, proofs: [...proofs].reverse() });
+    expect(second.attempt.id).toBe(first.attempt.id);
+    expect(receiveOperationService.init).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ id: undefined }, { secret: undefined }, { id: 1 }, { secret: '' }, { secret: 1 }])(
+    'rejects invalid proof identity %o before accepting delivery',
+    async (invalid) => {
+      await service.create({ amount: Amount.from(100), mints: [mintUrl], requestId: 'request-id' });
+      const payload = createPayload();
+      const proof = { ...payload.proofs[0], amount: 100, ...invalid };
+      await expect(
+        service.ingestPayload(JSON.stringify({ ...payload, proofs: [proof] })),
+      ).rejects.toBeInstanceOf(PaymentRequestError);
+      expect(receiveOperationService.init).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves the proof validation cause for unsupported keyset versions', async () => {
+    const payload = createPayload();
+    const proof = { ...payload.proofs[0]!, id: '03' + '00'.repeat(32) };
+    const error = await service
+      .ingestPayload({ ...payload, proofs: [proof] })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(PaymentRequestError);
+    expect(error).toMatchObject({ cause: expect.any(ProofValidationError) });
+    expect(receiveOperationService.init).not.toHaveBeenCalled();
   });
 
   it('returns the finalized attempt for duplicate payload ingestion after completion', async () => {

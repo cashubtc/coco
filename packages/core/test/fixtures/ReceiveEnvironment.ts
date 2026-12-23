@@ -23,7 +23,7 @@ import {
 } from '../../operations/receive/ReceiveTransitions.ts';
 import type { Transition } from '../../transactions/Transition.ts';
 import {
-  computeYHexForSecrets,
+  computeYHexForProofs,
   getSecretsFromSerializedOutputData,
   mapProofToCoreProof,
   type SerializedOutputData,
@@ -95,7 +95,7 @@ export function proofStates(
   proofs: readonly Proof[],
   state: 'UNSPENT' | 'SPENT' | 'PENDING' = 'UNSPENT',
 ): ProofState[] {
-  return computeYHexForSecrets(proofs.map((proof) => proof.secret)).map((Y) => ({
+  return computeYHexForProofs(proofs).map((Y) => ({
     Y,
     state,
     witness: null,

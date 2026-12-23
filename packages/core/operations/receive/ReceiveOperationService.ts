@@ -29,8 +29,9 @@ import type { MintService } from '@core/services/MintService.ts';
 import { decodeTokenWithKeysets } from '@core/tokens/TokenDecoding.ts';
 import type { CoreTransactionRunner } from '@core/transactions/CoreTransaction.ts';
 import {
-  computeYHexForSecrets,
+  computeYHexForProofs,
   generateSubId,
+  isValidCheckState,
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '@core/utils.ts';
@@ -375,12 +376,10 @@ export class ReceiveOperationService {
   ): Promise<ProofState[]> {
     if (!proofs.length) return [];
     const states = await remote.checkProofStates(proofs);
-    const ys = computeYHexForSecrets(proofs.map((proof) => proof.secret));
+    const ys = computeYHexForProofs(proofs);
     if (
       states.length !== proofs.length ||
-      states.some(
-        (state, i) => state.Y !== ys[i] || !['UNSPENT', 'PENDING', 'SPENT'].includes(state.state),
-      )
+      states.some((state, i) => state?.Y !== ys[i] || !isValidCheckState(state?.state))
     ) {
       throw new ProofValidationError('Invalid Receive proof-state evidence');
     }

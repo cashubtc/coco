@@ -6,6 +6,7 @@ import {
   createBlindSignature,
   createNewMintKeys,
   hashToCurve,
+  hashToCurveHex,
   pointFromHex,
   schnorrSignMessage,
   serializeMintKeys,
@@ -14,6 +15,8 @@ import {
   type Proof,
 } from '@cashu/cashu-ts';
 import { describe, expect, it } from 'bun:test';
+import { v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
+import { ProofValidationError } from '../../models/Error.ts';
 import { CashuReceiveRemote } from '../../infra/handlers/receive/CashuReceiveRemote.ts';
 import type { MintRequestFn } from '../../infra/MintRequestProvider.ts';
 import type { MintMetadata } from '../../mints/MintMetadata.ts';
@@ -98,7 +101,13 @@ function environment() {
         state: behavior.states === 'wrong-Y' ? 'SPENT' : behavior.states,
         witness: null,
       }));
+      if (behavior.states === 'mixed') {
+        states = states
+          .map(({ Y, witness }) => ({ Y, witness, state: Y.length === 96 ? 'SPENT' : 'PENDING' }))
+          .reverse();
+      }
       if (behavior.states === 'short') states = [];
+      if (behavior.states === 'missing-Y') return { states: [{ state: 'SPENT' }] } as T;
       if (behavior.states === 'wrong-Y') states[0]!.Y = 'other';
       return { states } as T;
     }
@@ -249,18 +258,55 @@ describe('Cashu Receive protocol', () => {
     expect(await session.restoreOutputs(env.request.outputData)).toHaveLength(1);
   });
 
-  it('batches proof-state requests at 100 and validates every returned identity', async () => {
+  it('batches proof-state checks at the SDK default limit', async () => {
     const env = environment();
-    const session = env.remote.open(metadata, 'sat');
-    const proofs = Array.from({ length: 205 }, (_, i) => ({
+    const proofs = Array.from({ length: 505 }, (_, i) => ({
       ...env.request.inputProofs[0]!,
       secret: `input-${i}`,
     }));
-    expect(await session.checkProofStates(proofs)).toHaveLength(205);
-    expect(env.calls.map((call) => (call.body!.Ys as string[]).length)).toEqual([100, 100, 5]);
-    env.behavior.states = 'wrong-Y';
-    await expect(session.checkProofStates(proofs)).rejects.toThrow();
-    env.behavior.states = 'short';
-    await expect(session.checkProofStates(proofs)).rejects.toThrow();
+    expect(await env.remote.open(metadata, 'sat').checkProofStates(proofs)).toHaveLength(505);
+    expect(env.calls.map((call) => (call.body!.Ys as string[]).length)).toEqual([500, 5]);
   });
+
+  it('returns mixed states in proof order even when the mint reverses its response', async () => {
+    const env = environment();
+    const session = env.remote.open(metadata, 'sat');
+    env.behavior.states = 'mixed';
+    const legacy = env.request.inputProofs[0]!;
+    const { bearer } = v3Proofs();
+    expect(legacy.id).toStartWith('01');
+    for (const proofs of [
+      [legacy, bearer],
+      [bearer, legacy],
+    ]) {
+      const states = await session.checkProofStates(proofs);
+      expect(states).toMatchObject(
+        proofs.map(({ id, secret }) => ({
+          Y: hashToCurveHex(secret, id),
+          state: id === legacy.id ? 'PENDING' : 'SPENT',
+        })),
+      );
+    }
+    for (const { body } of env.calls) expect(Object.keys(body!)).toEqual(['Ys']);
+  });
+
+  it.each(['wrong-Y', 'missing-Y', 'short', 'UNKNOWN'])('rejects %s evidence', async (kind) => {
+    const env = environment();
+    env.behavior.states = kind;
+    await expect(
+      env.remote.open(metadata, 'sat').checkProofStates([env.request.inputProofs[0]!]),
+    ).rejects.toThrow();
+  });
+
+  it.each([{ id: '' }, { secret: '' }, { id: '02abcd' }])(
+    'rejects %o before sending',
+    async (invalid) => {
+      const env = environment();
+      const proof = { ...env.request.inputProofs[0]!, ...invalid };
+      await expect(
+        env.remote.open(metadata, 'sat').checkProofStates([proof]),
+      ).rejects.toBeInstanceOf(ProofValidationError);
+      expect(env.calls).toHaveLength(0);
+    },
+  );
 });

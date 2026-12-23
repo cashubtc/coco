@@ -1,18 +1,19 @@
 import { Amount, type ProofState } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { ProofStateWatcherService } from '../../services/watchers/ProofStateWatcherService.ts';
+import { ProofValidationError } from '../../models/Error.ts';
 import type { MintAdapter } from '../../infra/MintAdapter.ts';
 import { type SubscriptionCallback, SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import { waitFor } from '../waitFor.ts';
 import type { CoreProof } from '../../types.ts';
-import { buildYHexMapsForSecrets } from '../../utils.ts';
+import { computeYHex } from '../../utils.ts';
 import { createSendEnvironment } from '../fixtures/SendEnvironment.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { testMintKeysetId } from '../fixtures/MintMetadata.ts';
 
 type Notify = SubscriptionCallback<{ Y: string; state: ProofState['state'] }>;
 const mintUrl = 'https://mint.test';
-const yOf = (secret: string) => buildYHexMapsForSecrets([secret]).yHexBySecret.get(secret)!;
+const yOf = (secret: string) => computeYHex({ id: testMintKeysetId(), secret });
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -108,6 +109,22 @@ describe('Proof watcher with real Send coordination', () => {
   };
   afterEach(async () => {
     for (const watcher of watchers.splice(0)) await watcher.stop();
+  });
+
+  it('releases all claimed watches when one proof cannot be hashed', async () => {
+    const h = await setup();
+    await h.seed('valid');
+    await h.seed('malformed', ['\ud800']);
+    await h.watcher.start();
+    await expect(h.watcher.watchProof(mintUrl, ['valid', '\ud800'])).rejects.toBeInstanceOf(
+      ProofValidationError,
+    );
+    expect(h.subscribe).not.toHaveBeenCalled();
+    await h.watcher.watchProof(mintUrl, ['valid']);
+    h.notify('valid');
+    await h.finalized.promise;
+    expect((await h.service.getOperation('valid'))?.state).toBe('finalized');
+    expect((await h.service.getOperation('malformed'))?.state).toBe('pending');
   });
 
   it('commits the last spent proof and Send completion before publishing, including duplicate observations', async () => {
