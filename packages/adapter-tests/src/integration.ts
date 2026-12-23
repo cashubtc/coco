@@ -645,7 +645,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
     });
 
     describe('Mint Quote Workflow', () => {
-      it('resumes an imported external quote through a plugin after restart', async () => {
+      it('resumes an imported unlocked quote through a plugin after restart', async () => {
         const { repositories, dispose } = await createRepositories();
         let pluginCtx!: PluginContext;
         const plugin: Plugin = {
@@ -680,6 +680,9 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           await mgr.dispose();
 
           mgr = await open();
+          const stored = await pluginCtx.quotes.mint.get({ mintUrl, quoteId: external.quote });
+          expect(stored?.quoteId).toBe(external.quote);
+          expect(Boolean(stored?.pubkey)).toBe(false);
           const existing = await pluginCtx.ops.mint.listByQuote({
             mintUrl,
             quoteId: external.quote,
@@ -773,6 +776,9 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
               locked,
             });
           const quotes = [await create(true), await create(false), await create(true)];
+          expect(Boolean(quotes[0]!.pubkey)).toBe(true);
+          expect(Boolean(quotes[1]!.pubkey)).toBe(false);
+          expect(Boolean(quotes[2]!.pubkey)).toBe(true);
           await awaitMintQuotesPaid(mgr, mintUrl, quotes);
 
           const operation = await mgr.ops.mint.batch.execute({
@@ -797,7 +803,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         // The Manager's limiter allows a burst of 20 requests, then one every 3 seconds.
       }, 20000);
 
-      it('should claim quotes paid before startup as one Batch Mint Operation', async () => {
+      it('should claim quotes with distinct default locks after restart as one Batch Mint Operation', async () => {
         const { repositories, dispose } = await createRepositories();
         try {
           mgr = await initializeCoco({
@@ -818,6 +824,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
               }),
             );
           }
+          expect(new Set(quotes.map(({ pubkey }) => pubkey)).size).toBe(3);
           await awaitMintQuotesPaid(mgr, mintUrl, quotes);
 
           await mgr.dispose();
@@ -830,7 +837,14 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           await mgr.waitForMintOperationProcessor();
 
           const batchIds = new Set<string>();
-          for (const { quoteId } of quotes) {
+          for (const { quoteId, pubkey } of quotes) {
+            if (!pubkey) throw new Error('Expected a NUT-20 lock on each new BOLT11 quote');
+            expect((await mgr.quotes.mint.get({ mintUrl, quoteId }))?.pubkey).toBe(pubkey);
+            const key = await repositories.keyRingRepository.getPersistedKeyPair(
+              pubkey,
+              'nut20_mint_quote',
+            );
+            expect(key?.derivationIndex).toBeDefined();
             const [batch, ...others] = await mgr.ops.mint.batch.listByQuote({ mintUrl, quoteId });
             expect(others).toHaveLength(0);
             expect(batch?.state).toBe('finalized');

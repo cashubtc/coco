@@ -1,4 +1,4 @@
-import { Amount, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
+import { Amount, CTSError, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
 import { assertSameUnit } from '@core/amounts';
 import type {
@@ -25,6 +25,20 @@ import { mintQuoteObservationFromBolt11Response } from '../../../models/MintQuot
 import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
 import { hasSameMintQuoteOwnership } from '../../../quotes/MintQuoteOwnership.ts';
 
+// cashu-ts checks the lock before returning the quote. Only translate its two local
+// validation errors, leaving transport and mint rejections (CTSError subclasses) intact.
+function handleQuoteLockError(error: unknown): never {
+  if (
+    error instanceof CTSError &&
+    error.constructor === CTSError &&
+    (error.message === 'Mint returned unlocked mint quote' ||
+      error.message === 'Mint quote is not locked to the requested pubkey')
+  ) {
+    throw new MintQuoteValidationError(error.message, error);
+  }
+  throw error;
+}
+
 /**
  * The quote argument for a mint submission. Zero accounting tells cashu-ts to use it as given, so
  * no quote check runs before the mint request. It is never persisted or read as an observation.
@@ -44,37 +58,53 @@ function submissionQuote(
 export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
   constructor(private readonly keyRingService: KeyRingService) {}
 
-  async createQuote(ctx: CreateMintQuoteContext<'bolt11'>): Promise<MintQuote<'bolt11'>> {
-    const { amount, locked, ownedPubkey } = ctx.createQuoteData;
-    const shouldLock = locked === true || ownedPubkey !== undefined;
-    if (shouldLock) {
+  private async resolveLockPubkey(
+    ctx: CreateMintQuoteContext<'bolt11'>,
+  ): Promise<string | undefined> {
+    const { locked, ownedPubkey } = ctx.createQuoteData;
+    if (locked === false) {
+      if (ownedPubkey !== undefined) {
+        throw new MintQuoteValidationError(
+          'An unlocked BOLT11 quote cannot specify an owned public key',
+        );
+      }
+      return undefined;
+    }
+
+    if (locked === true || ownedPubkey !== undefined) {
       await ctx.mintService.assertNutSupported(
         ctx.mintUrl,
         20,
         'locked BOLT11 mint quote',
         ctx.deferPublication,
       );
+    } else if (!(await ctx.mintService.supportsNut(ctx.mintUrl, 20, ctx.deferPublication))) {
+      return undefined;
     }
-    const lockPubkey =
-      shouldLock && !ownedPubkey
-        ? (await this.keyRingService.generateMintQuoteKeyPair()).publicKeyHex
-        : ownedPubkey;
-    if (lockPubkey && ownedPubkey) {
-      // TODO: Support third-party quote locks as a distinct flow. Coco currently expects to
-      // redeem every created quote, so an explicitly supplied key must be locally owned.
-      await this.requireQuoteKey(lockPubkey);
+
+    if (ownedPubkey !== undefined) {
+      if (!ownedPubkey) throw new MintQuoteValidationError('Empty BOLT11 quote public key');
+      await this.requireQuoteKey(ownedPubkey);
+      return ownedPubkey;
     }
-    // cashu-ts locks every typed bolt11 quote. Coco keeps its policy: an unlocked quote goes
-    // through the generic creator, which works on a mint without NUT-20.
+    return (await this.keyRingService.generateMintQuoteKeyPair()).publicKeyHex;
+  }
+
+  async createQuote(ctx: CreateMintQuoteContext<'bolt11'>): Promise<MintQuote<'bolt11'>> {
+    const { amount } = ctx.createQuoteData;
+    const lockPubkey = await this.resolveLockPubkey(ctx);
+    // The typed cashu-ts BOLT11 creator requires a lock. Only unlocked requests use the generic one.
     const remoteQuote = lockPubkey
-      ? await ctx.wallet.createMintQuoteBolt11(amount.amount, lockPubkey)
+      ? await ctx.wallet
+          .createMintQuoteBolt11(amount.amount, lockPubkey)
+          .catch(handleQuoteLockError)
       : await ctx.wallet.createMintQuote<MintQuoteBolt11Response>('bolt11', {
           amount: Amount.from(amount.amount).toBigInt(),
         });
     if (!Amount.from(remoteQuote.amount).equals(amount.amount)) {
       throw new MintQuoteValidationError('Mint returned a BOLT11 quote for a different amount');
     }
-    if (lockPubkey && remoteQuote.pubkey !== lockPubkey) {
+    if (!hasSameMintQuoteOwnership('bolt11', remoteQuote.pubkey, lockPubkey)) {
       throw new MintQuoteValidationError(
         'Mint returned a BOLT11 quote with an unexpected NUT-20 public key',
       );

@@ -67,7 +67,8 @@ describe.each(['memory', 'sqlite'] as const)('public event delivery (%s)', (adap
       if (locked) throw new Error('Wallet Seed unavailable');
       return new Uint8Array(64).fill(5);
     });
-    const createQuote = () => coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 8 });
+    const createQuote = () =>
+      coco.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 8, locked: false });
     const release = Promise.withResolvers<void>();
     coco.once('auth-session:updated', () => release.promise);
     coco.once('auth-session:deleted', () => release.promise);

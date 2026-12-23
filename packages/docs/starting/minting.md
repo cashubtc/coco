@@ -25,6 +25,14 @@ const pendingMint = await coco.ops.mint.prepare({
 });
 ```
 
+When the mint advertises NUT-20, Coco locks each new BOLT11 quote to a fresh
+Wallet key and stores the key before requesting the invoice. Coco uses that key
+automatically when redeeming the quote. Other mints receive an unlocked request.
+Pass `locked: true` to require locking or `locked: false` to opt out when creating
+the quote.
+
+You can also specify a custom unit.
+
 ```ts
 const customUnitQuote = await coco.quotes.mint.create({
   mintUrl: 'https://minturl.com',

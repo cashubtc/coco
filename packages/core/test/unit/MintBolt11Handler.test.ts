@@ -104,7 +104,7 @@ describe('MintBolt11Handler', () => {
 
   const buildCreateQuoteContext = (): CreateMintQuoteContext<'bolt11'> => ({
     mintUrl,
-    createQuoteData: { amount: { amount: Amount.from(10), unit: 'sat' } },
+    createQuoteData: { amount: { amount: Amount.from(10), unit: 'sat' }, locked: false },
     wallet,
     mintAdapter,
     proofRepository,
@@ -216,7 +216,7 @@ describe('MintBolt11Handler', () => {
   });
 
   describe('quotes', () => {
-    it('creates a BOLT11 mint quote through the wallet', async () => {
+    it('creates an explicitly unlocked BOLT11 mint quote through the wallet', async () => {
       const result = await handler.createQuote(buildCreateQuoteContext());
 
       expect(wallet.createMintQuote).toHaveBeenCalledWith('bolt11', { amount: 10n });
@@ -232,7 +232,7 @@ describe('MintBolt11Handler', () => {
       expect(result.method).toBe('bolt11');
     });
 
-    it('creates an opt-in locked BOLT11 quote with a fresh persisted key', async () => {
+    it('creates an explicitly locked BOLT11 quote with a fresh persisted key', async () => {
       const result = await handler.createQuote({
         ...buildCreateQuoteContext(),
         createQuoteData: {
@@ -251,6 +251,18 @@ describe('MintBolt11Handler', () => {
       expect(wallet.createMintQuoteBolt11).toHaveBeenCalledWith(Amount.from(10), quotePubkey);
       expect(result.pubkey).toBe(quotePubkey);
       expect((wallet.createMintQuote as Mock<any>).mock.calls).toHaveLength(0);
+    });
+
+    it('rejects an owned public key on an explicitly unlocked request', async () => {
+      const ctx = buildCreateQuoteContext();
+      await expect(
+        handler.createQuote({
+          ...ctx,
+          createQuoteData: { ...ctx.createQuoteData, locked: false, ownedPubkey: quotePubkey },
+        }),
+      ).rejects.toBeInstanceOf(MintQuoteValidationError);
+      expect(wallet.createMintQuote).not.toHaveBeenCalled();
+      expect(wallet.createMintQuoteBolt11).not.toHaveBeenCalled();
     });
 
     it('rejects an owned locking key before remote creation when it is not persisted', async () => {
