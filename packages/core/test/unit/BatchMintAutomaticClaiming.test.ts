@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { Amount } from '@cashu/cashu-ts';
 import type { CocoConfig } from '../../Manager.ts';
+import { scheduleMintSwapRetry } from '../../operations/mintSwap/MintSwapValidation.ts';
 import type { Plugin } from '../../plugin.ts';
 import type { BatchMintBehavior } from '../fixtures/BatchMintMint.ts';
 import { mintSwapFixtures } from '../fixtures/MintSwap.ts';
@@ -135,8 +136,17 @@ describe('Automatic Batch Mint claiming', () => {
         amount: 10,
       });
       await paid('swapped');
+      // Keep the swap active across startup repair so ordinary claiming must skip its quote.
+      const now = Date.now();
+      const parent = scheduleMintSwapRetry(
+        mintSwapFixtures('swap', now).preparing,
+        { category: 'transient', code: 'remote_unavailable' },
+        now,
+        0.5,
+        now + 60_000,
+      );
       await h.repo.mintSwap.operationRepository.create({
-        ...mintSwapFixtures('swap').preparing,
+        ...parent,
         destinationMintUrl: h.mint.mintUrl,
         destinationQuote: { mintUrl: h.mint.mintUrl, method: 'bolt11', quoteId: 'swapped' },
       });
