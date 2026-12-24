@@ -1,4 +1,4 @@
-import { HttpResponseError, NetworkError } from '@cashu/cashu-ts';
+import { CTSError, HttpResponseError, NetworkError } from '@cashu/cashu-ts';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { MintQuoteValidationError, ProofValidationError } from '../../models/Error.ts';
 import {
@@ -85,16 +85,24 @@ describe('BOLT11 quote locking', () => {
   });
 
   it.each([
-    ['a missing key', undefined, undefined],
-    ['a foreign key', true, foreignKey.publicKeyHex],
-    ['an unexpected key on an unlocked quote', false, foreignKey.publicKeyHex],
-  ] as const)('rejects %s without storing or retrying the quote', async (_, locked, pubkey) => {
-    await setup();
-    mint.createQuoteResponse = (quote) => Response.json({ ...quote, pubkey });
-    await expect(create(locked)).rejects.toBeInstanceOf(MintQuoteValidationError);
-    expect(requests()).toHaveLength(1);
-    expect(await h.coco.quotes.mint.listPending()).toEqual([]);
-  });
+    ['a missing key', undefined, undefined, CTSError],
+    ['a foreign key', true, foreignKey.publicKeyHex, CTSError],
+    [
+      'an unexpected key on an unlocked quote',
+      false,
+      foreignKey.publicKeyHex,
+      MintQuoteValidationError,
+    ],
+  ] as const)(
+    'rejects %s without storing or retrying the quote',
+    async (_, locked, pubkey, expectedError) => {
+      await setup();
+      mint.createQuoteResponse = (quote) => Response.json({ ...quote, pubkey });
+      await expect(create(locked)).rejects.toBeInstanceOf(expectedError);
+      expect(requests()).toHaveLength(1);
+      expect(await h.coco.quotes.mint.listPending()).toEqual([]);
+    },
+  );
 
   it('requires an exact key echo even when cashu-ts accepts a case change', async () => {
     await setup();
@@ -113,7 +121,7 @@ describe('BOLT11 quote locking', () => {
         const key = await h.repo.keyRingRepository.getPersistedKeyPair(String(pubkey), purpose);
         persistedAtRequest = key?.publicKeyHex;
         if (failure === 'network') throw new TypeError('connection reset');
-        return Response.json({ detail: 'Mint returned unlocked mint quote' }, { status: 403 });
+        return Response.json({ detail: 'Mint rejected locked quote' }, { status: 403 });
       };
       await expect(create()).rejects.toBeInstanceOf(
         failure === 'network' ? NetworkError : HttpResponseError,

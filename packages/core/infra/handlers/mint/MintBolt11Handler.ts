@@ -1,4 +1,4 @@
-import { Amount, CTSError, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
+import { Amount, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
 import { assertSameUnit } from '@core/amounts';
 import type {
@@ -24,20 +24,6 @@ import { mintQuoteFromBolt11Response, type MintQuote } from '../../../models/Min
 import { mintQuoteObservationFromBolt11Response } from '../../../models/MintQuoteObservationFactory';
 import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
 import { hasSameMintQuoteOwnership } from '../../../quotes/MintQuoteOwnership.ts';
-
-// cashu-ts checks the lock before returning the quote. Only translate its two local
-// validation errors, leaving transport and mint rejections (CTSError subclasses) intact.
-function handleQuoteLockError(error: unknown): never {
-  if (
-    error instanceof CTSError &&
-    error.constructor === CTSError &&
-    (error.message === 'Mint returned unlocked mint quote' ||
-      error.message === 'Mint quote is not locked to the requested pubkey')
-  ) {
-    throw new MintQuoteValidationError(error.message, error);
-  }
-  throw error;
-}
 
 /**
  * The quote argument for a mint submission. Zero accounting tells cashu-ts to use it as given, so
@@ -95,9 +81,7 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
     const lockPubkey = await this.resolveLockPubkey(ctx);
     // The typed cashu-ts BOLT11 creator requires a lock. Only unlocked requests use the generic one.
     const remoteQuote = lockPubkey
-      ? await ctx.wallet
-          .createMintQuoteBolt11(amount.amount, lockPubkey)
-          .catch(handleQuoteLockError)
+      ? await ctx.wallet.createMintQuoteBolt11(amount.amount, lockPubkey)
       : await ctx.wallet.createMintQuote<MintQuoteBolt11Response>('bolt11', {
           amount: Amount.from(amount.amount).toBigInt(),
         });
