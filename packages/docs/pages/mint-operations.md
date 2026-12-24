@@ -32,6 +32,24 @@ canonical quote or a structural quote ref with `{ mintUrl, quoteId, method }`.
 The old single-operation quote lookup was removed because reusable quotes can
 back multiple mint operations; use `listByQuote({ mintUrl, quoteId })` instead.
 
+## BOLT11 quote locking
+
+The optional `locked` field on `coco.quotes.mint.create` controls new BOLT11 quotes.
+
+| `locked` | Mint advertises NUT-20 | Mint does not advertise NUT-20           |
+| -------- | ---------------------- | ---------------------------------------- |
+| Omitted  | Locked quote           | Unlocked quote                           |
+| `true`   | Locked quote           | Creation fails before a key is allocated |
+| `false`  | Unlocked quote         | Unlocked quote                           |
+
+For each locked request, Coco derives a fresh key from the Wallet Seed and
+persists it before contacting the quote endpoint. The mint must echo that exact
+public key. Coco rejects an unexpected lock on an unlocked request and never
+retries a failed locked request as unlocked.
+
+Existing unlocked quotes remain readable, refreshable and redeemable without a
+key. BOLT12, onchain and Mint Swap destination quotes always use a lock.
+
 ## Quote Identity and Refs
 
 `QuoteIdentity` is the methodless lookup shape `{ mintUrl, quoteId }`. Use it

@@ -15,7 +15,10 @@ export type CreateMintQuoteInput =
       method: 'bolt11';
       amount: UnitAmountLike;
       unit?: string;
-      /** Create a NUT-20 quote locked to a fresh, persisted wallet key. */
+      /**
+       * By default, lock the quote to a fresh, persisted Wallet key when the mint advertises
+       * NUT-20. Set true to require support or false to request an unlocked quote.
+       */
       locked?: boolean;
     }
   | {
@@ -67,7 +70,7 @@ export class MintQuoteApi {
       const parsed = parseUnitAmount(input.amount, { explicitUnit: input.unit });
       return this.quoteLifecycle.createMintQuote(input.mintUrl, input.method, {
         amount: parsed,
-        ...(input.locked === true ? { locked: true } : {}),
+        ...(input.locked !== undefined ? { locked: input.locked } : {}),
       });
     }
 

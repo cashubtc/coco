@@ -509,6 +509,11 @@ inspectable in `parse()` with `payableMints: []` and is rejected with `PaymentRe
 - `melt.create(...)`, `melt.get({ mintUrl, quoteId })`
 - `melt.listPending({ method? })`, `melt.refresh({ mintUrl, quoteId })`
 
+For new BOLT11 quotes, `manager.quotes.mint.create` locks each quote to a fresh,
+persisted Wallet key when the mint advertises NUT-20. Pass `locked: true` to
+require NUT-20 or `locked: false` to request an unlocked quote. Existing quotes
+keep their original locks or remain unlocked.
+
 Quote refreshes persist canonical quote snapshots before emitting
 `mint-quote:updated` or `melt-quote:updated`. Use `manager.on(...)` for live
 application flows and operation APIs when a mint or melt should be finalized.

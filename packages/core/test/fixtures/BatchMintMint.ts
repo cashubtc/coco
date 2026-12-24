@@ -133,6 +133,7 @@ export class FakeBatchMint {
   }> = [];
   /** Whether the mint advertises NUT-20 quote locking. */
   nut20 = true;
+  createQuoteResponse?: (quote: Record<string, unknown>) => Response | Promise<Response>;
   private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
@@ -258,7 +259,12 @@ export class FakeBatchMint {
         amountPaid: 0,
         ...(body.pubkey ? { pubkey: body.pubkey } : {}),
       });
-      return json(this.quoteResponse(created.quote));
+      // The typed cashu-ts BOLT11 creator checks the invoice amount in the human-readable prefix.
+      if (created.method === 'bolt11' && created.unit === 'sat') {
+        created.request = `lnbc${created.amount}0n1test`;
+      }
+      const response = this.quoteResponse(created.quote);
+      return this.createQuoteResponse ? this.createQuoteResponse(response) : json(response);
     }
     if (path === '/v1/melt/bolt11' && this.meltResponse && this.meltResponse.quote === body.quote) {
       return json({ ...this.meltResponse, unit: 'sat', state: 'PAID', fee_reserve: 0, change: [] });

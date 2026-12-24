@@ -885,6 +885,7 @@ describe('Mint Swap real runtime boundaries', () => {
       if (kind === 'mint') {
         const createdQuote: MintQuoteBolt11Response = {
           ...env.destinationResponse('new-mint-quote'),
+          pubkey: undefined,
           state: 'UNPAID',
           amount_paid: Amount.zero(),
           amount_issued: Amount.zero(),
@@ -894,6 +895,7 @@ describe('Mint Swap real runtime boundaries', () => {
           mintUrl: env.fixture.parent.destinationMintUrl,
           method: 'bolt11',
           amount: 8,
+          locked: false,
         });
       } else {
         spyOn(Wallet.prototype, 'createMeltQuoteBolt11').mockResolvedValue({

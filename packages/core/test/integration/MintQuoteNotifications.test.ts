@@ -72,6 +72,7 @@ it.each(['bolt11', 'bolt12', 'onchain'] as const)(
           ? { mintUrl: liveMintUrl, method, amount: { amount: 8, unit } }
           : { mintUrl: liveMintUrl, method, unit },
       );
+      if (method !== 'bolt11' || info.nuts[20]?.supported) expect(quote.pubkey).toBeTruthy();
       const originalFetch = globalThis.fetch;
       const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (input, init) => {
         await releasePoll.promise;

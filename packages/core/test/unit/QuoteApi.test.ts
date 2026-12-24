@@ -149,7 +149,7 @@ describe('QuoteApi', () => {
     });
   });
 
-  it('delegates opt-in locked BOLT11 quote creation', async () => {
+  it('delegates explicitly required BOLT11 quote locking', async () => {
     await expect(
       api.mint.create({
         mintUrl,

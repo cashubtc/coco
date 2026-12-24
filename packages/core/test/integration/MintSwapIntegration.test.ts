@@ -79,6 +79,7 @@ describe('Mint Swap with two real mints', () => {
       });
       expect(prepared.state).toBe('prepared');
       if (prepared.state !== 'prepared') return;
+      expect((await coco.quotes.mint.get(prepared.destinationQuote))?.pubkey).toBeTruthy();
       const bounds = prepared.sourceDebitBounds;
 
       const states: string[] = [];
