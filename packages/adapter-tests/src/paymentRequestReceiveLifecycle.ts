@@ -10,7 +10,7 @@ import type { IntegrationTestOptions, IntegrationTestRunner } from './integratio
 type IngestPayload = PluginContext['paymentRequests']['incoming']['ingestPayload'];
 
 // Interrupt the caller only after the real adapter has committed the received attempt.
-function afterDeliveryRecorded(
+export function afterDeliveryRecorded(
   repositories: Repositories,
   operationId: string,
   next: () => void | Promise<void>,
