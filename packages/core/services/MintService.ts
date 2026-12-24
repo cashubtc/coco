@@ -18,6 +18,7 @@ import type { MintInfo } from '../types';
 import type { Logger } from '../logging/Logger.ts';
 import { normalizeMintUrl } from '../utils';
 import { DEFAULT_UNIT, normalizeUnit, normalizeUnitAmount, type UnitAmount } from '../amounts.ts';
+import { unixMillisecondsToSeconds } from '../time.ts';
 
 function supportsNut29MintQuoteCheckFromInfo(mintInfo: MintInfo, method: string): boolean {
   const nuts = mintInfo.nuts as unknown;
@@ -253,7 +254,7 @@ export class MintService {
       request.kind === 'if-stale' &&
       staleToken === undefined &&
       cached &&
-      cached.mint.updatedAt >= Math.floor(Date.now() / 1000) - MINT_REFRESH_TTL_S
+      cached.mint.updatedAt >= unixMillisecondsToSeconds(Date.now()) - MINT_REFRESH_TTL_S
     )
       return cached;
 

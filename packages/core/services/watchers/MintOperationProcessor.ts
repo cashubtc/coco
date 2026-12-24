@@ -9,7 +9,7 @@ import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { MintService } from '../MintService.ts';
 
 export interface MintOperationProcessorOptions {
-  /** Window for collecting automatic quote claims into one batch, in ms. Defaults to `3000`. */
+  /** Window for collecting automatic quote claims into one batch, in milliseconds. Defaults to `3000`. */
   processIntervalMs?: number;
   /** Claim cached and newly observed Mint Quote value automatically. Defaults to `true`. */
   autoClaimMintQuotes?: boolean;
