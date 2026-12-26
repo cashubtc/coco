@@ -21,7 +21,6 @@ import type { Keyset } from '../models/Keyset';
 import type { Mint } from '../models/Mint';
 import type { SendOperation, SendOperationState } from '../operations/send/SendOperation';
 import type { CoreProof, ProofState } from '../types';
-import type { MintMethodRemoteState } from '../operations/mint/MintMethodHandler';
 import type { MintSwapPersistence } from '../operations/mintSwap/MintSwapOperationRepository.ts';
 import type { BatchMintPersistence } from '../operations/batchMint/BatchMintOperationRepository.ts';
 
@@ -198,21 +197,12 @@ export interface MintQuoteRepository {
    * Upserting the same normalized `{ mintUrl, method, quoteId }` updates that quote. Upserting a
    * different method with the same normalized `{ mintUrl, quoteId }` must fail with a quote
    * identity conflict instead of creating an ambiguous methodless public identity.
+   *
+   * Persist the resolved Mint Quote Accounting and `remoteUpdatedAt` together. Derive the
+   * BOLT11 `state` projection from `amountPaid` and `amountIssued` even if the supplied state differs.
    */
   upsertMintQuote(quote: MintQuote): Promise<void>;
 
-  /**
-   * Update canonical BOLT11 accounting from a legacy state observation.
-   *
-   * @deprecated Persist a canonical quote observation with `amountPaid` and `amountIssued`.
-   */
-  setMintQuoteState(
-    mintUrl: string,
-    method: string,
-    quoteId: string,
-    state: MintMethodRemoteState,
-    observedAt?: number,
-  ): Promise<void>;
   getPendingMintQuotes(method?: string): Promise<MintQuote[]>;
 }
 

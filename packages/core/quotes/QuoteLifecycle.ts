@@ -9,13 +9,11 @@ import type { MeltHandlerProvider } from '../infra/handlers/melt';
 import type { MintHandlerProvider } from '../infra/handlers/mint';
 import type { Logger } from '../logging/Logger';
 import {
-  applyBolt11MintQuoteStateFallback,
   getMintQuoteAmount,
   mintQuoteFromBolt11Response,
   mintQuoteFromBolt12Response,
   mintQuoteFromOnchainResponse,
   mintQuoteToMethodSnapshot,
-  isStatefulMintQuote,
   type MintQuote,
 } from '../models/MintQuote';
 import {
@@ -42,13 +40,12 @@ import type {
 } from '../operations/melt/MeltMethodHandler';
 import { normalizeMeltMethodData } from '../operations/melt/MeltMethodHandler';
 import { MintScopedLock } from '../operations/MintScopedLock';
-import type { InitMintOperation, PendingOrLaterOperation } from '../operations/mint/MintOperation';
+import type { InitMintOperation } from '../operations/mint/MintOperation';
 import type {
   MintMethod,
   MintMethodCreateQuoteData,
   MintMethodQuoteImportSnapshot,
   MintMethodQuoteSnapshot,
-  MintMethodRemoteState,
 } from '../operations/mint/MintMethodHandler';
 import type { MeltQuoteRef, MintQuoteRef, QuoteIdentity } from '../models/QuoteIdentity';
 import { normalizeBolt11MintQuoteAccounting } from './Bolt11MintQuoteAccounting.ts';
@@ -508,14 +505,7 @@ export class QuoteLifecycle {
       quote,
       options.validateAccounting ?? false,
     );
-    const resolution = await this.resolveAndPersistMintQuoteObservation(
-      canonicalQuote,
-      options.beforePersist,
-    );
-    return {
-      quote: resolution.quote,
-      remoteStateChanged: resolution.remoteStateChanged,
-    };
+    return this.resolveAndPersistMintQuoteObservation(canonicalQuote, options.beforePersist);
   }
 
   private mintQuoteFromSnapshot(
@@ -566,11 +556,7 @@ export class QuoteLifecycle {
   private async resolveAndPersistMintQuoteObservation(
     canonicalQuote: MintQuote,
     beforePersist?: (quote: MintQuote) => Promise<void>,
-  ): Promise<{
-    quote: MintQuote;
-    remoteStateChanged: boolean;
-    existingQuote: MintQuote | null;
-  }> {
+  ): Promise<{ quote: MintQuote; remoteStateChanged: boolean }> {
     await beforePersist?.(canonicalQuote);
     return this.resolveAndPersistMintQuoteObservationUnderLock(
       canonicalQuote,
@@ -581,11 +567,7 @@ export class QuoteLifecycle {
   private async resolveAndPersistMintQuoteObservationUnderLock(
     ref: MintQuoteRef,
     buildObservation: (existing: MintQuote | null) => MintQuote,
-  ): Promise<{
-    quote: MintQuote;
-    remoteStateChanged: boolean;
-    existingQuote: MintQuote | null;
-  }> {
+  ): Promise<{ quote: MintQuote; remoteStateChanged: boolean }> {
     const observationKey = [ref.mintUrl, ref.method, ref.quoteId].join('::');
     const release = await this.mintQuoteObservationLock.acquire(observationKey);
     try {
@@ -604,7 +586,6 @@ export class QuoteLifecycle {
           return {
             quote: resolution.resolvedQuote,
             remoteStateChanged: false,
-            existingQuote: existing,
           };
         }
 
@@ -615,7 +596,6 @@ export class QuoteLifecycle {
         return {
           quote: persisted,
           remoteStateChanged: resolution.disposition === 'accepted-meaningful-change',
-          existingQuote: existing,
         };
       });
     } finally {
@@ -686,33 +666,6 @@ export class QuoteLifecycle {
       },
     );
     this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
-    return quote;
-  }
-
-  async recordMintQuoteObservation(
-    operation: PendingOrLaterOperation,
-    state: MintMethodRemoteState,
-    observedAt = Date.now(),
-  ): Promise<MintQuote> {
-    await this.ensureMintQuoteRecordForOperation(operation);
-    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteObservationUnderLock(
-      operation,
-      (existing) => {
-        if (!existing) {
-          throw new Error(
-            `Cannot record quote observation: mint quote ${operation.quoteId} for ${operation.method} at ${operation.mintUrl} was not found`,
-          );
-        }
-        if (!isStatefulMintQuote(existing)) {
-          throw new MintQuoteValidationError(
-            `Cannot record legacy quote state for ${operation.method} mint quote ${operation.quoteId}`,
-          );
-        }
-        return applyBolt11MintQuoteStateFallback(existing, state, observedAt);
-      },
-    );
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
-
     return quote;
   }
 
@@ -1031,43 +984,5 @@ export class QuoteLifecycle {
     if (quote.state !== 'UNPAID') {
       throw new Error(`Cannot prepare ${context}: quote is ${quote.state}`);
     }
-  }
-
-  private async ensureMintQuoteRecordForOperation(
-    operation: PendingOrLaterOperation,
-  ): Promise<void> {
-    const existing = await this.mintQuoteRepository.getMintQuote(
-      operation.mintUrl,
-      operation.method,
-      operation.quoteId,
-    );
-    if (existing) return;
-    if (operation.method !== 'bolt11') {
-      throw new Error(
-        `Cannot create canonical quote record from ${operation.method} operation observation`,
-      );
-    }
-
-    await this.mintQuoteRepository.upsertMintQuote({
-      mintUrl: operation.mintUrl,
-      method: operation.method,
-      quoteId: operation.quoteId,
-      quote: operation.quoteId,
-      request: operation.request,
-      unit: operation.unit,
-      amount: operation.amount,
-      expiry: operation.expiry,
-      pubkey: operation.pubkey,
-      state: 'UNPAID',
-      reusable: false,
-      amountPaid: Amount.zero(),
-      amountIssued: Amount.zero(),
-      remoteUpdatedAt: null,
-      quoteData: {
-        amount: operation.amount,
-      },
-      createdAt: operation.createdAt,
-      updatedAt: operation.updatedAt,
-    });
   }
 }

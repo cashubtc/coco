@@ -18,7 +18,7 @@ import { ProofValidationError } from '../../models/Error.ts';
 import { MeltHandlerProvider } from '../../infra/handlers/melt/MeltHandlerProvider.ts';
 import { MeltBolt11Handler } from '../../infra/handlers/melt/MeltBolt11Handler.ts';
 import { MeltBolt12Handler } from '../../infra/handlers/melt/MeltBolt12Handler.ts';
-import { MintAdapter } from '../../infra/MintAdapter.ts';
+import type { MintAdapter } from '../../infra/MintAdapter.ts';
 import { SubscriptionManager } from '../../infra/SubscriptionManager.ts';
 import {
   meltQuoteFromBolt11Response,
@@ -525,8 +525,6 @@ describe.each(['memory', 'sqlite'] as const)('Melt transitions (%s)', (adapter) 
       const mintAdapter = {
         checkMeltQuote,
         checkMeltQuoteBolt12: checkMeltQuote,
-        checkMeltQuoteState: MintAdapter.prototype.checkMeltQuoteState,
-        checkMeltQuoteBolt12State: MintAdapter.prototype.checkMeltQuoteBolt12State,
         customMeltBolt11: customMelt,
         customMeltBolt12: customMelt,
       } as unknown as MintAdapter;

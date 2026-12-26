@@ -282,18 +282,13 @@ describe('MintAdapter', () => {
     ).rejects.toThrow('do not derive');
   });
 
-  it('delegates melt quote checks and state-only helpers', async () => {
+  it('delegates melt quote checks', async () => {
     await expect(adapter.checkMeltQuote(mintUrl, 'melt-11')).resolves.toEqual(bolt11MeltQuote);
     await expect(adapter.checkMeltQuoteBolt12(mintUrl, 'melt-12')).resolves.toEqual(
       bolt12MeltQuote,
     );
     await expect(adapter.checkMeltQuoteOnchain(mintUrl, 'melt-onchain')).resolves.toEqual(
       onchainMeltQuote,
-    );
-    await expect(adapter.checkMeltQuoteState(mintUrl, 'melt-11')).resolves.toBe('PAID');
-    await expect(adapter.checkMeltQuoteBolt12State(mintUrl, 'melt-12')).resolves.toBe('PENDING');
-    await expect(adapter.checkMeltQuoteOnchainState(mintUrl, 'melt-onchain')).resolves.toBe(
-      'UNPAID',
     );
 
     expect(fakeMint.checkMeltQuoteBolt11).toHaveBeenCalledWith('melt-11');

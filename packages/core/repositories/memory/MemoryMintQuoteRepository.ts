@@ -1,13 +1,11 @@
 import { QuoteIdentityConflictError } from '@core/models/Error';
 import {
-  applyBolt11MintQuoteStateFallback,
   deriveBolt11MintQuoteState,
   isMintQuotePending,
   isStatefulMintQuote,
   type MintQuote,
 } from '@core/models/MintQuote';
 import type { QuoteIdentity } from '@core/models/QuoteIdentity';
-import type { MintMethodRemoteState } from '@core/operations/mint/MintMethodHandler';
 import type { MintQuoteRepository } from '..';
 import { normalizeMintUrl } from '../../utils';
 import { cloneMemoryValue, COPY_MEMORY_REPOSITORY_STATE } from './MemoryRepositoryTransaction.ts';
@@ -76,20 +74,6 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
       createdAt: existing?.createdAt ?? quote.createdAt,
       updatedAt: now,
     });
-  }
-
-  async setMintQuoteState(
-    mintUrl: string,
-    method: string,
-    quoteId: string,
-    state: MintMethodRemoteState,
-    observedAt = Date.now(),
-  ): Promise<void> {
-    const key = this.makeKey(mintUrl, method, quoteId);
-    const existing = this.quotes.get(key);
-    if (!existing) return;
-    if (!isStatefulMintQuote(existing)) return;
-    this.quotes.set(key, applyBolt11MintQuoteStateFallback(existing, state, observedAt));
   }
 
   async getPendingMintQuotes(method?: string): Promise<MintQuote[]> {

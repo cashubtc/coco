@@ -309,10 +309,7 @@ export class MeltOperationService {
     }
   }
 
-  async finalize(
-    operationId: string,
-    options: { canonicalQuote?: MeltQuote } = {},
-  ): Promise<{
+  async finalize(operationId: string): Promise<{
     changeAmount?: Amount;
     effectiveFee?: Amount;
     finalizedData?: MeltMethodFinalizedData;
@@ -325,14 +322,11 @@ export class MeltOperationService {
       if (current.state !== 'pending' && current.state !== 'executing') {
         throw new Error(`Cannot finalize operation in state ${current.state}`);
       }
-      let quote = options.canonicalQuote;
-      if (!quote || (quote.state === 'PAID' && !Array.isArray(quote.change))) {
-        quote = await this.dependencies.quoteLifecycle.refreshMeltQuote(
-          current.mintUrl,
-          current.method,
-          current.quoteId,
-        );
-      }
+      const quote = await this.dependencies.quoteLifecycle.refreshMeltQuote(
+        current.mintUrl,
+        current.method,
+        current.quoteId,
+      );
       if (quote.state !== 'PAID') {
         throw new Error(`Cannot finalize operation from quote state ${quote.state}`);
       }

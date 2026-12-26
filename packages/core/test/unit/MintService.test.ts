@@ -65,7 +65,6 @@ describe('MintService', () => {
       fetchKeysets: mock(() => Promise.resolve({ keysets: mockKeysets })),
       fetchKeysForId: mock(() => Promise.resolve(mockKeys)),
       checkMintQuote: mock(() => Promise.resolve({})),
-      checkMeltQuoteState: mock(() => Promise.resolve({})),
       checkProofStates: mock(() => Promise.resolve([])),
     });
 

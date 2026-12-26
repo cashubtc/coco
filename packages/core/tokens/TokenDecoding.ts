@@ -1,4 +1,4 @@
-import { getDecodedToken, getTokenMetadata, isBlsKeyset, type Token } from '@cashu/cashu-ts';
+import { getDecodedToken, isBlsKeyset, type Token } from '@cashu/cashu-ts';
 import type { Keyset } from '@core/models/Keyset.ts';
 import { ProofValidationError, TokenValidationError } from '@core/models/Error.ts';
 import { DEFAULT_UNIT, assertSameUnit, normalizeUnit } from '@core/amounts.ts';
@@ -13,7 +13,7 @@ export function decodeTokenWithKeysets(
   const keysetIds = keysets.map((keyset) => keyset.id);
   const decoded = typeof token === 'string' ? getDecodedToken(token, keysetIds) : token;
   const decodedForUnitResolution =
-    typeof token === 'string' && !encodedTokenMetadataHasExplicitUnit(token)
+    typeof token === 'string' && isLegacyTokenWithoutUnit(token)
       ? { ...decoded, unit: undefined }
       : decoded;
   if (decoded.proofs.some((proof) => isBlsKeyset(proof.id))) {
@@ -54,24 +54,6 @@ function resolveTokenUnit(token: Token, keysets: Keyset[], expectedUnit?: string
   return resolvedUnit;
 }
 
-function encodedTokenMetadataHasExplicitUnit(token: string): boolean {
-  try {
-    const metadata = getTokenMetadata(token);
-
-    if (metadata.unit === undefined || metadata.unit === null) {
-      return false;
-    }
-
-    if (isLegacyTokenWithoutUnit(token)) {
-      return false;
-    }
-
-    return true;
-  } catch {
-    return true;
-  }
-}
-
 function stripCashuTokenPrefix(token: string): string {
   for (const prefix of ['web+cashu://', 'cashu://', 'cashu:']) {
     if (token.startsWith(prefix)) {
@@ -108,14 +90,16 @@ function decodeBase64Url(input: string): Uint8Array {
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
+// cashu-ts defaults missing units to sat. Only a confirmed omission in a V3 token
+// lets us infer the unit from its keysets instead.
 function isLegacyTokenWithoutUnit(token: string): boolean {
   const payload = stripCashuTokenPrefix(token);
-  if (payload.slice(0, 1) !== 'A') {
+  if (!payload.startsWith('A')) return false;
+
+  try {
+    const json = new TextDecoder().decode(decodeBase64Url(payload.slice(1)));
+    return !Object.prototype.hasOwnProperty.call(JSON.parse(json), 'unit');
+  } catch {
     return false;
   }
-
-  const body = payload.slice(1);
-  const json = new TextDecoder().decode(decodeBase64Url(body));
-  const decoded = JSON.parse(json) as Record<string, unknown>;
-  return !Object.prototype.hasOwnProperty.call(decoded, 'unit');
 }

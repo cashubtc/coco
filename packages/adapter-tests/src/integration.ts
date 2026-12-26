@@ -1336,11 +1336,31 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
         const decodedToken = await mgr!.wallet.decodeToken(encodedToken);
 
         expect(decodedToken.mint).toBe(token.mint);
+        expect(decodedToken.unit).toBe(testUnit);
         expect(decodedToken.proofs).toHaveLength(token.proofs.length);
 
         const decodedAmount = Amount.sum(decodedToken.proofs.map((proof) => proof.amount));
         const tokenAmount = Amount.sum(token.proofs.map((proof) => proof.amount));
         expect(decodedAmount.equals(tokenAmount)).toBe(true);
+      });
+
+      it('infers a missing V3 token unit but rejects an explicit conflict', async () => {
+        const prepared = await mgr!.ops.send.prepare({ mintUrl, amount: testAmount(40) });
+        const { token } = await mgr!.ops.send.execute(prepared.id);
+        const encodeV3 = (unit?: string) => {
+          const json = JSONInt.stringify({
+            token: [{ mint: token.mint, proofs: token.proofs }],
+            unit,
+          });
+          if (!json) throw new Error('Failed to serialize V3 token');
+          return 'cashuA' + btoa(json).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        };
+
+        expect((await mgr!.wallet.decodeToken(encodeV3())).unit).toBe(testUnit);
+        const conflictingUnit = testUnit === 'sat' ? 'usd' : 'sat';
+        await expect(mgr!.wallet.decodeToken(encodeV3(conflictingUnit))).rejects.toThrow(
+          'Unit mismatch',
+        );
       });
 
       it('should handle multiple send/receive operations', async () => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { Amount } from '@cashu/cashu-ts';
 import {
   runKeysetRepositoryContract,
+  runMintQuoteRepositoryContract,
   runProofRepositoryContract,
   runRepositoryTransactionContract,
 } from '@cashu/coco-adapter-tests';
@@ -36,6 +37,7 @@ runRepositoryTransactionContract(
 
 runProofRepositoryContract({ createRepositories }, { describe, it, expect });
 runKeysetRepositoryContract({ createRepositories }, { describe, it, expect });
+runMintQuoteRepositoryContract({ createRepositories }, { describe, it, expect });
 
 describe('MemoryRepositories transaction byte isolation', () => {
   it('rolls back mutations to Buffer-backed key material', async () => {

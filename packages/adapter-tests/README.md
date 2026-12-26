@@ -118,6 +118,9 @@ Transaction contract options:
   `dispose`. Open it before a test holds storage locks, because session startup also uses storage.
 - `runAuthSessionRepositoryContract()` verifies the NUT-21/22 auth session
   persistence contract.
+- `runMintQuoteRepositoryContract()` checks that root and transaction-scoped `upsertMintQuote`
+  calls persist `amountPaid`, `amountIssued` and `remoteUpdatedAt` together. It also checks that
+  BOLT11 state and pending quote selection follow the amounts even when the supplied state differs.
 - `runKeysetRepositoryContract()` verifies immutable key storage, empty-key backfilling,
   metadata replacement including `finalExpiry`, concurrent metadata/key writes, and transaction
   rollback. Supply
