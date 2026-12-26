@@ -14,6 +14,7 @@ import { bytesToHex } from '@noble/curves/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { computeYHexForProofs, type ProofStateInput } from '../../utils.ts';
+import { v3MintTranscript } from './V3MintTranscript.ts';
 
 type Method = 'bolt11' | 'bolt12' | 'onchain';
 type WireOutput = { id: string; amount: number; B_: string };
@@ -96,6 +97,7 @@ export class FakeBatchMint {
   readonly batchBehaviors: BatchMintBehavior[] = [];
   restoreBehavior: RestoreBehavior = 'all';
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
+  quoteCheckResponse?: (quote: Record<string, unknown>) => Record<string, unknown>;
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
   /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
@@ -118,6 +120,9 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  droppedMintResponses = 0;
+  /** CDK 0.17 returns 20006 for an exact replay, while newer mints report signed outputs. */
+  duplicateOutputCode: 10002 | 11003 | 20006 = 10002;
   /** Direct, exact-input BOLT11 settlement for a stored test quote. */
   meltResponse?: { quote: string; request: string; amount: number; expiry: number };
   /** Rejections for the next restore requests, in order. */
@@ -285,7 +290,8 @@ export class FakeBatchMint {
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
-      return json(this.quoteResponse(quoteMatch[2]!));
+      const quote = this.quoteResponse(quoteMatch[2]!);
+      return json(this.quoteCheckResponse ? this.quoteCheckResponse(quote) : quote);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
@@ -308,6 +314,10 @@ export class FakeBatchMint {
         outputs: body.outputs,
         signatures: [body.signature ?? null],
       });
+      if (!('code' in result) && this.droppedMintResponses > 0) {
+        this.droppedMintResponses--;
+        throw new TypeError('connection reset after issuing proofs');
+      }
       return 'code' in result ? error(result.code, result.detail) : json(result);
     }
     if (path === '/v1/restore') {
@@ -392,7 +402,19 @@ export class FakeBatchMint {
       const quote = this.quotes.get(quoteId);
       if (!quote || quote.method !== method) return { code: 20000, detail: 'unknown quote' };
       const amount = amounts[index]!;
-      if (quote.pubkey) {
+      if (body.quotes.length === 1 && body.outputs.some((o) => isBlsKeyset(o.id))) {
+        const signature = body.signatures?.[index];
+        if (!quote.pubkey || !signature) return { code: 20009, detail: 'quote lock required' };
+        const { inputDigest } = v3MintTranscript(
+          quoteId,
+          quote.pubkey,
+          amount,
+          quote.amountIssued,
+          body.outputs,
+        );
+        if (!schnorrVerifyDigest(signature, inputDigest, quote.pubkey))
+          return { code: 20008, detail: 'invalid signature' };
+      } else if (quote.pubkey) {
         const signature = body.signatures?.[index];
         const outputs = body.outputs.map((output) => ({
           ...output,
@@ -421,7 +443,13 @@ export class FakeBatchMint {
     if (total !== amounts.reduce((sum, amount) => sum + amount, 0))
       return { code: 11002, detail: 'unbalanced' };
     if (body.outputs.some((output) => this.signed.has(output.B_)))
-      return { code: 10002, detail: 'outputs already signed' };
+      return {
+        code: this.duplicateOutputCode,
+        detail:
+          this.duplicateOutputCode === 20006
+            ? 'Invoice already paid or pending'
+            : 'outputs already signed',
+      };
     for (const [index, quoteId] of body.quotes.entries())
       this.quotes.get(quoteId)!.amountIssued += amounts[index]!;
     return { signatures: this.sign(body.outputs) };

@@ -1,4 +1,4 @@
-import { Amount, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
+import { Amount, isBlsKeyset, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
 import { assertSameUnit } from '@core/amounts';
 import type {
@@ -18,12 +18,14 @@ import {
   MintOperationError,
   MintQuoteKeyError,
   MintQuoteValidationError,
+  ProofValidationError,
 } from '../../../models/Error';
 import type { KeyRingService } from '../../../services/KeyRingService';
 import { mintQuoteFromBolt11Response, type MintQuote } from '../../../models/MintQuote';
 import { mintQuoteObservationFromBolt11Response } from '../../../models/MintQuoteObservationFactory';
 import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
 import { hasSameMintQuoteOwnership } from '../../../quotes/MintQuoteOwnership.ts';
+import { isAlreadyIssuedError, shouldRestoreAfterMintRetry } from './MintIssuanceErrors.ts';
 
 /**
  * The quote argument for a mint submission. Zero accounting tells cashu-ts to use it as given, so
@@ -54,18 +56,24 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
           'An unlocked BOLT11 quote cannot specify an owned public key',
         );
       }
+      if (isBlsKeyset(ctx.activeKeysetId)) {
+        throw new ProofValidationError('An unlocked BOLT11 quote requires a legacy output keyset');
+      }
       return undefined;
     }
 
-    if (locked === true || ownedPubkey !== undefined) {
-      await ctx.mintService.assertNutSupported(
-        ctx.mintUrl,
-        20,
-        'locked BOLT11 mint quote',
-        ctx.deferPublication,
-      );
-    } else if (!(await ctx.mintService.supportsNut(ctx.mintUrl, 20, ctx.deferPublication))) {
-      return undefined;
+    // V3 outputs always require a quote key, even without the legacy NUT-20 flag.
+    if (!isBlsKeyset(ctx.activeKeysetId)) {
+      if (locked === true || ownedPubkey !== undefined) {
+        await ctx.mintService.assertNutSupported(
+          ctx.mintUrl,
+          20,
+          'locked BOLT11 mint quote',
+          ctx.deferPublication,
+        );
+      } else if (!(await ctx.mintService.supportsNut(ctx.mintUrl, 20, ctx.deferPublication))) {
+        return undefined;
+      }
     }
 
     if (ownedPubkey !== undefined) {
@@ -123,7 +131,7 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
 
       return { status: 'ISSUED', proofs };
     } catch (err) {
-      if (err instanceof MintOperationError && err.code === 20002) {
+      if (isAlreadyIssuedError(err)) {
         return { status: 'ALREADY_ISSUED' };
       }
       if (ctx.operation.pubkey) {
@@ -212,21 +220,13 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
 
         return { status: 'ISSUED', proofs };
       } catch (err) {
-        if (err instanceof MintOperationError) {
-          if (err.code === 20002) {
-            // Quote already issued; fall through to proof recovery
-          } else if (err.code === 20007) {
-            return {
-              status: 'REJECTED',
-              error: `Recovered: quote ${quoteId} expired while executing mint`,
-            };
-          } else {
-            return {
-              status: 'UNRESOLVED',
-              error: err.message,
-            };
-          }
-        } else {
+        if (err instanceof MintOperationError && err.code === 20007) {
+          return {
+            status: 'REJECTED',
+            error: `Recovered: quote ${quoteId} expired while executing mint`,
+          };
+        }
+        if (!shouldRestoreAfterMintRetry(err)) {
           return {
             status: 'UNRESOLVED',
             error: err instanceof Error ? err.message : String(err),

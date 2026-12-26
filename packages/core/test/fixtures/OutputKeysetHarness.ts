@@ -1,3 +1,4 @@
+import type { OutputDataCreator } from '@cashu/cashu-ts';
 import { EventBus, type CoreEvents } from '../../events';
 import {
   DefaultSendHandler,
@@ -5,7 +6,9 @@ import {
   MeltHandlerProvider,
   MintAdapter,
   MintBolt11Handler,
+  MintBolt12Handler,
   MintHandlerProvider,
+  MintOnchainHandler,
   MintRequestProvider,
   P2pkSendHandler,
   SendHandlerProvider,
@@ -31,8 +34,12 @@ import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransact
  * Exercise the coordinators below the public v3 admission gates. The test query reads both
  * versions from the real repositories. Wallet construction still applies its own gate.
  */
-export function outputKeysetServices(repo: Repositories, seed: Uint8Array) {
-  const transactionRunner = new RepositoryCoreTransactionRunner(repo);
+export function outputKeysetServices(
+  repo: Repositories,
+  seed: Uint8Array,
+  creator?: OutputDataCreator,
+) {
+  const transactionRunner = new RepositoryCoreTransactionRunner(repo, creator);
   const eventBus = new EventBus<CoreEvents>();
   const loadSeed = async () => seed;
   const provider = new MintRequestProvider({ disabled: true });
@@ -57,6 +64,8 @@ export function outputKeysetServices(repo: Repositories, seed: Uint8Array) {
   );
   const mintHandlerProvider = new MintHandlerProvider({
     bolt11: new MintBolt11Handler(keyRingService),
+    bolt12: new MintBolt12Handler(keyRingService),
+    onchain: new MintOnchainHandler(keyRingService),
   });
   const meltHandlerProvider = new MeltHandlerProvider({ bolt11: new MeltBolt11Handler() });
   const quoteLifecycle = new QuoteLifecycle({
@@ -85,6 +94,7 @@ export function outputKeysetServices(repo: Repositories, seed: Uint8Array) {
   const swaps = { ...common, mintQueries: repo.mintRepository, mintMetadataRefresh: mintService };
   return {
     runner: transactionRunner,
+    quoteLifecycle,
     wallet: walletService,
     mint: new MintOperationService({
       ...quotes,

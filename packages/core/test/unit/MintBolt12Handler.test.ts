@@ -170,6 +170,7 @@ describe('MintBolt12Handler', () => {
 
   it('creates a fixed-amount quote with a fresh keypair', async () => {
     const result = await handler.createQuote({
+      activeKeysetId: 'keyset-1',
       wallet,
       mintAdapter,
       logger,
@@ -217,6 +218,7 @@ describe('MintBolt12Handler', () => {
 
     const error = await handler
       .createQuote({
+        activeKeysetId: 'keyset-1',
         wallet,
         mintAdapter,
         logger,
@@ -243,6 +245,7 @@ describe('MintBolt12Handler', () => {
 
     await expect(
       handler.createQuote({
+        activeKeysetId: 'keyset-1',
         wallet,
         mintAdapter,
         logger,
@@ -266,6 +269,7 @@ describe('MintBolt12Handler', () => {
 
     await expect(
       handler.createQuote({
+        activeKeysetId: 'keyset-1',
         wallet,
         mintAdapter,
         logger,
@@ -288,6 +292,7 @@ describe('MintBolt12Handler', () => {
     );
 
     const result = await handler.createQuote({
+      activeKeysetId: 'keyset-1',
       wallet,
       mintAdapter,
       logger,

@@ -388,6 +388,7 @@ describe('MintOperationService', () => {
     walletService = {
       getWalletWithActiveKeysetId: async (url: string, unit: string) => ({
         wallet: await walletService.getWallet(url, unit),
+        keysetId,
       }),
       getWallet: mock(async (_mintUrl: string, unit: string) => ({
         createMintQuote: mock(async (_method: string, payload: { amount: bigint }) => ({

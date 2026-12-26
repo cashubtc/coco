@@ -1,6 +1,11 @@
-import type { MintQuoteBolt12Response, MintQuoteOnchainResponse } from '@cashu/cashu-ts';
+import {
+  Amount,
+  type MintQuoteBolt12Response,
+  type MintQuoteOnchainResponse,
+} from '@cashu/cashu-ts';
 import { assertSameUnit } from '@core/amounts';
-import type { PendingMintOperation } from '@core/operations/mint';
+import type { ExecutingMintOperation, PendingMintOperation } from '@core/operations/mint';
+import { hasV3MintOutputs } from '@core/proofs/KeysetSelection.ts';
 import { MintQuoteValidationError } from '../../../models/Error';
 
 type ReusableMintQuoteResponse = MintQuoteBolt12Response | MintQuoteOnchainResponse;
@@ -37,4 +42,30 @@ export function getReusableMintQuoteValidationError(
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error), { cause: error });
   }
+}
+
+/**
+ * Only the persisted reservation can supply the signing position. Give cashu-ts the paid
+ * balance needed for that draw even when the fresh check lags the authorizing observation.
+ * This argument is never recorded as a Quote Observation.
+ */
+export function reusableMintSubmissionQuote<T extends ReusableMintQuoteResponse>(
+  operation: ExecutingMintOperation<'bolt12' | 'onchain'>,
+  remoteQuote: T,
+): T {
+  const start = operation.startingAmountIssued;
+  if (start === undefined) {
+    // Older legacy requests did not sign a position. A missing v3 position is restore-only.
+    if (hasV3MintOutputs(operation.outputData)) {
+      throw new MintQuoteValidationError(
+        `Mint operation ${operation.id} has no starting issuance position`,
+      );
+    }
+    return remoteQuote;
+  }
+  return {
+    ...remoteQuote,
+    amount_issued: start,
+    amount_paid: Amount.max(remoteQuote.amount_paid, start.add(operation.amount)),
+  };
 }

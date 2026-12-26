@@ -1311,4 +1311,7 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
 
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
+
+  // Version 38 adds optional unindexed startingAmountIssued. Older draws have no known position.
+  db.version(38).stores({});
 }

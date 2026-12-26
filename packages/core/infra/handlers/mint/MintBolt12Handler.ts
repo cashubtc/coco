@@ -1,17 +1,9 @@
 import type { Amount, MintQuoteBolt12Response, Wallet } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnitAmount } from '@core/amounts';
 import type { KeyRingService } from '@core/services';
-import { deserializeOutputData } from '@core/utils';
-import { bytesToHex } from '@noble/curves/utils.js';
-import {
-  MintOperationError,
-  MintQuoteKeyError,
-  MintQuoteValidationError,
-} from '../../../models/Error';
+import { MintQuoteKeyError, MintQuoteValidationError } from '../../../models/Error';
 import { mintQuoteFromBolt12Response, type MintQuote } from '../../../models/MintQuote';
 import { mintQuoteObservationFromBolt12Response } from '../../../models/MintQuoteObservationFactory';
-import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
-import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
 import type {
   CreateMintQuoteContext,
   ExecuteContext,
@@ -23,6 +15,8 @@ import type {
   RecoverExecutingContext,
   RecoverExecutingResult,
 } from '../../../operations/mint';
+import { executeReusableMint, recoverReusableMint } from './ReusableMintIssuance.ts';
+import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
 
 export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
   constructor(private readonly keyRingService: KeyRingService) {}
@@ -70,153 +64,12 @@ export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
     await this.requireQuoteKey(quote.quoteData.pubkey);
   }
 
-  async execute(ctx: ExecuteContext<'bolt12'>): Promise<MintExecutionResult> {
-    const quoteKey = await this.keyRingService.getMintQuoteKeyPair(ctx.operation.pubkey ?? '');
-    if (!quoteKey) {
-      throw new MintQuoteKeyError(
-        `Missing NUT-20 mint quote key for pubkey ${ctx.operation.pubkey ?? '(missing)'}`,
-      );
-    }
-
-    const outputData = deserializeOutputData(ctx.operation.outputData);
-    const remoteQuote = await ctx.mintAdapter.checkMintQuote(
-      ctx.operation.mintUrl,
-      'bolt12',
-      ctx.operation.quoteId,
-    );
-    const validationError = getReusableMintQuoteValidationError(remoteQuote, ctx.operation);
-    if (validationError) throw validationError;
-    const assessment = assessMintQuoteClaimability(
-      mintQuoteObservationFromBolt12Response(ctx.operation.mintUrl, remoteQuote),
-      { requestedAmount: ctx.operation.amount },
-    );
-    if (assessment.status === 'invalid') {
-      throw new MintQuoteValidationError(
-        `BOLT12 mint quote ${ctx.operation.quoteId} is not claimable: ${assessment.status}`,
-      );
-    }
-
-    try {
-      const proofs = await ctx.wallet.mintProofsBolt12(
-        ctx.operation.amount,
-        remoteQuote,
-        bytesToHex(quoteKey.secretKey),
-        { keysetId: outputData.keep[0]!.blindedMessage.id },
-        { type: 'custom', data: outputData.keep },
-      );
-
-      return { status: 'ISSUED', proofs };
-    } catch (error) {
-      if (this.isAlreadyIssuedError(error)) {
-        return { status: 'ALREADY_ISSUED' };
-      }
-      throw error;
-    }
+  execute(ctx: ExecuteContext<'bolt12'>): Promise<MintExecutionResult> {
+    return executeReusableMint(ctx, this.keyRingService);
   }
 
-  async recoverExecuting(ctx: RecoverExecutingContext<'bolt12'>): Promise<RecoverExecutingResult> {
-    const restored = await this.recoverSignedOutputs(ctx);
-    if (restored) {
-      return restored;
-    }
-
-    const { operation } = ctx;
-    const expectedPubkey = operation.pubkey;
-    if (!expectedPubkey) {
-      return {
-        status: 'UNRESOLVED',
-        error: `Recovered: BOLT12 mint operation ${operation.id} is missing NUT-20 quote pubkey`,
-      };
-    }
-
-    let remoteQuote: MintQuoteBolt12Response;
-    try {
-      remoteQuote = await ctx.mintAdapter.checkMintQuote(
-        operation.mintUrl,
-        'bolt12',
-        operation.quoteId,
-      );
-    } catch (error) {
-      ctx.logger?.warn('Failed to check BOLT12 mint quote during recovery', {
-        mintUrl: operation.mintUrl,
-        quoteId: operation.quoteId,
-        operationId: operation.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return {
-        status: 'UNRESOLVED',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-
-    const validationError = getReusableMintQuoteValidationError(remoteQuote, operation);
-    if (validationError) {
-      return {
-        status: 'UNRESOLVED',
-        error: validationError.message,
-      };
-    }
-
-    const quoteKey = await this.keyRingService.getMintQuoteKeyPair(expectedPubkey);
-    if (!quoteKey) {
-      return {
-        status: 'UNRESOLVED',
-        error: `Missing NUT-20 mint quote key for pubkey ${expectedPubkey}`,
-      };
-    }
-
-    await ctx.recordQuoteSnapshot(remoteQuote);
-
-    const assessment = assessMintQuoteClaimability(
-      mintQuoteObservationFromBolt12Response(operation.mintUrl, remoteQuote),
-      { ...ctx.localClaimabilityFacts, requestedAmount: operation.amount },
-    );
-    if (assessment.status === 'invalid') {
-      return {
-        status: 'UNRESOLVED',
-        error: `Recovered: BOLT12 quote ${operation.quoteId} has invalid claimability accounting`,
-      };
-    }
-    if (assessment.status !== 'claimable') {
-      return {
-        status: 'UNRESOLVED',
-        error: `Recovered: BOLT12 quote ${operation.quoteId} has ${assessment.remoteAvailable} remotely available, requested ${operation.amount}`,
-      };
-    }
-
-    const outputData = deserializeOutputData(operation.outputData);
-    try {
-      const proofs = await ctx.wallet.mintProofsBolt12(
-        operation.amount,
-        remoteQuote,
-        bytesToHex(quoteKey.secretKey),
-        { keysetId: outputData.keep[0]!.blindedMessage.id },
-        { type: 'custom', data: outputData.keep },
-      );
-
-      return { status: 'ISSUED', proofs };
-    } catch (error) {
-      if (this.isAlreadyIssuedError(error)) {
-        return (
-          (await this.recoverSignedOutputs(ctx)) ?? {
-            status: 'UNRESOLVED',
-            error: `Recovered: BOLT12 quote ${operation.quoteId} was already issued but proofs were not recoverable`,
-          }
-        );
-      }
-
-      if (error instanceof MintOperationError && error.code === 20007) {
-        return {
-          status: 'REJECTED',
-          error: `Recovered: BOLT12 quote ${operation.quoteId} expired while executing mint`,
-        };
-      }
-
-      return {
-        status: 'UNRESOLVED',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
+  recoverExecuting(ctx: RecoverExecutingContext<'bolt12'>): Promise<RecoverExecutingResult> {
+    return recoverReusableMint(ctx, this.keyRingService);
   }
 
   async checkPending(
@@ -315,35 +168,5 @@ export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
           `does not match requested amount ${expectedAmount}`,
       );
     }
-  }
-
-  private async recoverSignedOutputs(
-    ctx: RecoverExecutingContext<'bolt12'>,
-  ): Promise<RecoverExecutingResult | null> {
-    try {
-      const recovered = await ctx.restoreOutputs();
-
-      return recovered.length > 0 ? { status: 'ISSUED', proofs: recovered } : null;
-    } catch (error) {
-      ctx.logger?.warn('Failed to recover BOLT12 mint outputs from output data', {
-        mintUrl: ctx.operation.mintUrl,
-        quoteId: ctx.operation.quoteId,
-        operationId: ctx.operation.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return {
-        status: 'UNRESOLVED',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  private isAlreadyIssuedError(error: unknown): boolean {
-    if (error instanceof MintOperationError && (error.code === 20002 || error.code === 11003)) {
-      return true;
-    }
-
-    const message = error instanceof Error ? error.message : String(error);
-    return /already (issued|signed)|outputs? already/i.test(message);
   }
 }

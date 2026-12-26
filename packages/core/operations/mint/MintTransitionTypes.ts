@@ -34,12 +34,13 @@ export interface ApplyMintResultInput {
   now: number;
 }
 
-export interface FailMintInput {
-  operationId: string;
-  expectedState: 'pending' | 'executing';
+export type FailMintInput = {
   failure: MintOperationFailure;
   now: number;
-}
+} & (
+  | { expectedState: 'pending'; operationId: string }
+  | { expectedState: 'executing'; operation: ExecutingMintOperation }
+);
 
 export interface PrepareMintResult {
   operation: PendingMintOperation;
