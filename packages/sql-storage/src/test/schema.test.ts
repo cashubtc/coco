@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { Amount } from '@cashu/cashu-ts';
 import { initializeCoco } from '@cashu/coco-core';
 import { legacyMintPlan, v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { SqlStorageRepositories } from '../repositories.ts';
@@ -63,6 +64,7 @@ const EXPECTED_MIGRATION_IDS = [
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
   '047_proof_spend_info',
+  '048_mint_operation_starting_amount_issued',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1395,6 +1397,41 @@ itWithDatabase(
   },
 );
 
+itWithDatabase(
+  'upgrades 047 Mint Operations to 048 while preserving missing and zero positions',
+  async (db) => {
+    await ensureSchemaUpTo(db, '048_mint_operation_starting_amount_issued');
+    await db.run(
+      `INSERT INTO coco_cashu_mint_operations
+      (id, mintUrl, quoteId, state, createdAt, updatedAt, method, methodDataJson, amount, unit, request, outputDataJson)
+      VALUES ('existing', 'https://mint.test', 'old-quote', 'executing', 1, 1, 'bolt12', '{}', '8', 'sat', 'existing-request', ?)`,
+      [JSON.stringify(legacyMintPlan)],
+    );
+    const before = await db.get('SELECT * FROM coco_cashu_mint_operations');
+    expect(before).not.toHaveProperty('startingAmountIssued');
+    await ensureSchemaUpTo(db);
+    await ensureSchemaUpTo(db);
+    expect((await getColumnTypes(db, 'coco_cashu_mint_operations')).startingAmountIssued).toBe(
+      'TEXT',
+    );
+    expect(await db.get('SELECT * FROM coco_cashu_mint_operations')).toEqual({
+      ...before,
+      startingAmountIssued: null,
+    });
+    const { mintOperationRepository: operations } = new SqlStorageRepositories({ database: db });
+    const existing = await operations.getById('existing');
+    if (existing?.state !== 'executing') throw new Error('Expected executing Mint Operation');
+    expect(existing).not.toHaveProperty('startingAmountIssued');
+    expect(existing.outputData).toEqual(legacyMintPlan);
+    await operations.create({ ...existing, id: 'zero', startingAmountIssued: Amount.zero() });
+    expect(
+      await db.get("SELECT startingAmountIssued FROM coco_cashu_mint_operations WHERE id = 'zero'"),
+    ).toEqual({ startingAmountIssued: '0' });
+    const restored = await operations.getById('zero');
+    expect(restored?.state === 'executing' && restored.startingAmountIssued?.isZero()).toBe(true);
+  },
+);
+
 describe('Batch Mint migration', () => {
   itWithDatabase(
     'adds indexed Batch Mint tables and keeps existing Mint Operations',
@@ -1423,7 +1460,7 @@ describe('Batch Mint migration', () => {
         ],
       );
 
-      await ensureSchemaUpTo(db);
+      await ensureSchemaUpTo(db, '046_keyset_final_expiry');
 
       expect(await getColumnNames(db, 'coco_cashu_mint_operations')).toEqual(mintOperationColumns);
       expect(await getIndexNames(db, 'coco_cashu_mint_operations')).toEqual(mintOperationIndexes);

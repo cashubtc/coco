@@ -50,6 +50,11 @@ interface PendingData {
   outputData: SerializedOutputData;
 }
 
+interface MintExecutionData extends PendingData {
+  /** Issuance position authorized for this reusable draw. Absent for BOLT11 and older records. */
+  startingAmountIssued?: Amount;
+}
+
 export interface InitMintOperation<M extends MintMethod = MintMethod>
   extends MintOperationBase<M>, MintIntentData {
   state: 'init';
@@ -62,17 +67,17 @@ export interface PendingMintOperation<M extends MintMethod = MintMethod>
 }
 
 export interface ExecutingMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'executing';
 }
 
 export interface FinalizedMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'finalized';
 }
 
 export interface FailedMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'failed';
 }
 

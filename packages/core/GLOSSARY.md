@@ -138,8 +138,9 @@ _Avoid_: Mint quote paid state, payment status
 
 **Mint Quote Reservation**:
 Paid value from a Mint Quote that Coco has committed to an active issuance but the mint has not yet
-reported as issued. A pending Mint Operation does not reserve value; several reservations may
-coexist for a reusable Mint Quote within its claimable balance.
+reported as issued. A pending Mint Operation does not reserve value. Several legacy reservations
+may coexist for a reusable Mint Quote within its claimable balance. An individual v3 draw requires
+an exclusive reservation and a Quote Observation covering prior local issuance.
 _Avoid_: Remote issued amount, proof reservation, quote ownership
 
 **Quote Expiry**:
@@ -185,7 +186,8 @@ _Avoid_: Unclaimed Send token, pending quote
 
 **Exact Operation Request**:
 Immutable mint request material owned by a durable operation and reused for both initial submission
-and Operation Recovery. Quote signatures are not part of it; they are created at each submission.
+and Operation Recovery. For a reusable Mint Operation this includes the starting issued amount,
+the draw amount and the ordered outputs. Coco generates a fresh quote signature for each submission.
 _Avoid_: Retry request, regenerated request, execution attempt
 
 **Ambiguous Operation Outcome**:

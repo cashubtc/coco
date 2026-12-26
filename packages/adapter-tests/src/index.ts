@@ -1526,10 +1526,47 @@ export async function runMintOperationRepositoryContract(
         expect(stored).toBeDefined();
         expect(stored!.state).toBe('init');
         expect(stored!.quoteId).toBe('init-mint-quote');
+        expect('startingAmountIssued' in stored!).toBe(false);
       } finally {
         await dispose();
       }
     });
+
+    for (const start of [undefined, Amount.zero(), Amount.from('9007199254740993')]) {
+      it(`round-trips reusable mint startingAmountIssued=${start} across execution and settlement`, async () => {
+        const { repositories, reopen, dispose } = await options.createRepositories();
+        try {
+          const pending = createDummyMintOperation({ method: 'bolt12' });
+          const executing = {
+            ...pending,
+            state: 'executing',
+            ...(start === undefined ? {} : { startingAmountIssued: start }),
+          } satisfies MintOperation;
+          await repositories.mintOperationRepository.create(pending);
+          await repositories.withTransaction(async ({ mintOperationRepository }) => {
+            const stored = await mintOperationRepository.getById(pending.id);
+            expect('startingAmountIssued' in stored!).toBe(false);
+            await mintOperationRepository.update(executing);
+            await mintOperationRepository.create({ ...executing, id: 'other', quoteId: 'other' });
+          });
+          const repo = (reopen ? await reopen() : repositories).mintOperationRepository;
+          const inFlight = await repo.getByState('executing');
+          expect(inFlight).toHaveLength(2);
+          for (const op of inFlight) {
+            if (op.state !== 'executing') throw new Error('Expected executing Mint Operation');
+            expect(op.startingAmountIssued?.toString()).toBe(start?.toString());
+            const state = op.id === pending.id ? 'finalized' : 'failed';
+            await repo.update({ ...op, state });
+            const terminal = await repo.getById(op.id);
+            if (terminal?.state !== state) throw new Error('Expected terminal Mint Operation');
+            if (start === undefined) expect(terminal.startingAmountIssued).toBe(undefined);
+            else expect(terminal.startingAmountIssued?.equals(start)).toBe(true);
+          }
+        } finally {
+          await dispose();
+        }
+      });
+    }
 
     it('preserves the coordinator timestamp when updating mint operations', async () => {
       const { repositories, dispose } = await options.createRepositories();

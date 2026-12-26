@@ -7,6 +7,7 @@ import {
   MintOperationError,
   MintQuoteKeyError,
   MintQuoteValidationError,
+  ProofValidationError,
 } from '../../models/Error';
 import { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
@@ -104,6 +105,7 @@ describe('MintBolt11Handler', () => {
 
   const buildCreateQuoteContext = (): CreateMintQuoteContext<'bolt11'> => ({
     mintUrl,
+    activeKeysetId: keysetId,
     createQuoteData: { amount: { amount: Amount.from(10), unit: 'sat' }, locked: false },
     wallet,
     mintAdapter,
@@ -222,6 +224,19 @@ describe('MintBolt11Handler', () => {
       expect(wallet.createMintQuote).toHaveBeenCalledWith('bolt11', { amount: 10n });
       expect(result.quoteId).toBe(quoteId);
       expect(result.method).toBe('bolt11');
+    });
+
+    it('rejects a direct unlocked request on a v3 keyset before touching the wallet or keyring', async () => {
+      await expect(
+        handler.createQuote({
+          ...buildCreateQuoteContext(),
+          activeKeysetId: `02${'ab'.repeat(32)}`,
+        }),
+      ).rejects.toBeInstanceOf(ProofValidationError);
+      expect(wallet.createMintQuote).not.toHaveBeenCalled();
+      expect(wallet.createMintQuoteBolt11).not.toHaveBeenCalled();
+      expect(keyRingService.generateMintQuoteKeyPair).not.toHaveBeenCalled();
+      expect(keyRingService.getMintQuoteKeyPair).not.toHaveBeenCalled();
     });
 
     it('fetches a remote BOLT11 mint quote through the mint adapter', async () => {

@@ -25,7 +25,12 @@ import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
 import { generateSubId, normalizeMintUrl } from '../../utils';
-import { MintOperationError, OperationInProgressError, UnknownMintError } from '../../models/Error';
+import {
+  MintOperationError,
+  OperationInProgressError,
+  ProofValidationError,
+  UnknownMintError,
+} from '../../models/Error';
 import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
 import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
@@ -338,6 +343,15 @@ export class MintOperationService {
         }
       }
 
+      if (result.status === 'ALREADY_ISSUED' && result.quoteSnapshot) {
+        // Commit the advanced position before Restore. A later stale check must not
+        // make this request eligible for a retry.
+        await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
+          executing.mintUrl,
+          executing.method,
+          result.quoteSnapshot,
+        );
+      }
       try {
         switch (result.status) {
           case 'ISSUED':
@@ -355,6 +369,12 @@ export class MintOperationService {
           }
         }
       } catch (e) {
+        // An empty or incomplete Restore after a duplicate response is inconclusive.
+        // Keep the reservation without starting another submission in this execution.
+        if (result.status === 'ALREADY_ISSUED' && e instanceof ProofValidationError) {
+          await this.deferRecovery(executing, e.message);
+          throw e;
+        }
         return await this.recoverAfterExecutionError(executing, e);
       }
     } finally {
@@ -562,13 +582,12 @@ export class MintOperationService {
         wallet,
         localClaimabilityFacts: claimabilityFacts(facts),
         restoreOutputs: () => this.restoreOutputs(executing),
-        recordQuoteSnapshot: async (snapshot) => {
-          await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
+        recordQuoteSnapshot: (snapshot) =>
+          this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
             executing.mintUrl,
             executing.method,
             snapshot,
-          );
-        },
+          ),
       });
 
       switch (result.status) {
@@ -939,7 +958,7 @@ export class MintOperationService {
     const now = Date.now();
     const result = await this.runChecked(op.id, (tx) =>
       tx.perform(failMint, {
-        operationId: op.id,
+        operation: op,
         expectedState: 'executing',
         failure: {
           reason: error,

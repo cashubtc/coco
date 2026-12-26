@@ -1,5 +1,6 @@
 import { Amount } from '@cashu/cashu-ts';
 import type { MintOperationRepository } from '@core/repositories';
+import { hasV3MintOutputs } from '../../proofs/KeysetSelection.ts';
 import type { MintQuote } from '../../models/MintQuote.ts';
 import {
   assessMintQuoteClaimability,
@@ -51,6 +52,31 @@ export function holdsAtomicQuote(
   facts: Pick<MintQuoteClaimFacts, 'reservedAmount'>,
 ): boolean {
   return quote.method === 'bolt11' && !facts.reservedAmount.isZero();
+}
+
+/** A reusable draw cannot share its starting position with an executing v3 request. */
+export function hasV3Reservation(facts: MintQuoteClaimFacts): boolean {
+  return (
+    facts.standaloneOperations.some(
+      (op) => op.state === 'executing' && hasV3MintOutputs(op.outputData),
+    ) ||
+    facts.batchMintOperations.some(
+      (op) => op.state === 'executing' && hasV3MintOutputs(op.outputData),
+    )
+  );
+}
+
+/** A quote may already have issued value before this Wallet's first local draw. */
+export function hasUnobservedIssuance(quote: MintQuote, facts: MintQuoteClaimFacts): boolean {
+  return (
+    facts.finalizedAmount.greaterThan(quote.amountIssued) ||
+    facts.standaloneOperations.some(
+      (op) =>
+        op.state === 'finalized' &&
+        op.startingAmountIssued !== undefined &&
+        op.startingAmountIssued.add(op.amount).greaterThan(quote.amountIssued),
+    )
+  );
 }
 
 /**

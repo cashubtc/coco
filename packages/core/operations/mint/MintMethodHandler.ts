@@ -137,6 +137,8 @@ export interface CreateMintQuoteContext<M extends MintMethod = MintMethod> exten
   createQuoteData: MintMethodCreateQuoteData<M>;
   deferPublication?: DeferPublication;
   wallet: Wallet;
+  /** Eligible output keyset selected from this Wallet's snapshot for the requested unit. */
+  activeKeysetId: string;
 }
 
 export interface FetchRemoteMintQuoteContext<
@@ -159,7 +161,7 @@ export interface RecoverExecutingContext<
   observedQuote?: MintQuote<M>;
   restoreOutputs(): Promise<Proof[]>;
   /** The coordinator persists observations before recovery advances the operation. */
-  recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<void>;
+  recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<MintQuote | void>;
   /**
    * Local claim facts for the quote across Mint Operations and Batch Mint Operations, excluding
    * this operation's own reservation.
@@ -180,6 +182,8 @@ export type MintExecutionResult =
     }
   | {
       status: 'ALREADY_ISSUED';
+      /** A reusable quote check found that the authorized position has already been consumed. */
+      quoteSnapshot?: MintMethodQuoteSnapshot<'bolt12' | 'onchain'>;
     }
   | {
       status: 'FAILED';

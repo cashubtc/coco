@@ -288,6 +288,43 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     ).toEqual([]);
   });
 
+  it('distinguishes a missing issuance position, zero and a later draw in every remote result', async () => {
+    const operation = await executing('bolt12');
+    expect(operation.startingAmountIssued?.isZero()).toBe(true);
+    for (const startingAmountIssued of [undefined, Amount.from(3)]) {
+      const stale = { ...operation, startingAmountIssued };
+      await expect(
+        runner.run((tx) =>
+          tx.perform(applyMintResult, { operation: stale, proofs: proofs(operation), now: 3000 }),
+        ),
+      ).rejects.toThrow('persisted request');
+      await expect(
+        runner.run((tx) =>
+          tx.perform(deferMintRecovery, { operation: stale, error: 'stale', now: 3000 }),
+        ),
+      ).rejects.toThrow('persisted request');
+      await expect(
+        runner.run((tx) =>
+          tx.perform(failMint, {
+            expectedState: 'executing',
+            operation: stale,
+            failure: { reason: 'stale', observedAt: 3000 },
+            now: 3000,
+          }),
+        ),
+      ).rejects.toThrow('persisted request');
+    }
+    expect(await repositories.proofRepository.getAllReadyProofs()).toHaveLength(0);
+    const result = await runner.run((tx) =>
+      tx.perform(applyMintResult, {
+        operation: { ...operation, startingAmountIssued: Amount.from('0') },
+        proofs: proofs(operation),
+        now: 4000,
+      }),
+    );
+    expect(result.operation.startingAmountIssued?.isZero()).toBe(true);
+  });
+
   it('enrolls the whole transition: caught validation poisons the outer transaction', async () => {
     const keyInput = await new KeypairDerivation(async () => new Uint8Array(64)).prepare('p2pk');
     await expect(
@@ -381,7 +418,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     );
     const failed = await runner.run((tx) =>
       tx.perform(failMint, {
-        operationId: operation.id,
+        operation,
         expectedState: 'executing',
         failure: { reason: 'late failure', observedAt: 5000 },
         now: 5000,
@@ -503,6 +540,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       expect(result.changed).toBe(true);
       expect(result.restoreOnly).toBe(true);
       expect(result.operation.state).toBe('executing');
+      expect(result.operation).not.toHaveProperty('startingAmountIssued');
       expect(result.operation.state === 'executing' && result.operation.outputData).toEqual(
         prepared.operation.outputData,
       );

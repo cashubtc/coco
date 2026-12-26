@@ -19,6 +19,7 @@ import { hasSameMintQuoteOwnership } from '@core/quotes/MintQuoteOwnership.ts';
 import {
   assertUniformMintOutputKeysets,
   getOutputKeysetIds,
+  hasV3MintOutputs,
   mintOutputPolicy,
 } from '@core/proofs/KeysetSelection.ts';
 import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
@@ -27,6 +28,8 @@ import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import {
   claimabilityFacts,
+  hasUnobservedIssuance,
+  hasV3Reservation,
   holdsAtomicQuote,
 } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import type {
@@ -199,6 +202,7 @@ export const reserveMintQuoteForExecution = defineTransition<
   }
   const executing: ExecutingMintOperation = {
     ...operation,
+    ...(quote.reusable ? { startingAmountIssued: quote.amountIssued } : {}),
     state: 'executing',
     updatedAt: input.now,
     error: undefined,
@@ -219,6 +223,14 @@ async function getMintQuoteReservationStatus(
   if (assessment.status === 'invalid')
     throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
   if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting') return 'waiting';
+  // Only legacy draws can share a reusable balance. A v3 signature commits to one
+  // position, and only a Quote Observation can advance that position (ADR-0004).
+  if (
+    quote.reusable &&
+    (hasV3MintOutputs(operation.outputData) || hasV3Reservation(facts)) &&
+    (!facts.reservedAmount.isZero() || hasUnobservedIssuance(quote, facts))
+  )
+    return 'waiting';
   return assessment.status;
 }
 
@@ -273,10 +285,13 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
 
 /** Call only with positive non-issuance evidence; transport/validation failures remain recoverable. */
 export const failMint = defineTransition<FailMintInput, FailMintResult>(async (tx, input) => {
-  const current = await requireOperation(tx, input.operationId);
+  const id = input.expectedState === 'executing' ? input.operation.id : input.operationId;
+  const current = await requireOperation(tx, id);
   if (isTerminalOperation(current)) return { operation: current, changed: false };
   if (current.state !== input.expectedState)
     throw new Error(`Cannot fail operation ${current.id} in state ${current.state}`);
+  if (input.expectedState === 'executing' && !sameRequest(current, input.operation))
+    throw new Error('Mint failure does not match persisted request');
   const operation: FailedMintOperation = {
     ...current,
     state: 'failed',
@@ -313,12 +328,16 @@ async function requireOperation(tx: CoreTransaction, id: string): Promise<MintOp
 }
 
 function sameRequest(a: Exclude<MintOperation, { state: 'init' }>, b: ExecutingMintOperation) {
+  const start = a.state === 'pending' ? undefined : a.startingAmountIssued;
   return (
     a.mintUrl === b.mintUrl &&
     a.method === b.method &&
     a.quoteId === b.quoteId &&
     a.unit === b.unit &&
     a.amount.equals(b.amount) &&
+    (start === undefined || b.startingAmountIssued === undefined
+      ? start === b.startingAmountIssued
+      : start.equals(b.startingAmountIssued)) &&
     a.pubkey === b.pubkey &&
     a.request === b.request &&
     JSON.stringify(a.outputData) === JSON.stringify(b.outputData)
