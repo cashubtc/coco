@@ -1,6 +1,5 @@
 import type { MintQuoteRepository } from '@cashu/coco-core/adapter';
 import {
-  applyBolt11MintQuoteStateFallback,
   deserializeAmount,
   deriveBolt11MintQuoteState,
   getMintQuoteAmount,
@@ -11,7 +10,6 @@ import {
   QuoteIdentityConflictError,
   serializeAmount,
   stringifyJson,
-  type MintMethodRemoteState,
   type MintQuote,
   type QuoteIdentity,
 } from '@cashu/coco-core/adapter';
@@ -172,32 +170,6 @@ export class IdbMintQuoteRepository implements MintQuoteRepository {
       updatedAt: quote.updatedAt || now,
     };
     await (this.db as any).table('coco_cashu_canonical_mint_quotes').put(row);
-  }
-
-  async setMintQuoteState(
-    mintUrl: string,
-    method: string,
-    quoteId: string,
-    state: MintMethodRemoteState,
-    observedAt = Date.now(),
-  ): Promise<void> {
-    await this.db.runTransaction('rw', ['coco_cashu_canonical_mint_quotes'], async (tx) => {
-      const table = tx.table<MintQuoteRow, [string, string, string]>(
-        'coco_cashu_canonical_mint_quotes',
-      );
-      const existing = await table.get([normalizeMintUrl(mintUrl), method, quoteId]);
-      if (!existing) return;
-      const quote = rowToMintQuote(existing);
-      if (!isStatefulMintQuote(quote)) return;
-      const resolved = applyBolt11MintQuoteStateFallback(quote, state, observedAt);
-      await table.put({
-        ...existing,
-        state: resolved.state,
-        amountPaid: serializeAmount(resolved.amountPaid),
-        amountIssued: serializeAmount(resolved.amountIssued),
-        updatedAt: resolved.updatedAt,
-      });
-    });
   }
 
   async getPendingMintQuotes(method?: string): Promise<MintQuote[]> {

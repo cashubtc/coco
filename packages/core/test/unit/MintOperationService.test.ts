@@ -55,7 +55,7 @@ import type { MintAdapter } from '../../infra/MintAdapter';
 import type { Logger } from '../../logging/Logger';
 import { serializeOutputData, deserializeOutputData } from '../../utils';
 import type { CoreProof } from '../../types';
-import { MintQuoteValidationError, QuoteIdentityConflictError } from '../../models/Error';
+import { QuoteIdentityConflictError } from '../../models/Error';
 
 describe('MintOperationService', () => {
   const mintUrl = 'https://mint.test';
@@ -3053,129 +3053,6 @@ describe('MintOperationService', () => {
       expect(result.category).toBe(expectedCategory);
     },
   );
-
-  it('recordQuoteObservation persists the canonical quote before emitting mint-quote:updated', async () => {
-    const pendingOp = makePendingOp('pending-quote-event');
-    await operationRepo.create(pendingOp);
-
-    const observedAt = Date.now();
-    const persistedDuringEvent: Array<Promise<string | undefined>> = [];
-    eventBus.on('mint-quote:updated', ({ quote }) => {
-      persistedDuringEvent.push(
-        quoteRepo
-          .getMintQuote(quote.mintUrl, quote.method, quote.quoteId)
-          .then((stored) => stored?.state),
-      );
-    });
-
-    const quote = await quoteLifecycle.recordMintQuoteObservation(pendingOp, 'PAID', observedAt);
-
-    expect(quote.state).toBe('PAID');
-    expect(await Promise.all(persistedDuringEvent)).toEqual(['PAID']);
-  });
-
-  it('recordQuoteObservation rejects legacy state for reusable quotes with a domain error', async () => {
-    const onchainQuoteId = 'onchain-legacy-state';
-    await persistOnchainQuote(onchainQuoteId);
-    const pendingOp: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('pending-onchain-legacy-state'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      request: 'bc1qtest',
-      pubkey: '02'.padEnd(66, '1'),
-    };
-
-    const error = await quoteLifecycle
-      .recordMintQuoteObservation(pendingOp, 'PAID')
-      .catch((caught) => caught);
-
-    expect(error).toBeInstanceOf(MintQuoteValidationError);
-    expect(error.message).toContain('Cannot record legacy quote state for onchain mint quote');
-  });
-
-  it('recordQuoteObservation cannot override newer ordered accounting', async () => {
-    const initialExpiry = Math.floor(Date.now() / 1000) + 3600;
-    const newerExpiry = initialExpiry + 3600;
-    await quoteRepo.upsertMintQuote(
-      mintQuoteFromBolt11Response(mintUrl, {
-        quote: quoteId,
-        request: 'lnbc1old',
-        amount: Amount.from(10),
-        unit: 'sat',
-        expiry: initialExpiry,
-        state: 'PAID',
-        updated_at: 20,
-      }),
-    );
-    const pendingOp = {
-      ...makePendingOp('pending-concurrent-compatibility-observation'),
-      request: 'lnbc1old',
-      expiry: initialExpiry,
-    };
-    const newerAtPersist = createDeferred();
-    const releaseNewerPersist = createDeferred();
-    const originalUpsert = quoteRepo.upsertMintQuote.bind(quoteRepo);
-    let delayedNewerSnapshot = false;
-    quoteRepo.upsertMintQuote = mock(async (quote) => {
-      if (!delayedNewerSnapshot && quote.remoteUpdatedAt === 21) {
-        delayedNewerSnapshot = true;
-        newerAtPersist.resolve();
-        await releaseNewerPersist.promise;
-      }
-      return originalUpsert(quote);
-    }) as typeof quoteRepo.upsertMintQuote;
-
-    const newerSnapshot = quoteLifecycle.recordMintQuoteSnapshot(
-      mintUrl,
-      'bolt11',
-      cashuNormalizedBolt11Fixture({
-        quote: quoteId,
-        request: 'lnbc1newer',
-        amount: Amount.from(10),
-        unit: 'sat',
-        expiry: newerExpiry,
-        state: 'PAID',
-        updated_at: 21,
-      }),
-    );
-    await newerAtPersist.promise;
-
-    const compatibilityObservation = quoteLifecycle.recordMintQuoteObservation(pendingOp, 'ISSUED');
-    for (let index = 0; index < 4; index += 1) await Promise.resolve();
-    releaseNewerPersist.resolve();
-
-    await Promise.all([newerSnapshot, compatibilityObservation]);
-    const stored = await quoteRepo.getMintQuote(mintUrl, 'bolt11', quoteId);
-
-    expect(stored?.state).toBe('PAID');
-    expect(stored?.amountIssued.toString()).toBe('0');
-    expect(stored?.request).toBe('lnbc1newer');
-    expect(stored?.expiry).toBe(newerExpiry);
-    expect(stored?.remoteUpdatedAt).toBe(21);
-  });
-
-  it('recordQuoteObservation ignores stale compatibility-state accounting', async () => {
-    await persistQuote();
-    const pendingOp = makePendingOp('pending-stale-state-observation');
-    await operationRepo.create(pendingOp);
-    const before = await quoteRepo.getMintQuote(mintUrl, 'bolt11', quoteId);
-    const quoteUpdatedEvents: Array<CoreEvents['mint-quote:updated']> = [];
-    eventBus.on('mint-quote:updated', (event) => {
-      quoteUpdatedEvents.push(event);
-    });
-
-    const quote = await quoteLifecycle.recordMintQuoteObservation(
-      pendingOp,
-      'UNPAID',
-      Date.now() + 1,
-    );
-    const stored = await quoteRepo.getMintQuote(mintUrl, 'bolt11', quoteId);
-
-    expect(quote.state).toBe('PAID');
-    expect(stored?.state).toBe('PAID');
-    expect(stored?.updatedAt).toBe(before?.updatedAt);
-    expect(quoteUpdatedEvents).toHaveLength(0);
-  });
 
   it('does not mirror canonical quote updates into pending operations', async () => {
     const pendingOp = makePendingOp('pending-5');

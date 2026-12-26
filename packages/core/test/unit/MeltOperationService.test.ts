@@ -292,39 +292,6 @@ describe('MeltOperationService coordinator', () => {
     expect(performed).not.toContain(releaseMeltAfterNonPayment);
   });
 
-  it('refreshes an explicitly supplied incomplete PAID quote before finalizing', async () => {
-    current = pending();
-    dependencies.quoteLifecycle.refreshMeltQuote = mock(async () => quote('PAID'));
-
-    await new MeltOperationService(dependencies).finalize('op-1', {
-      canonicalQuote: { ...quote('PAID'), change: undefined },
-    });
-
-    expect(dependencies.quoteLifecycle.refreshMeltQuote).toHaveBeenCalledTimes(1);
-    expect(performed).toContain(applyMeltPaidResult);
-  });
-
-  it('preserves an absent optional on-chain outpoint as absent finalized data', async () => {
-    current = {
-      ...pending(),
-      method: 'onchain',
-      methodData: { address: 'bc1qtest', amountSats: Amount.from(8), feeIndex: 7 },
-    } as PendingMeltOperation;
-    const canonicalQuote = {
-      ...quote('PAID'),
-      method: 'onchain',
-      request: 'bc1qtest',
-      fee_options: [{ fee_index: 7, fee_reserve: Amount.from(2), estimated_blocks: 3 }],
-      outpoint: undefined,
-      change: [],
-    } as any;
-
-    await new MeltOperationService(dependencies).finalize('op-1', { canonicalQuote });
-
-    const paidInput = transitionInputs[performed.indexOf(applyMeltPaidResult)];
-    expect(paidInput.finalizedData).toBeUndefined();
-  });
-
   it('returns a quote-bound legacy init operation by canonical identity', async () => {
     const init: InitMeltOperation = {
       id: 'legacy-init',

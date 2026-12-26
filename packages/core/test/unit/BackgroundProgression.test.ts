@@ -1,4 +1,4 @@
-import { Amount, deriveKeysetId } from '@cashu/cashu-ts';
+import { Amount, deriveKeysetId, JSONInt } from '@cashu/cashu-ts';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,11 @@ import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { initializeCoco, Manager, type CocoConfig } from '../../Manager.ts';
 import { NullLogger } from '../../logging/NullLogger.ts';
-import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
+import {
+  meltQuoteFromBolt11Response,
+  meltQuoteFromOnchainResponse,
+  type MeltQuote,
+} from '../../models/MeltQuote.ts';
 import type { PluginContext } from '../../plugin.ts';
 import type { WsRequest } from '../../infra/SubscriptionProtocol.ts';
 import type {
@@ -146,9 +150,12 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       },
     ): unknown => {
       if (path === '/v1/melt/bolt11') return { ...remoteMelt('PENDING'), quote: body.quote };
-      if (path.startsWith('/v1/melt/quote/bolt11/')) {
+      if (path.startsWith('/v1/melt/quote/')) {
         const check = meltChecks.shift();
-        return check ? check() : { ...remoteMelt(meltState), quote: path.split('/').pop() };
+        if (check) return check();
+        if (path.startsWith('/v1/melt/quote/bolt11/')) {
+          return { ...remoteMelt(meltState), quote: path.split('/').pop() };
+        }
       }
       if (path.startsWith('/v1/mint/quote/bolt11/')) return remoteMint(mintState);
       // The amount-1 mint key has private scalar 1, so a blind signature is B_ itself.
@@ -266,20 +273,29 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
       fee_reserve: Amount.zero(),
     });
     if (incomplete) quote.change = undefined;
+    return persistMelt(quote, { invoice: quote.request }, operationState);
+  }
+
+  async function persistMelt(
+    quote: MeltQuote,
+    methodData: PendingMeltOperation['methodData'],
+    operationState: 'pending' | 'prepared',
+  ) {
+    const { quoteId, method, amount } = quote;
     await repo.meltQuoteRepository.upsertMeltQuote(quote);
     const operation: PendingMeltOperation | PreparedMeltOperation = {
       id: quoteId + '-op',
       state: operationState,
       mintUrl,
       unit: 'sat',
-      method: 'bolt11',
-      methodData: { invoice: 'invoice' },
+      method,
+      methodData,
       quoteId,
-      amount: Amount.from(1),
+      amount,
       fee_reserve: Amount.zero(),
       swap_fee: Amount.zero(),
       needsSwap: false,
-      inputAmount: Amount.from(1),
+      inputAmount: amount,
       inputProofSecrets: [quoteId + '-input'],
       changeOutputData: { keep: [], send: [] },
       createdAt: 1,
@@ -289,7 +305,7 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     await repo.proofRepository.saveProofs(mintUrl, [
       {
         id: keysetId,
-        amount: Amount.from(1),
+        amount,
         C: keys['1'],
         secret: operation.inputProofSecrets[0]!,
         mintUrl,
@@ -953,6 +969,69 @@ describe.each(['memory', 'sqlite'] as const)('background progression (%s)', (ada
     meltState = 'PAID';
     expect((await coco.ops.melt.refresh('melt-op')).state).toBe('finalized');
     expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+  });
+
+  it('refreshes incomplete paid evidence before explicit Melt finalization', async () => {
+    const operation = await seedMelt('PAID', true);
+    meltState = 'PAID';
+    await coco.ops.melt.finalize(operation.id);
+
+    expect(requests).toEqual(['/v1/melt/quote/bolt11/melt']);
+    expect((await coco.quotes.melt.get(operation))?.change).toEqual([]);
+    expect((await coco.ops.melt.get(operation.id))?.state).toBe('finalized');
+    expect((await repo.proofRepository.getProofBySecret(mintUrl, 'melt-input'))?.state).toBe(
+      'spent',
+    );
+  });
+
+  it('finalizes an on-chain Melt without inventing an outpoint', async () => {
+    const snapshot = {
+      quote: 'melt',
+      request: 'bc1qtest',
+      amount: Amount.from(1),
+      unit: 'sat',
+      expiry: 9_999_999_999,
+      fee_options: [{ fee_index: 7, fee_reserve: Amount.zero(), estimated_blocks: 3 }],
+      selected_fee_index: 7,
+      outpoint: null,
+    };
+    const operation = await persistMelt(
+      meltQuoteFromOnchainResponse(mintUrl, { ...snapshot, state: 'PENDING' }),
+      { address: snapshot.request, amountSats: snapshot.amount, feeIndex: 7 },
+      'pending',
+    );
+    meltChecks.push(() => new Response(JSONInt.stringify({ ...snapshot, state: 'PAID' })));
+
+    await coco.ops.melt.finalize(operation.id);
+
+    expect(requests).toEqual(['/v1/melt/quote/onchain/melt']);
+    const finalized = await coco.ops.melt.get(operation.id);
+    if (finalized?.state !== 'finalized') throw new Error('Expected a finalized on-chain Melt');
+    expect(finalized.finalizedData).toBeUndefined();
+  });
+
+  it('ignores a legacy ISSUED import after a timestamped paid Mint Quote', async () => {
+    const quote = { ...remoteMint('PAID'), amount: Amount.from(1) };
+    const updates: string[] = [];
+    coco.on('mint-quote:updated', ({ quote }) => {
+      if (quote.method === 'bolt11') updates.push(quote.state);
+    });
+    const paid = await coco.quotes.mint.import({
+      mintUrl,
+      method: 'bolt11',
+      quote: { ...quote, amount_paid: quote.amount, amount_issued: Amount.zero(), updated_at: 21 },
+    });
+    await coco.quotes.mint.import({
+      mintUrl,
+      method: 'bolt11',
+      quote: { ...quote, state: 'ISSUED' },
+    });
+
+    const stored = await coco.quotes.mint.get(paid);
+    expect(stored?.amountPaid.equals(quote.amount)).toBe(true);
+    expect(stored?.amountIssued.isZero()).toBe(true);
+    expect(stored?.remoteUpdatedAt).toBe(21);
+    expect(updates).toEqual(['PAID']);
   });
 
   it.each([

@@ -9,7 +9,6 @@ import {
   QuoteIdentityConflictError,
   serializeAmount,
   stringifyJson,
-  type MintMethodRemoteState,
   type MintQuote,
   type MintQuoteRepository,
   type QuoteIdentity,
@@ -214,48 +213,6 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
         quote.reusable ? 1 : 0,
         quote.createdAt,
         quote.updatedAt || now,
-      ],
-    );
-  }
-
-  async setMintQuoteState(
-    mintUrl: string,
-    method: string,
-    quoteId: string,
-    state: MintMethodRemoteState,
-    observedAt = Date.now(),
-  ): Promise<void> {
-    // Keep this legacy fallback in one conditional statement. Canonical snapshots carry
-    // remoteUpdatedAt, so a concurrent fallback becomes a no-op instead of overwriting accounting.
-    await this.db.run(
-      `UPDATE coco_cashu_canonical_mint_quotes
-       SET state = CASE
-             WHEN ? = 'ISSUED' OR amountIssued = amount THEN 'ISSUED'
-             WHEN ? IN ('PAID', 'ISSUED') OR amountPaid = amount THEN 'PAID'
-             ELSE 'UNPAID'
-           END,
-           amountPaid = CASE WHEN ? IN ('PAID', 'ISSUED') THEN amount ELSE amountPaid END,
-           amountIssued = CASE WHEN ? = 'ISSUED' THEN amount ELSE amountIssued END,
-           updatedAt = CASE WHEN updatedAt > ? THEN updatedAt ELSE ? END
-       WHERE mintUrl = ? AND method = ? AND quoteId = ?
-         AND method = 'bolt11'
-         AND amount IS NOT NULL
-         AND remoteUpdatedAt IS NULL
-         AND (
-           (amountPaid = '0' AND amountIssued = '0') OR
-           (amountPaid = amount AND amountIssued = '0') OR
-           (amountPaid = amount AND amountIssued = amount)
-         )`,
-      [
-        state,
-        state,
-        state,
-        state,
-        observedAt,
-        observedAt,
-        normalizeMintUrl(mintUrl),
-        method,
-        quoteId,
       ],
     );
   }

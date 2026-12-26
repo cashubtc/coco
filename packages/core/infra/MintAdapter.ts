@@ -241,33 +241,6 @@ export class MintAdapter {
     return await cashuMint.checkMeltQuoteOnchain(quoteId);
   }
 
-  // Check current state of a bolt11 melt quote (returns only state)
-  async checkMeltQuoteState(
-    mintUrl: string,
-    quoteId: string,
-  ): Promise<MeltQuoteBolt11Response['state']> {
-    const res = await this.checkMeltQuote(mintUrl, quoteId);
-    return res.state;
-  }
-
-  // Check current state of a bolt12 melt quote (returns only state)
-  async checkMeltQuoteBolt12State(
-    mintUrl: string,
-    quoteId: string,
-  ): Promise<MeltQuoteBolt12Response['state']> {
-    const res = await this.checkMeltQuoteBolt12(mintUrl, quoteId);
-    return res.state;
-  }
-
-  // Check current state of an onchain melt quote (returns only state)
-  async checkMeltQuoteOnchainState(
-    mintUrl: string,
-    quoteId: string,
-  ): Promise<MeltQuoteOnchainResponse['state']> {
-    const res = await this.checkMeltQuoteOnchain(mintUrl, quoteId);
-    return res.state;
-  }
-
   // Batch check of proof states by Y values (up to 100 per request)
   async checkProofStates(mintUrl: string, Ys: string[]) {
     const cashuMint = this.getCashuMint(mintUrl);
