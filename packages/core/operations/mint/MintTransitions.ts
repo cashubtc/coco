@@ -267,6 +267,7 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
       error: undefined,
     };
     await tx.mintOperations.update(operation);
+    await tx.mintQuoteClaims.markAccountingStale(current, `mint:${current.id}`);
     return { operation, proofs: candidates, changed: true };
   },
 );

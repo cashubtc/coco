@@ -1325,6 +1325,72 @@ export async function runMintQuoteRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('MintQuoteRepository contract', () => {
+    for (const method of ['bolt12', 'onchain'] as const) {
+      it(`round-trips, replaces and clears the stale accounting token for ${method}`, async () => {
+        const { repositories, reopen, dispose } = await options.createRepositories();
+        try {
+          let quotes = repositories.mintQuoteRepository;
+          const pubkey = '02'.padEnd(66, '1');
+          const quote: MintQuote = {
+            mintUrl: 'https://mint.test',
+            method,
+            quoteId: 'reusable',
+            quote: 'reusable',
+            request: method === 'bolt12' ? 'lno1offer' : 'bc1qdeposit',
+            unit: 'sat',
+            expiry: null,
+            pubkey,
+            reusable: true,
+            amountPaid: Amount.from(21),
+            amountIssued: Amount.from(8),
+            remoteUpdatedAt: 20,
+            quoteData: { pubkey },
+            createdAt: 1,
+            updatedAt: 2,
+          };
+          const checkToken = async (token?: string) => {
+            const exact = await quotes.getMintQuote(quote.mintUrl, method, quote.quoteId);
+            const byId = await quotes.getMintQuoteById(quote);
+            const pending = await quotes.getPendingMintQuotes(method);
+            expect(pending).toHaveLength(1);
+            for (const stored of [exact, byId, pending[0]]) {
+              if (!stored) throw new Error('Expected the reusable Mint Quote');
+              expect('staleAccountingToken' in stored).toBe(token !== undefined);
+              expect(stored.staleAccountingToken).toBe(token);
+              expect(stored.amountPaid.toString()).toBe('21');
+              expect(stored.amountIssued.toString()).toBe('8');
+              expect(stored.remoteUpdatedAt).toBe(20);
+            }
+          };
+          await quotes.upsertMintQuote(quote);
+          await checkToken();
+          await quotes.upsertMintQuote({ ...quote, staleAccountingToken: 'mint:op1' });
+          if (reopen) quotes = (await reopen()).mintQuoteRepository;
+          await checkToken('mint:op1');
+          await quotes.upsertMintQuote({ ...quote, staleAccountingToken: 'batch:op2' });
+          await checkToken('batch:op2');
+          await quotes.upsertMintQuote(quote);
+          if (reopen) quotes = (await reopen()).mintQuoteRepository;
+          await checkToken();
+        } finally {
+          await dispose();
+        }
+      });
+    }
+
+    it('omits stale accounting tokens on BOLT11 quotes', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      try {
+        const quote = createDummyMintQuote({ staleAccountingToken: 'mint:op' });
+        await repositories.mintQuoteRepository.upsertMintQuote(quote);
+        const stored = await repositories.mintQuoteRepository.getMintQuoteById(quote);
+        if (!stored) throw new Error('Expected the BOLT11 Mint Quote');
+        expect('staleAccountingToken' in stored).toBe(false);
+      } finally {
+        await dispose();
+      }
+    });
+
     it('applies legacy BOLT11 state updates monotonically', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

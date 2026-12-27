@@ -1,6 +1,6 @@
 import { Amount } from '@cashu/cashu-ts';
-import type { MintOperationRepository } from '@core/repositories';
-import type { MintQuote } from '../../models/MintQuote.ts';
+import type { MintOperationRepository, MintQuoteRepository } from '@core/repositories';
+import { isMintQuoteAccountingStale, type MintQuote } from '../../models/MintQuote.ts';
 import {
   assessMintQuoteClaimability,
   type MintQuoteClaimabilityAssessment,
@@ -54,17 +54,23 @@ export function holdsAtomicQuote(
 }
 
 /**
- * Assess a new local claim of a quote against its shared claim facts: claimability, except that an
- * atomic quote another reservation holds is `waiting`.
+ * A claim waits while another reservation holds an atomic quote. Callers can also require
+ * fresh accounting after local issuance from a reusable quote.
  */
 export function assessMintQuoteClaim(
   quote: MintQuote,
   facts: Pick<MintQuoteClaimFacts, 'finalizedAmount' | 'reservedAmount'>,
   requestedAmount?: Amount,
+  options?: { requireFreshAccounting?: boolean },
 ): MintQuoteClaimabilityAssessment {
   const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, requestedAmount));
-  if (assessment.status === 'claimable' && holdsAtomicQuote(quote, facts))
+  if (
+    assessment.status === 'claimable' &&
+    (holdsAtomicQuote(quote, facts) ||
+      (options?.requireFreshAccounting && isMintQuoteAccountingStale(quote)))
+  ) {
     return { status: 'waiting', remoteAvailable: assessment.remoteAvailable };
+  }
   return assessment;
 }
 
@@ -79,13 +85,30 @@ export interface MintQuoteClaimFactsOptions {
  */
 export interface ScopedMintQuoteClaims {
   getFacts(quote: MintQuoteRef, options?: MintQuoteClaimFactsOptions): Promise<MintQuoteClaimFacts>;
+  /** Mark a reusable quote at settlement without advancing the mint's reported accounting. */
+  markAccountingStale(quote: MintQuoteRef, token: string): Promise<boolean>;
 }
 
 export class RepositoryScopedMintQuoteClaims implements ScopedMintQuoteClaims {
   constructor(
     private readonly mintOperations: Pick<MintOperationRepository, 'getByQuoteId'>,
     private readonly batchMintOperations: Pick<BatchMintOperationRepository, 'listByQuote'>,
+    private readonly mintQuotes: Pick<MintQuoteRepository, 'getMintQuote' | 'upsertMintQuote'>,
   ) {}
+
+  async markAccountingStale(quote: MintQuoteRef, token: string): Promise<boolean> {
+    const existing = await this.mintQuotes.getMintQuote(
+      normalizeMintUrl(quote.mintUrl),
+      quote.method,
+      quote.quoteId,
+    );
+    if (!existing?.reusable) return false;
+    if (typeof token !== 'string' || !token) {
+      throw new Error('A stale accounting token must be a non-empty string');
+    }
+    await this.mintQuotes.upsertMintQuote({ ...existing, staleAccountingToken: token });
+    return true;
+  }
 
   async getFacts(
     quote: MintQuoteRef,

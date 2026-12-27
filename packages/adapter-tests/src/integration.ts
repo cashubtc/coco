@@ -983,11 +983,9 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             repo: repositories,
             seedGetter,
             logger,
-            processors: {
-              mintOperationProcessor: {
-                disabled: true,
-              },
-            },
+            // Inspect each settlement before a background poll can confirm the issuance.
+            watchers: { mintOperationWatcher: { disabled: true } },
+            processors: { mintOperationProcessor: { disabled: true } },
           });
 
           await mgr.mint.addMint(mintUrl, { trusted: true });
@@ -1005,7 +1003,12 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             throw new Error(`Expected onchain quote, got ${quote.method}`);
           }
 
-          await waitForOnchainQuoteAvailable(mgr, mintUrl, quote.quoteId, testAmount(12));
+          const funded = await waitForOnchainQuoteAvailable(
+            mgr,
+            mintUrl,
+            quote.quoteId,
+            testAmount(12),
+          );
 
           const first = await mgr.ops.mint.prepare({
             quote,
@@ -1026,9 +1029,11 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           expect(siblings).toHaveLength(2);
 
           const finalizedFirst = await mgr.ops.mint.execute(first.id);
-          const finalizedSecond = await mgr.ops.mint.execute(second.id);
-
           expect(finalizedFirst.state).toBe('finalized');
+          const afterFirst = await mgr.quotes.mint.get(quote);
+          expect(afterFirst?.staleAccountingToken).toBe(`mint:${first.id}`);
+
+          const finalizedSecond = await mgr.ops.mint.execute(second.id);
           expect(finalizedSecond.state).toBe('finalized');
           expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBeGreaterThanOrEqual(12);
 
@@ -1041,6 +1046,10 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             throw new Error('Expected stored onchain quote');
           }
           expect(storedQuote.reusable).toBe(true);
+          expect(storedQuote.staleAccountingToken).toBe(`mint:${second.id}`);
+          expectAmountEquals(expect, storedQuote.amountPaid, funded.amountPaid);
+          expectAmountEquals(expect, storedQuote.amountIssued, funded.amountIssued);
+          expect(storedQuote.remoteUpdatedAt).toBe(funded.remoteUpdatedAt);
         } finally {
           if (mgr) {
             await mgr.dispose();

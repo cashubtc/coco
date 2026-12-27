@@ -1,6 +1,10 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type { SubscriptionManager, UnsubscribeHandler } from '@core/infra/SubscriptionManager.ts';
+import {
+  getPollObservedMintQuoteStaleToken,
+  type SubscriptionManager,
+  type UnsubscribeHandler,
+} from '@core/infra/SubscriptionManager.ts';
 import type { MintService } from '../MintService';
 import type {
   MintMethod,
@@ -448,10 +452,12 @@ export class MintOperationWatcherService {
   ): Promise<void> {
     if (!this.current(record)) return;
     try {
+      const observedStaleToken = getPollObservedMintQuoteStaleToken(payload);
       const quote = await this.quoteLifecycle.recordWatchedMintQuoteSnapshot(
         record.mintUrl,
         record.method,
         payload,
+        ...(observedStaleToken === undefined ? [] : [{ observedStaleToken }]),
       );
       if (this.current(record) && assessMintQuoteClaimability(quote).status === 'complete') {
         this.interests.remove(quoteWatchKey(record), canonicalQuoteOwner);

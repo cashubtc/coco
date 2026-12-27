@@ -968,6 +968,49 @@ describe('MintOperationService', () => {
     });
   });
 
+  it('keeps stale accounting across imports and conflicting watched identities', async () => {
+    const snapshot = cashuNormalizedOnchainFixture({
+      quote: 'deposit',
+      request: 'bc1qtest',
+      unit: 'sat',
+      expiry: null,
+      pubkey: '02'.padEnd(66, '1'),
+      amount_paid: Amount.from(10),
+      amount_issued: Amount.zero(),
+      updated_at: 20,
+    });
+    const observedStaleToken = 'mint:op';
+    await quoteRepo.upsertMintQuote({
+      ...mintQuoteFromOnchainResponse(mintUrl, snapshot),
+      staleAccountingToken: observedStaleToken,
+    });
+    const increased = {
+      ...snapshot,
+      amount_paid: Amount.from(12),
+      amount_issued: Amount.from(4),
+      updated_at: 21,
+    };
+    const imported = await quoteLifecycle.importMintQuote(mintUrl, 'onchain', increased);
+    expect(imported.amountIssued).toEqual(Amount.from(4));
+    expect(imported.staleAccountingToken).toBe(observedStaleToken);
+
+    const conflict = await quoteLifecycle.recordWatchedMintQuoteSnapshot(
+      mintUrl,
+      'onchain',
+      { ...increased, request: 'different' },
+      { observedStaleToken },
+    );
+    expect(conflict).toEqual(imported);
+    expect(await quoteRepo.getMintQuoteById(imported)).toEqual(imported);
+    const confirmed = await quoteLifecycle.recordWatchedMintQuoteSnapshot(
+      mintUrl,
+      'onchain',
+      increased,
+      { observedStaleToken },
+    );
+    expect(confirmed).not.toHaveProperty('staleAccountingToken');
+  });
+
   it('recordMintQuoteSnapshot preserves BOLT11 downgrade protection at a newer update time', async () => {
     await quoteRepo.upsertMintQuote(
       mintQuoteFromBolt11Response(mintUrl, {

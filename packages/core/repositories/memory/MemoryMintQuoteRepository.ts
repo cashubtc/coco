@@ -2,6 +2,7 @@ import { QuoteIdentityConflictError } from '@core/models/Error';
 import {
   applyBolt11MintQuoteStateFallback,
   deriveBolt11MintQuoteState,
+  getMintQuoteStaleAccountingToken,
   isMintQuotePending,
   isStatefulMintQuote,
   type MintQuote,
@@ -47,7 +48,6 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
 
   async upsertMintQuote(quote: MintQuote): Promise<void> {
     const normalizedMintUrl = normalizeMintUrl(quote.mintUrl);
-    const now = Date.now();
     const identityOwner = await this.getMintQuoteById({
       mintUrl: normalizedMintUrl,
       quoteId: quote.quoteId,
@@ -63,19 +63,18 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
     }
     const existing = await this.getMintQuote(normalizedMintUrl, quote.method, quote.quoteId);
     const key = this.makeKey(normalizedMintUrl, quote.method, quote.quoteId);
-    const canonicalQuote = isStatefulMintQuote(quote)
-      ? {
-          ...quote,
-          state: deriveBolt11MintQuoteState(quote.amountPaid, quote.amountIssued),
-        }
-      : quote;
-    this.quotes.set(key, {
-      ...canonicalQuote,
+    const canonicalQuote: MintQuote = {
+      ...quote,
       mintUrl: normalizedMintUrl,
       quote: quote.quoteId,
       createdAt: existing?.createdAt ?? quote.createdAt,
-      updatedAt: now,
-    });
+      updatedAt: quote.updatedAt || Date.now(),
+    };
+    if (isStatefulMintQuote(canonicalQuote)) {
+      canonicalQuote.state = deriveBolt11MintQuoteState(quote.amountPaid, quote.amountIssued);
+    }
+    if (!getMintQuoteStaleAccountingToken(quote)) delete canonicalQuote.staleAccountingToken;
+    this.quotes.set(key, canonicalQuote);
   }
 
   async setMintQuoteState(

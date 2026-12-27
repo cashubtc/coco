@@ -63,6 +63,7 @@ const EXPECTED_MIGRATION_IDS = [
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
   '047_proof_spend_info',
+  '048_mint_quote_stale_accounting',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1392,6 +1393,36 @@ itWithDatabase(
     );
     expect(JSON.parse(row!.spendInfoJson)).toEqual(script.spend_info);
     expect(await proofRepository.getProofBySecret(mintUrl, script.secret)).toEqual(script);
+  },
+);
+
+itWithDatabase(
+  '048 leaves existing reusable Mint Quotes fresh with their accounting intact',
+  async (db) => {
+    const mintUrl = 'https://mint.test';
+    await ensureSchemaUpTo(db, '048_mint_quote_stale_accounting');
+    await db.run(
+      `INSERT INTO coco_cashu_canonical_mint_quotes
+       (mintUrl, method, quoteId, request, unit, pubkey, reusable, amountPaid, amountIssued,
+        remoteUpdatedAt, createdAt, updatedAt)
+     VALUES (?, 'bolt12', 'offer', 'lno1offer', 'sat', ?, 1, '21', '8', 42, 1, 2)`,
+      [mintUrl, '02'.padEnd(66, '1')],
+    );
+    const before = await db.get('SELECT * FROM coco_cashu_canonical_mint_quotes');
+    expect(before).not.toHaveProperty('staleAccountingToken');
+
+    await ensureSchemaUpTo(db);
+    await ensureSchemaUpTo(db);
+    expect(await db.get('SELECT * FROM coco_cashu_canonical_mint_quotes')).toEqual({
+      ...before,
+      staleAccountingToken: null,
+    });
+    const quotes = new SqliteMintQuoteRepository(db);
+    const quote = await quotes.getMintQuote(mintUrl, 'bolt12', 'offer');
+    if (!quote) throw new Error('Expected the migrated quote');
+    expect(quote).not.toHaveProperty('staleAccountingToken');
+    await quotes.upsertMintQuote({ ...quote, staleAccountingToken: 'mint:op' });
+    expect((await quotes.getMintQuoteById(quote))?.staleAccountingToken).toBe('mint:op');
   },
 );
 

@@ -235,6 +235,55 @@ describe.each(['memory', 'sqlite'] as const)('mint quote notification delivery (
     }
   });
 
+  it('polls only remaining interests when a stale token read fails during unsubscribe', async () => {
+    const repo = await createRepositories('bolt12', 2);
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    repo.mintQuoteRepository = new Proxy(repo.mintQuoteRepository, {
+      get(target, prop) {
+        if (prop !== 'getMintQuote') return Reflect.get(target, prop);
+        return async () => {
+          reading.resolve();
+          await release.promise;
+          throw new Error('quote storage unavailable');
+        };
+      },
+    });
+    const checked = Promise.withResolvers<string[]>();
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (_url, init) => {
+      const { quotes } = JSON.parse(String(init?.body)) as { quotes: string[] };
+      checked.resolve(quotes);
+      return Response.json(
+        quotes.map((quote) => ({
+          ...base,
+          quote,
+          pubkey,
+          amount: null,
+          amount_paid: 10,
+          amount_issued: 0,
+        })),
+      );
+    }) as typeof globalThis.fetch);
+    try {
+      manager = await start(repo);
+      const delivered = Promise.withResolvers<string>();
+      const handle = await manager.subscriptions.subscribeBatch(
+        mintUrl,
+        'bolt12_mint_quote',
+        ['retired', 'kept'],
+        (payload) => delivered.resolve(payload.quote),
+      );
+      await reading.promise;
+      await handle.removeFilter('retired');
+      release.resolve();
+      expect(await checked.promise).toEqual(['kept']);
+      expect(await delivered.promise).toBe('kept');
+    } finally {
+      release.resolve();
+      fetch.mockRestore();
+    }
+  });
+
   it.each(['bolt11', 'bolt12', 'onchain'] as const)(
     'delivers normalized %s observations across transports',
     async (method) => {
@@ -255,7 +304,9 @@ describe.each(['memory', 'sqlite'] as const)('mint quote notification delivery (
           : method === 'bolt12'
             ? mintQuoteFromBolt12Fixture(mintUrl, { ...initial, amount: null })
             : mintQuoteFromOnchainFixture(mintUrl, initial);
-      await repositories.mintQuoteRepository.upsertMintQuote(quote);
+      await repositories.mintQuoteRepository.upsertMintQuote(
+        quote.reusable ? { ...quote, staleAccountingToken: 'mint:earlier' } : quote,
+      );
 
       const full = {
         ...base,
@@ -307,6 +358,7 @@ describe.each(['memory', 'sqlite'] as const)('mint quote notification delivery (
         );
         releasePoll.resolve();
         await waitFor(() => callbacks.length > 0 && events.length > 0, 2000);
+        expect(events[0]).not.toHaveProperty('staleAccountingToken');
         socket.notify(subId, { ...paid, unit: 'SAT', amount_paid: '10', expiry: paid.expiry ?? 0 });
         socket.notify(subId, {
           ...paid,

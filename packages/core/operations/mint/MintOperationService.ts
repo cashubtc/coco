@@ -30,7 +30,7 @@ import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
 import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
 import { OperationIdLock } from '../OperationIdLock';
-import type { MintQuote } from '../../models/MintQuote';
+import { getMintQuoteStaleAccountingToken, type MintQuote } from '../../models/MintQuote';
 import type { MintQuoteClaimabilityAssessment } from '../../models/MintQuoteClaimability.ts';
 import type { MintQuoteRef } from '../../models/QuoteIdentity';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
@@ -544,16 +544,14 @@ export class MintOperationService {
         executing.unit,
       );
       const facts = await this.readClaimFacts(executing, executing.id);
-      // A retry after an interrupted Restore must not resubmit against a stale remote response.
-      const quote =
-        executing.method === 'bolt11'
-          ? await this.dependencies.quoteLifecycle.getMintQuote(
-              executing.mintUrl,
-              'bolt11',
-              executing.quoteId,
-            )
-          : undefined;
+      const quote = await this.dependencies.quoteLifecycle.getMintQuote(
+        executing.mintUrl,
+        executing.method,
+        executing.quoteId,
+      );
+      const observedStaleToken = quote ? getMintQuoteStaleAccountingToken(quote) : undefined;
       const result = await handler.recoverExecuting({
+        // A retry after an interrupted Restore must not resubmit against a stale remote response.
         observedQuote:
           quote?.method === 'bolt11' && quote.amountIssued.equals(quote.amount) ? quote : undefined,
         mintAdapter: this.dependencies.mintAdapter,
@@ -567,6 +565,8 @@ export class MintOperationService {
             executing.mintUrl,
             executing.method,
             snapshot,
+            undefined,
+            observedStaleToken ? { observedStaleToken } : undefined,
           );
         },
       });
@@ -977,7 +977,12 @@ export class MintOperationService {
       );
     }
     const handler = this.dependencies.handlerProvider.get(op.method);
-
+    const quote = await this.dependencies.quoteLifecycle.getMintQuote(
+      op.mintUrl,
+      op.method,
+      op.quoteId,
+    );
+    const observedStaleToken = quote ? getMintQuoteStaleAccountingToken(quote) : undefined;
     const observation = await handler.checkPending({
       operation: op as PendingMintOperation,
       mintAdapter: this.dependencies.mintAdapter,
@@ -990,6 +995,8 @@ export class MintOperationService {
         op.mintUrl,
         op.method,
         observation.quoteSnapshot,
+        undefined,
+        observedStaleToken ? { observedStaleToken } : undefined,
       );
     }
 

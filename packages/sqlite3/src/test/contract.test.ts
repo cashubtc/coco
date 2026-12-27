@@ -279,7 +279,10 @@ runKeysetRepositoryContract(
 
 runMintOperationRepositoryContract({ createRepositories }, { describe, it, expect });
 
-runMintQuoteRepositoryContract({ createRepositories }, { describe, it, expect });
+runMintQuoteRepositoryContract(
+  { createRepositories: () => createSqliteStore(createRepositories) },
+  { describe, it, expect },
+);
 
 runReceiveOperationRepositoryContract({ createRepositories }, { describe, it, expect });
 

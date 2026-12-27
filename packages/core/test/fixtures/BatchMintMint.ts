@@ -28,6 +28,7 @@ export interface FakeMintQuote {
   amount?: number;
   amountPaid: number;
   amountIssued: number;
+  remoteUpdatedAt?: number;
   pubkey?: string;
   expiry: number;
 }
@@ -96,6 +97,8 @@ export class FakeBatchMint {
   readonly batchBehaviors: BatchMintBehavior[] = [];
   restoreBehavior: RestoreBehavior = 'all';
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
+  /** Hold a response after the mint has read its counters, allowing issuance to overlap it. */
+  onQuoteChecked?: () => Promise<void>;
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
   /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
@@ -189,7 +192,7 @@ export class FakeBatchMint {
       expiry: quote.expiry,
       amount_paid: quote.amountPaid,
       amount_issued: quote.amountIssued,
-      updated_at: null,
+      updated_at: quote.remoteUpdatedAt ?? null,
     };
     if (quote.method === 'bolt11') {
       return {
@@ -247,6 +250,7 @@ export class FakeBatchMint {
       if (this.nut29?.max_batch_size && body.quotes.length > this.nut29.max_batch_size)
         return error(11017, 'batch too large');
       const quotes = (body.quotes as string[]).map((quoteId) => this.quoteResponse(quoteId));
+      await this.onQuoteChecked?.();
       return json(quotes);
     }
     const createMatch = path.match(/^\/v1\/mint\/quote\/(\w+)$/);
@@ -285,7 +289,9 @@ export class FakeBatchMint {
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
-      return json(this.quoteResponse(quoteMatch[2]!));
+      const quote = this.quoteResponse(quoteMatch[2]!);
+      await this.onQuoteChecked?.();
+      return json(quote);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);

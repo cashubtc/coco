@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { KeypairDerivation } from '../../keypairs/KeypairDerivation.ts';
-import type {
-  ExecutingMintOperation,
-  PendingMintOperation,
-} from '../../operations/mint/MintOperation.ts';
+import {
+  admitBatchMint,
+  applyBatchMintResult,
+} from '../../operations/batchMint/BatchMintTransitions.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { RepositoryTransactionConflictError } from '../../repositories/RepositoryTransactionError.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
@@ -24,7 +24,7 @@ import {
 } from '../../operations/mint/MintTransitions.ts';
 import type { PrepareMintInput } from '../../operations/mint/MintTransitionTypes.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
-import { deserializeOutputData } from '../../utils.ts';
+import { deserializeOutputData, type SerializedOutputData } from '../../utils.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
 import { testMintInfo, testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
 import {
@@ -57,7 +57,7 @@ function input(
     now: 1000,
   };
 }
-function proofs(operation: PendingMintOperation | ExecutingMintOperation) {
+function proofs(operation: { outputData: SerializedOutputData }) {
   return deserializeOutputData(operation.outputData).keep.map((output) => ({
     id: output.blindedMessage.id,
     amount: output.blindedMessage.amount,
@@ -127,6 +127,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
         pubkey: quoteKey.publicKeyHex,
         amount_paid: Amount.from(8),
         amount_issued: Amount.zero(),
+        updated_at: 20,
         expiry: 1,
       }),
     );
@@ -154,6 +155,98 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     return result.operation;
   }
 
+  async function executingBatch(method: PrepareMintInput['method']) {
+    const quotes = repositories.mintQuoteRepository;
+    const first = (await quotes.getMintQuote(mintUrl, method, method))!;
+    const second = { ...first, quoteId: 'second', quote: 'second' };
+    await quotes.upsertMintQuote(second);
+    const members = [first, second].map(({ quoteId }) => ({ quoteId }));
+    const { operation } = await runner.run((tx) =>
+      tx.perform(admitBatchMint, { ...input('batch-1', method), members }),
+    );
+    return { operation, before: [first, second] };
+  }
+
+  it('only marks canonical reusable rows and requires a non-empty token', async () => {
+    const ref = { mintUrl: mintUrl + '/', method: 'bolt12' as const, quoteId: 'bolt12' };
+    await expect(
+      runner.run((tx) => tx.mintQuoteClaims.markAccountingStale(ref, '')),
+    ).rejects.toThrow('non-empty');
+    await runner.run(async (tx) => {
+      expect(
+        await tx.mintQuoteClaims.markAccountingStale({ ...ref, quoteId: 'missing' }, 'mint:op'),
+      ).toBe(false);
+      expect(await tx.mintQuoteClaims.markAccountingStale(input(), 'mint:op')).toBe(false);
+      expect(await tx.mintQuoteClaims.markAccountingStale(ref, 'mint:op')).toBe(true);
+    });
+    expect(await repositories.mintQuoteRepository.getMintQuoteById(ref)).toHaveProperty(
+      'staleAccountingToken',
+      'mint:op',
+    );
+  });
+
+  it.each([...methods])(
+    'marks only reusable %s Batch Mint members once at settlement',
+    async (method) => {
+      const { operation, before } = await executingBatch(method);
+      const result = { operation, proofs: proofs(operation), now: 3000 };
+      const applied = await runner.run((tx) => tx.perform(applyBatchMintResult, result));
+      expect(applied.operation.state).toBe('finalized');
+      const quotes = repositories.mintQuoteRepository;
+      for (const quote of before) {
+        const after = await quotes.getMintQuoteById(quote);
+        expect(after).toMatchObject({
+          amountPaid: quote.amountPaid,
+          amountIssued: quote.amountIssued,
+          remoteUpdatedAt: quote.remoteUpdatedAt,
+        });
+        if (method === 'bolt11') {
+          expect(after).toEqual(quote);
+          expect(after).not.toHaveProperty('staleAccountingToken');
+        } else {
+          expect(after?.staleAccountingToken).toBe(`batch:${operation.id}`);
+          await quotes.upsertMintQuote(quote);
+        }
+      }
+
+      const replay = await runner.run((tx) => tx.perform(applyBatchMintResult, result));
+      expect(replay.changed).toBe(false);
+      for (const quote of before) {
+        expect(await quotes.getMintQuoteById(quote)).not.toHaveProperty('staleAccountingToken');
+      }
+    },
+  );
+
+  it('rolls back the first member, proofs and batch when marking the second member fails', async () => {
+    const { operation, before } = await executingBatch('onchain');
+    const failing = new RepositoryCoreTransactionRunner(
+      overrideTransactions(repositories, (work) =>
+        repositories.withTransaction((scope) => {
+          const quotes = scope.mintQuoteRepository;
+          const save = quotes.upsertMintQuote.bind(quotes);
+          quotes.upsertMintQuote = async (quote) => {
+            if (quote.quoteId === 'second') throw new Error('member write failed');
+            await save(quote);
+          };
+          return work(scope);
+        }),
+      ),
+    );
+    const result = { operation, proofs: proofs(operation), now: 3000 };
+    await expect(failing.run((tx) => tx.perform(applyBatchMintResult, result))).rejects.toThrow(
+      'member write failed',
+    );
+    for (const quote of before) {
+      expect(await repositories.mintQuoteRepository.getMintQuoteById(quote)).toEqual(quote);
+    }
+    expect((await repositories.batchMint.operationRepository.getById(operation.id))?.state).toBe(
+      'executing',
+    );
+    expect(
+      await repositories.proofRepository.getProofsByOperationId(mintUrl, operation.id),
+    ).toEqual([]);
+  });
+
   it.each([...methods])(
     'prepares and finalizes %s with exact outputs and stable timestamps',
     async (method) => {
@@ -173,9 +266,18 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       expect(
         (await repositories.proofRepository.getProofsByOperationId(mintUrl, operation.id)).length,
       ).toBe(1);
-      expect(await repositories.mintQuoteRepository.getMintQuote(mintUrl, method, method)).toEqual(
-        quoteBefore,
-      );
+      const after = await repositories.mintQuoteRepository.getMintQuote(mintUrl, method, method);
+      expect(after).toMatchObject({
+        amountPaid: quoteBefore!.amountPaid,
+        amountIssued: quoteBefore!.amountIssued,
+        remoteUpdatedAt: quoteBefore!.remoteUpdatedAt,
+      });
+      if (method === 'bolt11') {
+        expect(after).toEqual(quoteBefore);
+        expect(after).not.toHaveProperty('staleAccountingToken');
+      } else {
+        expect(after?.staleAccountingToken).toBe(`mint:${operation.id}`);
+      }
     },
   );
 
@@ -244,9 +346,15 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     await expect(
       runner.run(async (tx) => {
         await tx.perform(applyMintResult, { operation, proofs: proofs(operation), now: 3000 });
+        expect((await tx.mintQuotes.getMintQuoteById(operation))?.staleAccountingToken).toBe(
+          'mint:mint-1',
+        );
         throw new Error('parent failed');
       }),
     ).rejects.toThrow('parent failed');
+    expect(await repositories.mintQuoteRepository.getMintQuoteById(operation)).not.toHaveProperty(
+      'staleAccountingToken',
+    );
     expect(
       await repositories.proofRepository.getProofsByOperationId(mintUrl, operation.id),
     ).toEqual([]);
@@ -261,6 +369,20 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
         )
       ).operation.state,
     ).toBe('pending');
+  });
+
+  it('does not mark accounting stale again when a finalized Mint result is replayed', async () => {
+    const operation = await executing('onchain');
+    const quotes = repositories.mintQuoteRepository;
+    const fresh = await quotes.getMintQuoteById(operation);
+    const result = { operation, proofs: proofs(operation), now: 3000 };
+    await runner.run((tx) => tx.perform(applyMintResult, result));
+    await quotes.upsertMintQuote(fresh!);
+
+    const replay = await runner.run((tx) => tx.perform(applyMintResult, result));
+
+    expect(replay.changed).toBe(false);
+    expect(await quotes.getMintQuoteById(operation)).not.toHaveProperty('staleAccountingToken');
   });
 
   it('rejects mismatched output proofs and stale operation results without persisting candidates', async () => {

@@ -198,6 +198,8 @@ export interface MintQuoteRepository {
    * Upserting the same normalized `{ mintUrl, method, quoteId }` updates that quote. Upserting a
    * different method with the same normalized `{ mintUrl, quoteId }` must fail with a quote
    * identity conflict instead of creating an ambiguous methodless public identity.
+   * Persist `staleAccountingToken` for reusable quotes on every upsert, clearing it when omitted.
+   * All reads must omit the field for fresh quotes and BOLT11 quotes.
    */
   upsertMintQuote(quote: MintQuote): Promise<void>;
 

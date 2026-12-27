@@ -1,4 +1,5 @@
 import type { Logger } from '../logging/Logger.ts';
+import type { MintMethod } from '../operations/mint/MintMethodHandler.ts';
 import type { MintAdapter } from './MintAdapter.ts';
 import { MintQuoteBatchPoller, type MintQuotePoll } from './MintQuoteBatchPoller.ts';
 import {
@@ -19,8 +20,15 @@ export interface MintPollerOptions {
   intervalMs: number;
 }
 
+export type ReadMintQuoteStaleTokens = (
+  mintUrl: string,
+  method: MintMethod,
+  quoteIds: readonly string[],
+) => Promise<ReadonlyMap<string, string | undefined>>;
+
 export interface MintPollerCallbacks {
-  onObservation: (subId: string, payload: unknown) => void;
+  readMintQuoteStaleTokens?: ReadMintQuoteStaleTokens;
+  onObservation: (subId: string, payload: unknown, observedStaleToken?: string) => void;
   onIdle?: () => void;
 }
 
@@ -246,7 +254,7 @@ export class MintPoller {
 
     try {
       const mintQuotePoll = await this.prepareMintQuotePoll(task);
-      // Subscriptions may retire during discovery. Select live filters and dispatch without yielding.
+      // Subscriptions may retire during discovery. Select only live filters.
       opportunity = this.selectOpportunity(task, mintQuotePoll);
       if (opportunity.length > 0) await this.performOpportunity(opportunity, mintQuotePoll);
       this.requeueOpportunity(opportunity);
@@ -328,7 +336,30 @@ export class MintPoller {
       const quoteTasks = opportunity.filter(
         (task): task is QuotePollTask => task.kind !== 'proof_state',
       );
-      const quoteIds = Array.from(new Set(quoteTasks.map((task) => task.filter)));
+      const activeQuoteIds = () => [
+        ...new Set(quoteTasks.filter((task) => this.isTaskActive(task)).map((task) => task.filter)),
+      ];
+      const method = mintQuoteMethodForKind(first.kind);
+      let tokens: ReadonlyMap<string, string | undefined> | undefined;
+      if (method && method !== 'bolt11' && this.callbacks.readMintQuoteStaleTokens) {
+        try {
+          tokens = await this.callbacks.readMintQuoteStaleTokens(
+            this.mintUrl,
+            method,
+            activeQuoteIds(),
+          );
+        } catch (error) {
+          // Keep polling, but the response cannot confirm any local issuance without a token.
+          this.logger?.warn('Failed to read mint quote accounting markers before polling', {
+            mintUrl: this.mintUrl,
+            method,
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+        }
+      }
+      // Interests may have retired while reading the tokens. Dispatch without another yield.
+      const quoteIds = activeQuoteIds();
+      if (!quoteIds.length) return;
       const result = await mintQuotePoll.poll(quoteIds);
       if (this.closed) return;
 
@@ -339,7 +370,9 @@ export class MintPoller {
         if (!this.isTaskActive(task)) continue;
         const outcome = outcomesByQuoteId.get(task.filter);
         if (outcome?.status === 'updated') {
-          this.callbacks.onObservation(task.subId, outcome.snapshot);
+          const token = tokens?.get(task.filter);
+          if (token === undefined) this.callbacks.onObservation(task.subId, outcome.snapshot);
+          else this.callbacks.onObservation(task.subId, outcome.snapshot, token);
         }
       }
       return;

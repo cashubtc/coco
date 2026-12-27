@@ -173,6 +173,7 @@ export interface MintQuoteRow {
   amountPaid: string | number;
   amountIssued: string | number;
   remoteUpdatedAt?: number | null;
+  staleAccountingToken?: string | null;
   lastObservedRemoteState?: 'UNPAID' | 'PAID' | 'ISSUED' | null;
   lastObservedRemoteStateAt?: number | null;
   reusable: number;

@@ -410,6 +410,14 @@ onchain melt prepare uses `prepare({ quote, feeIndex })`. Public operation
 prepare inputs do not accept sibling `unit`, `method`, or `methodData` fields;
 those details are derived from canonical quote storage.
 
+After a local mint or batch mint finalizes, a reusable BOLT12 or onchain quote may still
+show the counters from an earlier mint response. Use `isMintQuoteAccountingStale(quote)`
+to check for this condition. `getMintQuoteStaleAccountingToken(quote)` returns the opaque
+local marker or `undefined`. A check started after the latest finalization clears the marker
+when Coco accepts the response, even if the counters are unchanged. Imports and WebSocket
+notifications can update the counters while leaving the marker in place. BOLT11 quotes
+never carry a marker.
+
 ### MintApi
 
 - `addMint(mintUrl: string, options?: { trusted?: boolean }): Promise<{ mint: Mint; keysets: Keyset[] }>`

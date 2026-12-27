@@ -18,6 +18,11 @@ export interface MintQuoteObservationResolution {
   disposition: MintQuoteObservationDisposition;
 }
 
+export interface MintQuoteObservationOptions {
+  /** Token read from the canonical quote before starting the remote check. */
+  observedStaleToken?: string;
+}
+
 function withCanonicalCompatibilityProjection(quote: MintQuote): MintQuote {
   if (!isStatefulMintQuote(quote)) return quote;
   return {
@@ -67,6 +72,7 @@ function hasMeaningfulChange(existing: MintQuote | null, incoming: MintQuote): b
 export function resolveMintQuoteObservation(
   existing: MintQuote | null,
   incoming: MintQuote,
+  options?: MintQuoteObservationOptions,
 ): MintQuoteObservationResolution {
   if (incoming.amountIssued.greaterThan(incoming.amountPaid)) {
     return {
@@ -93,12 +99,13 @@ export function resolveMintQuoteObservation(
     };
   }
 
+  const sameAccounting =
+    incoming.amountPaid.equals(existing.amountPaid) &&
+    incoming.amountIssued.equals(existing.amountIssued);
   if (
     existing.remoteUpdatedAt !== null &&
-    incoming.remoteUpdatedAt !== null &&
     incoming.remoteUpdatedAt === existing.remoteUpdatedAt &&
-    (!incoming.amountPaid.equals(existing.amountPaid) ||
-      !incoming.amountIssued.equals(existing.amountIssued))
+    !sameAccounting
   ) {
     return {
       resolvedQuote: existing,
@@ -127,28 +134,42 @@ export function resolveMintQuoteObservation(
     };
   }
 
-  if (existing.remoteUpdatedAt === null || incoming.remoteUpdatedAt === null) {
-    const hasNewerAccounting = incoming.amountPaid
-      .add(incoming.amountIssued)
-      .greaterThan(existing.amountPaid.add(existing.amountIssued));
-    if (!hasNewerAccounting) {
-      return {
-        resolvedQuote: existing,
-        disposition: 'ignored-stale',
-      };
-    }
+  const meaningfulChange = hasMeaningfulChange(existing, incoming);
+  const unchanged = !meaningfulChange && existing.remoteUpdatedAt === incoming.remoteUpdatedAt;
+  // Two identical observations can confirm freshness even when the mint omits updated_at.
+  // Other unversioned observations still need a monotonic accounting increase.
+  if (
+    !unchanged &&
+    sameAccounting &&
+    (existing.remoteUpdatedAt === null || incoming.remoteUpdatedAt === null)
+  ) {
+    return { resolvedQuote: existing, disposition: 'ignored-stale' };
   }
 
-  const resolvedQuote = withCanonicalCompatibilityProjection(
-    existing.remoteUpdatedAt !== null && incoming.remoteUpdatedAt === null
-      ? { ...incoming, remoteUpdatedAt: existing.remoteUpdatedAt }
-      : incoming,
-  );
-  if (hasMeaningfulChange(existing, resolvedQuote)) {
-    return { resolvedQuote, disposition: 'accepted-meaningful-change' };
-  }
-  if (existing.remoteUpdatedAt === resolvedQuote.remoteUpdatedAt) {
+  // Only a check started after the latest local issuance can confirm its accounting.
+  const shouldClearStale =
+    existing.reusable &&
+    existing.staleAccountingToken !== undefined &&
+    options?.observedStaleToken === existing.staleAccountingToken;
+  if (unchanged && !shouldClearStale) {
     return { resolvedQuote: existing, disposition: 'ignored-unchanged' };
   }
-  return { resolvedQuote, disposition: 'accepted-freshness-only' };
+
+  let resolvedQuote = unchanged
+    ? { ...existing, updatedAt: Math.max(existing.updatedAt, incoming.updatedAt) }
+    : withCanonicalCompatibilityProjection(
+        existing.remoteUpdatedAt !== null && incoming.remoteUpdatedAt === null
+          ? { ...incoming, remoteUpdatedAt: existing.remoteUpdatedAt }
+          : incoming,
+      );
+  if (existing.reusable && existing.staleAccountingToken !== undefined && !shouldClearStale) {
+    resolvedQuote = { ...resolvedQuote, staleAccountingToken: existing.staleAccountingToken };
+  } else if ('staleAccountingToken' in resolvedQuote) {
+    const { staleAccountingToken, ...fresh } = resolvedQuote;
+    resolvedQuote = fresh;
+  }
+  return {
+    resolvedQuote,
+    disposition: meaningfulChange ? 'accepted-meaningful-change' : 'accepted-freshness-only',
+  };
 }

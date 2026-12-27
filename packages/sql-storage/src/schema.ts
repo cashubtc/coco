@@ -1658,6 +1658,10 @@ const MIGRATIONS: readonly Migration[] = [
     id: '047_proof_spend_info',
     sql: `ALTER TABLE coco_cashu_proofs ADD COLUMN spendInfoJson TEXT`,
   },
+  {
+    id: '048_mint_quote_stale_accounting',
+    sql: `ALTER TABLE coco_cashu_canonical_mint_quotes ADD COLUMN staleAccountingToken TEXT`,
+  },
 ];
 
 // Export for testing

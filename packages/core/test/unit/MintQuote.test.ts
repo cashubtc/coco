@@ -5,6 +5,7 @@ import {
 } from '@cashu/cashu-ts';
 import { describe, expect, it } from 'bun:test';
 
+import { getMintQuoteStaleAccountingToken, isMintQuoteAccountingStale } from '../../index.ts';
 import { MintQuoteValidationError } from '../../models/Error';
 import {
   applyBolt11MintQuoteStateFallback,
@@ -38,6 +39,8 @@ describe('MintQuote model', () => {
     expect(quote.amountPaid.equals(Amount.from(100))).toBe(true);
     expect(quote.amountIssued.equals(Amount.zero())).toBe(true);
     expect(quote.remoteUpdatedAt).toBe(null);
+    expect(quote).not.toHaveProperty('staleAccountingToken');
+    expect(isMintQuoteAccountingStale({ ...quote, staleAccountingToken: 'mint:op' })).toBe(false);
   });
 
   it('uses BOLT11 accounting instead of the deprecated state projection', () => {
@@ -169,5 +172,11 @@ describe('MintQuote model', () => {
     expect(quote.amount?.equals(Amount.from(21))).toBe(true);
     expect(quote.quoteData.amount?.equals(Amount.from(21))).toBe(true);
     expect(getMintQuoteAmount(quote)).toBeUndefined();
+    expect(quote).not.toHaveProperty('staleAccountingToken');
+    expect(isMintQuoteAccountingStale(quote)).toBe(false);
+    const stale = { ...quote, staleAccountingToken: 'mint:op' };
+    expect(getMintQuoteStaleAccountingToken(stale)).toBe('mint:op');
+    expect(isMintQuoteAccountingStale(stale)).toBe(true);
+    expect(mintQuoteToMethodSnapshot(stale)).not.toHaveProperty('staleAccountingToken');
   });
 });

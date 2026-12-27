@@ -11,6 +11,77 @@ describe('resolveMintQuoteObservation', () => {
   const mintUrl = 'https://mint.test';
   const expiry = Math.floor(Date.now() / 1000) + 3600;
 
+  describe('reusable accounting after local issuance', () => {
+    const observed = mintQuoteFromOnchainFixture(mintUrl, {
+      quote: 'deposit',
+      request: 'bc1qtest',
+      unit: 'sat',
+      expiry,
+      pubkey: '02'.padEnd(66, '1'),
+      amount_paid: Amount.from(10),
+      amount_issued: Amount.from(2),
+      updated_at: 20,
+    });
+    const existing = { ...observed, updatedAt: 100, staleAccountingToken: 'mint:op2' };
+    const matching = { observedStaleToken: 'mint:op2' };
+
+    it.each([20, null])(
+      'clears only the captured token on unchanged accounting at %j',
+      (remoteUpdatedAt) => {
+        const stale = { ...existing, remoteUpdatedAt };
+        const incoming = { ...observed, remoteUpdatedAt, updatedAt: 120 };
+        expect(resolveMintQuoteObservation(stale, incoming)).toEqual({
+          disposition: 'ignored-unchanged',
+          resolvedQuote: stale,
+        });
+        const result = resolveMintQuoteObservation(stale, incoming, matching);
+        expect(result.disposition).toBe('accepted-freshness-only');
+        expect(result.resolvedQuote).not.toHaveProperty('staleAccountingToken');
+        expect(result.resolvedQuote).toEqual({ ...incoming, createdAt: stale.createdAt });
+        expect(
+          resolveMintQuoteObservation(stale, { ...incoming, updatedAt: 80 }, matching).resolvedQuote
+            .updatedAt,
+        ).toBe(100);
+      },
+    );
+
+    it.each([
+      ['older timestamp', { remoteUpdatedAt: 19 }, 'ignored-stale'],
+      ['unversioned downgrade', { remoteUpdatedAt: null }, 'ignored-stale'],
+      ['regression', { remoteUpdatedAt: 21, amountIssued: Amount.zero() }, 'ignored-stale'],
+      ['conflicting counters', { amountIssued: Amount.from(3) }, 'ignored-conflicting-accounting'],
+      ['invalid counters', { amountIssued: Amount.from(11) }, 'ignored-invalid-background'],
+    ] as const)(
+      'keeps the marker after rejected %s even with the captured token',
+      (_, changes, disposition) => {
+        const result = resolveMintQuoteObservation(existing, { ...observed, ...changes }, matching);
+        expect(result.disposition).toBe(disposition);
+        expect(result.resolvedQuote).toBe(existing);
+        expect(result.resolvedQuote.staleAccountingToken).toBe('mint:op2');
+      },
+    );
+
+    it.each([
+      ['accepted-freshness-only', { remoteUpdatedAt: 21 }],
+      [
+        'accepted-meaningful-change',
+        { remoteUpdatedAt: 21, amountPaid: Amount.from(12), amountIssued: Amount.from(4) },
+      ],
+    ] as const)('requires the current token to clear on %s', (disposition, changes) => {
+      const incoming = { ...observed, ...changes };
+      for (const observedStaleToken of [undefined, 'mint:op1']) {
+        expect(resolveMintQuoteObservation(existing, incoming, { observedStaleToken })).toEqual({
+          disposition,
+          resolvedQuote: { ...incoming, staleAccountingToken: 'mint:op2' },
+        });
+      }
+      const result = resolveMintQuoteObservation(existing, incoming, matching);
+      expect(result.disposition).toBe(disposition);
+      expect(result.resolvedQuote).toEqual(incoming);
+      expect(result.resolvedQuote).not.toHaveProperty('staleAccountingToken');
+    });
+  });
+
   it.each([
     [undefined, ''],
     ['', undefined],

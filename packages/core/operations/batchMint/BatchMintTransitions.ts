@@ -190,6 +190,12 @@ export const applyBatchMintResult = defineTransition<
     error: undefined,
   };
   await tx.batchMintOperations.update(operation);
+  for (const member of current.members) {
+    await tx.mintQuoteClaims.markAccountingStale(
+      { mintUrl: current.mintUrl, method: current.method, quoteId: member.quoteId },
+      `batch:${current.id}`,
+    );
+  }
   return { operation, proofs: candidates, changed: true };
 });
 

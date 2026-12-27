@@ -23,6 +23,7 @@ import { describe, it, expect } from 'bun:test';
 import {
   runRepositoryTransactionContract,
   runKeypairAllocationContract,
+  runMintQuoteRepositoryContract,
   runProofRepositoryContract,
   runAuthSessionRepositoryContract,
 } from '@cashu/coco-adapter-tests';
@@ -65,6 +66,11 @@ runKeypairAllocationContract(
   { describe, it, expect },
 );
 
+runMintQuoteRepositoryContract(
+  { createRepositories: createFreshRepositories },
+  { describe, it, expect },
+);
+
 runProofRepositoryContract(
   { createRepositories: createFreshRepositories },
   { describe, it, expect },
@@ -73,6 +79,21 @@ runProofRepositoryContract(
 
 The factory is responsible for providing a fresh, isolated repositories
 instance for every test and for cleaning up via `dispose()`.
+
+### Reusable Mint Quote accounting
+
+`runMintQuoteRepositoryContract` checks the optional `MintQuote.staleAccountingToken` on
+BOLT12 and onchain quotes. Persist this opaque string in `upsertMintQuote` within the same
+transaction as the proofs and finalized operation. A later upsert replaces the marker or
+clears it when omitted. Return it from `getMintQuote`, `getMintQuoteById` and
+`getPendingMintQuotes`. Omit the property for BOLT11 quotes and for fresh rows, including
+those with a null or missing value. Supply `reopen()` in the factory to check the marker
+after a restart.
+
+SQLite migration `048_mint_quote_stale_accounting` adds a nullable `staleAccountingToken TEXT`
+column to `coco_cashu_canonical_mint_quotes`. IndexedDB version 38 adds an optional unindexed
+field. Existing rows start fresh without a backfill or a table rewrite. Custom adapters need
+equivalent storage and can keep the existing repository methods.
 
 ### Proof persistence and restarts
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TransactionFactory } from '../index.ts';
 
-/** Use a new connection to the same file at each proof or operation recovery boundary. */
+/** Use a new connection to the same file when an adapter contract checks a restart. */
 export async function createSqliteStore(
   open: (filename: string) => ReturnType<TransactionFactory>,
 ) {

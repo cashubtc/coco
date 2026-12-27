@@ -154,6 +154,7 @@ export class RepositoryCoreTransactionRunner implements CoreTransactionRunner {
       mintQuoteClaims: new RepositoryScopedMintQuoteClaims(
         repositories.mintOperationRepository,
         repositories.batchMint.operationRepository,
+        repositories.mintQuoteRepository,
       ),
       receiveOperations: repositories.receiveOperationRepository,
       paymentRequestReceiveOperations: repositories.paymentRequestReceiveOperationRepository,

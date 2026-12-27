@@ -5,6 +5,7 @@ import {
   deriveBolt11MintQuoteState,
   getMintQuoteAmount,
   getMintQuoteRemoteState,
+  getMintQuoteStaleAccountingToken,
   isMintQuotePending,
   isStatefulMintQuote,
   normalizeMintUrl,
@@ -51,6 +52,9 @@ function rowToMintQuote(row: MintQuoteRow): MintQuote {
       amountPaid: deserializeAmount(row.amountPaid),
       amountIssued: deserializeAmount(row.amountIssued),
       remoteUpdatedAt: row.remoteUpdatedAt ?? null,
+      ...(row.reusable && row.staleAccountingToken
+        ? { staleAccountingToken: row.staleAccountingToken }
+        : {}),
       quoteData: {
         pubkey,
         ...(amount !== undefined ? { amount } : {}),
@@ -167,6 +171,7 @@ export class IdbMintQuoteRepository implements MintQuoteRepository {
       amountPaid: serializeAmount(quote.amountPaid),
       amountIssued: serializeAmount(quote.amountIssued),
       remoteUpdatedAt: quote.remoteUpdatedAt,
+      staleAccountingToken: getMintQuoteStaleAccountingToken(quote) ?? null,
       reusable: quote.reusable ? 1 : 0,
       createdAt: quote.createdAt,
       updatedAt: quote.updatedAt || now,

@@ -3,7 +3,7 @@ import type { Logger } from '../logging/Logger.ts';
 import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 import { generateSubId, normalizeMintUrl } from '../utils.ts';
 import type { MintAdapter } from './MintAdapter.ts';
-import { MintPoller } from './MintPoller.ts';
+import { MintPoller, type ReadMintQuoteStaleTokens } from './MintPoller.ts';
 import { MintQuoteBatchPoller, type MintQuoteBatchCapabilities } from './MintQuoteBatchPoller.ts';
 import { normalizeMintQuoteNotification } from './MintQuoteNotification.ts';
 import { MintWsClient, type WebSocketFactory } from './MintWsClient.ts';
@@ -15,6 +15,14 @@ import {
 } from './SubscriptionProtocol.ts';
 
 export type { UnsubscribeHandler };
+
+// Keep local poll context off the frozen snapshots shared with public subscribers.
+const pollObservedMintQuoteStaleTokens = new WeakMap<object, string>();
+
+/** @internal WebSocket notifications have no request-time accounting marker. */
+export function getPollObservedMintQuoteStaleToken(payload: object): string | undefined {
+  return pollObservedMintQuoteStaleTokens.get(payload);
+}
 
 export type SubscriptionCallback<TPayload = unknown> = (
   payload: TPayload extends MintMethodQuoteSnapshot ? Readonly<TPayload> : TPayload,
@@ -46,6 +54,7 @@ export interface SubscriptionManagerDeps {
   mintAdapter: MintAdapter;
   wsFactory?: WebSocketFactory;
   mintQuoteBatchCapabilities?: MintQuoteBatchCapabilities;
+  readMintQuoteStaleTokens?: ReadMintQuoteStaleTokens;
   logger?: Logger;
   options?: SubscriptionManagerOptions;
 }
@@ -99,6 +108,7 @@ class MintSubscriptionChannel {
       mintAdapter: MintAdapter;
       wsFactory?: WebSocketFactory;
       mintQuoteBatchPoller: MintQuoteBatchPoller;
+      readMintQuoteStaleTokens?: ReadMintQuoteStaleTokens;
       options: Required<SubscriptionManagerOptions>;
       logger?: Logger;
       onEmptyIdle: () => void;
@@ -108,8 +118,9 @@ class MintSubscriptionChannel {
       mintUrl,
       deps.mintAdapter,
       {
-        onObservation: (subId, payload) => {
-          this.handleObservation(subId, payload, 'poll');
+        readMintQuoteStaleTokens: deps.readMintQuoteStaleTokens,
+        onObservation: (subId, payload, observedStaleToken) => {
+          this.handleObservation(subId, payload, 'poll', observedStaleToken);
         },
         onIdle: () => {
           if (this.subscriptions.size === 0) deps.onEmptyIdle();
@@ -198,7 +209,12 @@ class MintSubscriptionChannel {
     }
   }
 
-  private handleObservation(subId: string, payload: unknown, source: 'ws' | 'poll'): void {
+  private handleObservation(
+    subId: string,
+    payload: unknown,
+    source: 'ws' | 'poll',
+    observedStaleToken?: string,
+  ): void {
     const active = this.subscriptions.get(subId);
     if (!active) return;
 
@@ -212,6 +228,9 @@ class MintSubscriptionChannel {
       if (!quote || quote.method !== mintMethod || !active.filters.has(quote.quote)) return;
       // Callbacks share this snapshot, including watchers that finish validation asynchronously.
       deliveredPayload = Object.freeze(quote);
+      if (source === 'poll' && observedStaleToken !== undefined) {
+        pollObservedMintQuoteStaleTokens.set(quote, observedStaleToken);
+      }
     } else if (payload && typeof payload === 'object') {
       const key =
         active.kind === 'proof_state'
@@ -246,6 +265,7 @@ export class SubscriptionManager {
   private readonly mintAdapter: MintAdapter;
   private readonly wsFactory?: WebSocketFactory;
   private readonly mintQuoteBatchPoller: MintQuoteBatchPoller;
+  private readonly readMintQuoteStaleTokens?: ReadMintQuoteStaleTokens;
   private readonly logger?: Logger;
   private readonly options: Required<SubscriptionManagerOptions>;
   private repair?: Promise<void>;
@@ -255,6 +275,7 @@ export class SubscriptionManager {
   constructor(deps: SubscriptionManagerDeps) {
     this.mintAdapter = deps.mintAdapter;
     this.wsFactory = deps.wsFactory;
+    this.readMintQuoteStaleTokens = deps.readMintQuoteStaleTokens;
     this.mintQuoteBatchPoller = new MintQuoteBatchPoller(
       deps.mintAdapter,
       deps.mintQuoteBatchCapabilities,
@@ -469,6 +490,7 @@ export class SubscriptionManager {
       mintAdapter: this.mintAdapter,
       wsFactory: this.wsFactory,
       mintQuoteBatchPoller: this.mintQuoteBatchPoller,
+      readMintQuoteStaleTokens: this.readMintQuoteStaleTokens,
       options: this.options,
       logger: this.logger,
       onEmptyIdle: () => {

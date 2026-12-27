@@ -3,6 +3,7 @@ import {
   deriveBolt11MintQuoteState,
   getMintQuoteAmount,
   getMintQuoteRemoteState,
+  getMintQuoteStaleAccountingToken,
   isMintQuotePending,
   isStatefulMintQuote,
   normalizeMintUrl,
@@ -30,6 +31,7 @@ type MintQuoteRow = {
   amountPaid: string | number;
   amountIssued: string | number;
   remoteUpdatedAt: number | null;
+  staleAccountingToken: string | null;
   reusable: number;
   createdAt: number;
   updatedAt: number;
@@ -69,6 +71,9 @@ function rowToMintQuote(row: MintQuoteRow): MintQuote {
       amountPaid: deserializeAmount(row.amountPaid),
       amountIssued: deserializeAmount(row.amountIssued),
       remoteUpdatedAt: row.remoteUpdatedAt,
+      ...(row.reusable && row.staleAccountingToken
+        ? { staleAccountingToken: row.staleAccountingToken }
+        : {}),
       quoteData: {
         pubkey,
         ...(amount !== undefined ? { amount } : {}),
@@ -132,7 +137,7 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
     const normalizedMintUrl = normalizeMintUrl(identity.mintUrl);
     const rows = await this.db.all<MintQuoteRow>(
       `SELECT mintUrl, method, quoteId, state, request, amount, unit, expiry, pubkey,
-              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, reusable,
+              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, staleAccountingToken, reusable,
               createdAt, updatedAt
        FROM coco_cashu_canonical_mint_quotes
        WHERE mintUrl = ? AND quoteId = ?`,
@@ -152,7 +157,7 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
   async getMintQuote(mintUrl: string, method: string, quoteId: string): Promise<MintQuote | null> {
     const row = await this.db.get<MintQuoteRow>(
       `SELECT mintUrl, method, quoteId, state, request, amount, unit, expiry, pubkey,
-              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, reusable,
+              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, staleAccountingToken, reusable,
               createdAt, updatedAt
        FROM coco_cashu_canonical_mint_quotes
        WHERE mintUrl = ? AND method = ? AND quoteId = ? LIMIT 1`,
@@ -182,8 +187,8 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
     await this.db.run(
       `INSERT INTO coco_cashu_canonical_mint_quotes
          (mintUrl, method, quoteId, state, request, amount, unit, expiry, pubkey, quoteDataJson,
-          amountPaid, amountIssued, remoteUpdatedAt, reusable, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          amountPaid, amountIssued, remoteUpdatedAt, staleAccountingToken, reusable, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(mintUrl, method, quoteId) DO UPDATE SET
          state=excluded.state,
          request=excluded.request,
@@ -195,6 +200,7 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
          amountPaid=excluded.amountPaid,
          amountIssued=excluded.amountIssued,
          remoteUpdatedAt=excluded.remoteUpdatedAt,
+         staleAccountingToken=excluded.staleAccountingToken,
          reusable=excluded.reusable,
          updatedAt=excluded.updatedAt`,
       [
@@ -211,6 +217,7 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
         serializeAmount(quote.amountPaid),
         serializeAmount(quote.amountIssued),
         quote.remoteUpdatedAt,
+        getMintQuoteStaleAccountingToken(quote) ?? null,
         quote.reusable ? 1 : 0,
         quote.createdAt,
         quote.updatedAt || now,
@@ -263,7 +270,7 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
   async getPendingMintQuotes(method?: string): Promise<MintQuote[]> {
     const rows = await this.db.all<MintQuoteRow>(
       `SELECT mintUrl, method, quoteId, state, request, amount, unit, expiry, pubkey,
-              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, reusable,
+              quoteDataJson, amountPaid, amountIssued, remoteUpdatedAt, staleAccountingToken, reusable,
               createdAt, updatedAt
        FROM coco_cashu_canonical_mint_quotes
        ${method ? 'WHERE method = ?' : ''}`,

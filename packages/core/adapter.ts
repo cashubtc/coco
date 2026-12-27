@@ -45,6 +45,8 @@ export {
   deriveBolt11MintQuoteState,
   getMintQuoteAmount,
   getMintQuoteRemoteState,
+  getMintQuoteStaleAccountingToken,
+  isMintQuoteAccountingStale,
   isMintQuotePending,
   isStatefulMintQuote,
   operationHistoryId,

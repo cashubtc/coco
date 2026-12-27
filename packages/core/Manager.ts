@@ -5,6 +5,7 @@ import { CashuSendRemote } from './infra/handlers/send/CashuSendRemote.ts';
 import type {
   Repositories,
   LegacyMintQuoteRepository,
+  MintQuoteRepository,
   MintOperationRepository,
   SendOperationRepository,
   MeltOperationRepository,
@@ -88,6 +89,7 @@ import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
 import {
   getMintQuoteAmount,
+  getMintQuoteStaleAccountingToken,
   isStatefulMintQuote,
   mintQuoteToMethodSnapshot,
 } from './models/MintQuote.ts';
@@ -403,7 +405,11 @@ export class Manager {
     this.proofRepository = repositories.proofRepository;
     this.balanceQueries = core.balanceQueries;
     this.transactionRunner = core.transactionRunner;
-    this.subscriptions = this.createSubscriptionManager(webSocketFactory, subscriptions);
+    this.subscriptions = this.createSubscriptionManager(
+      repositories.mintQuoteRepository,
+      webSocketFactory,
+      subscriptions,
+    );
     if (!watchers?.mintOperationWatcher?.disabled) {
       this.mintOperationWatcher = new MintOperationWatcherService(
         this.subscriptions,
@@ -783,6 +789,7 @@ export class Manager {
   }
 
   private createSubscriptionManager(
+    mintQuotes: Pick<MintQuoteRepository, 'getMintQuote'>,
     webSocketFactory?: WebSocketFactory,
     subscriptionOptions?: CocoConfig['subscriptions'],
   ): SubscriptionManager {
@@ -798,6 +805,16 @@ export class Manager {
       mintAdapter: this.mintAdapter,
       wsFactory: webSocketFactory ?? defaultFactory,
       mintQuoteBatchCapabilities: this.mintService,
+      readMintQuoteStaleTokens: async (mintUrl, method, quoteIds) => {
+        const tokens = new Map<string, string | undefined>();
+        await Promise.all(
+          quoteIds.map(async (quoteId) => {
+            const quote = await mintQuotes.getMintQuote(mintUrl, method, quoteId);
+            if (quote) tokens.set(quoteId, getMintQuoteStaleAccountingToken(quote));
+          }),
+        );
+        return tokens;
+      },
       logger: wsLogger,
       options: {
         slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,

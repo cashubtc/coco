@@ -3,6 +3,7 @@ import { describe, expect, it } from 'bun:test';
 
 import type { MintQuote } from '../../models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '../../models/MintQuoteClaimability.ts';
+import { assessMintQuoteClaim } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 
 const mintUrl = 'https://mint.test';
 const futureExpiry = Math.floor(Date.now() / 1000) + 3600;
@@ -50,6 +51,34 @@ function makeBalanceQuote(
     updatedAt: 1,
   } as MintQuote<'bolt12' | 'onchain'>;
 }
+
+describe('assessMintQuoteClaim', () => {
+  it.each(['bolt12', 'onchain'] as const)(
+    'waits for fresh %s accounting only when the caller requires it',
+    (method) => {
+      const fresh = {
+        ...makeBalanceQuote(method),
+        amountPaid: Amount.from(20),
+        amountIssued: Amount.from(5),
+      };
+      const stale = { ...fresh, staleAccountingToken: 'mint:op' };
+      const facts = { finalizedAmount: Amount.from(8), reservedAmount: Amount.from(2) };
+      const requested = Amount.from(10);
+      const strict = { requireFreshAccounting: true };
+
+      expect(assessMintQuoteClaim(stale, facts, requested, strict)).toEqual({
+        status: 'waiting',
+        remoteAvailable: Amount.from(15),
+      });
+      expect(assessMintQuoteClaim(stale, facts, Amount.zero(), strict).status).toBe('invalid');
+      expect(assessMintQuoteClaim(fresh, facts, requested, strict).status).toBe('claimable');
+      expect(assessMintQuoteClaim(stale, facts, requested).status).toBe('claimable');
+      expect(
+        assessMintQuoteClaim(stale, facts, requested, { requireFreshAccounting: false }).status,
+      ).toBe('claimable');
+    },
+  );
+});
 
 describe('assessMintQuoteClaimability', () => {
   it.each([

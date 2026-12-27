@@ -38,6 +38,8 @@ interface MintQuoteBase<M extends MintMethod> {
   amountPaid: Amount;
   /** Mint-reported cumulative amount issued from this quote. */
   amountIssued: Amount;
+  /** Local issuance awaiting a subsequent Quote Observation. Absent for fresh and BOLT11 quotes. */
+  staleAccountingToken?: string;
   /**
    * Mint-reported Remote Quote Update Time in protocol seconds, or `null` when unavailable.
    * This is distinct from Coco's local `updatedAt` timestamp in milliseconds.
@@ -79,6 +81,16 @@ export type MintQuote<M extends MintMethod = MintMethod> = M extends 'bolt11'
 
 export function isStatefulMintQuote(quote: MintQuote): quote is MintQuote<'bolt11'> {
   return quote.method === 'bolt11';
+}
+
+/** Returns the opaque local marker to capture before requesting reusable Mint Quote Accounting. */
+export function getMintQuoteStaleAccountingToken(quote: MintQuote): string | undefined {
+  return quote.reusable && quote.staleAccountingToken ? quote.staleAccountingToken : undefined;
+}
+
+/** Whether local issuance still needs a subsequent observation of the mint's accounting. */
+export function isMintQuoteAccountingStale(quote: MintQuote): boolean {
+  return getMintQuoteStaleAccountingToken(quote) !== undefined;
 }
 
 /** Derives the deprecated BOLT11 state projection from canonical quote accounting. */
