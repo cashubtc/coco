@@ -149,6 +149,8 @@ export interface FetchRemoteMintQuoteContext<
 
 export interface ExecuteContext<M extends MintMethod = MintMethod> {
   operation: ExecutingMintOperation<M>;
+  /** Canonical observation already committed by the owning coordinator; avoids a second poll. */
+  observedQuote?: MintQuote<M>;
   wallet: Wallet;
   mintAdapter: MintAdapter;
   logger?: Logger;
@@ -157,8 +159,6 @@ export interface ExecuteContext<M extends MintMethod = MintMethod> {
 export interface RecoverExecutingContext<
   M extends MintMethod = MintMethod,
 > extends ExecuteContext<M> {
-  /** Canonical observation already committed by the owning coordinator; avoids a second poll. */
-  observedQuote?: MintQuote<M>;
   restoreOutputs(): Promise<Proof[]>;
   /** The coordinator persists observations before recovery advances the operation. */
   recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<MintQuote | void>;
@@ -182,8 +182,6 @@ export type MintExecutionResult =
     }
   | {
       status: 'ALREADY_ISSUED';
-      /** A reusable quote check found that the authorized position has already been consumed. */
-      quoteSnapshot?: MintMethodQuoteSnapshot<'bolt12' | 'onchain'>;
     }
   | {
       status: 'FAILED';

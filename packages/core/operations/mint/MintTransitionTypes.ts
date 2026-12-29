@@ -1,4 +1,5 @@
 import type { Amount, MintKeys, Proof } from '@cashu/cashu-ts';
+import type { MintQuote } from '@core/models/MintQuote.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { MintMethod } from '@core/operations/mint/MintMethodHandler.ts';
@@ -24,6 +25,8 @@ export interface PrepareMintInput {
 }
 
 export interface BeginMintExecutionInput {
+  /** Local issuance before the v3 quote check, revalidated when reserving. */
+  finalizedBeforeCheck?: Amount;
   operationId: string;
   now: number;
 }
@@ -48,6 +51,8 @@ export interface PrepareMintResult {
   changed: boolean;
 }
 export interface BeginMintExecutionResult {
+  /** Reuse the canonical quote that supplied this draw's signing position. */
+  submissionQuote?: MintQuote<'bolt12' | 'onchain'>;
   operation: MintOperation;
   changed: boolean;
   /** Only a standalone operation may release the quote on confirmed retirement. */

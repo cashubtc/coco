@@ -4,6 +4,7 @@ import {
   MintQuoteKeyError,
   MintQuoteValidationError,
 } from '@core/models/Error.ts';
+import { mintQuoteToMethodSnapshot } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
 import {
   mintQuoteObservationFromBolt12Response,
@@ -27,15 +28,25 @@ import {
 type ReusableMethod = 'bolt12' | 'onchain';
 type QuoteKeys = Pick<KeyRingService, 'getMintQuoteKeyPair'>;
 
-async function checkQuote({ operation, mintAdapter }: ExecuteContext<ReusableMethod>) {
+async function checkQuote({
+  operation,
+  mintAdapter,
+  observedQuote,
+}: ExecuteContext<ReusableMethod>) {
   const { mintUrl, method, quoteId } = operation;
   let checked;
   if (method === 'bolt12') {
-    const snapshot = await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
+    const snapshot =
+      observedQuote?.method === 'bolt12'
+        ? mintQuoteToMethodSnapshot<'bolt12'>(observedQuote)
+        : await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
     const observation = mintQuoteObservationFromBolt12Response(mintUrl, snapshot);
     checked = { method, snapshot, observation } as const;
   } else {
-    const snapshot = await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
+    const snapshot =
+      observedQuote?.method === 'onchain'
+        ? mintQuoteToMethodSnapshot<'onchain'>(observedQuote)
+        : await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
     const observation = mintQuoteObservationFromOnchainResponse(mintUrl, snapshot);
     checked = { method, snapshot, observation } as const;
   }
@@ -99,14 +110,6 @@ export async function executeReusableMint(
     throw new MintQuoteValidationError(
       `${method} mint quote ${operation.quoteId} is not claimable: invalid`,
     );
-  }
-  // Only v3 signs the issuance position. Legacy siblings can share a starting balance.
-  if (
-    operation.startingAmountIssued !== undefined &&
-    hasV3MintOutputs(operation.outputData) &&
-    checked.snapshot.amount_issued.greaterThan(operation.startingAmountIssued)
-  ) {
-    return { status: 'ALREADY_ISSUED', quoteSnapshot: checked.snapshot };
   }
   try {
     return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey) };

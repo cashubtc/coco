@@ -28,7 +28,6 @@ import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import {
   claimabilityFacts,
-  hasUnobservedIssuance,
   hasV3Reservation,
   holdsAtomicQuote,
 } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
@@ -184,7 +183,12 @@ export const reserveMintQuoteForExecution = defineTransition<
     operation.quoteId,
   );
   if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
-  const status = await getMintQuoteReservationStatus(tx, operation, quote);
+  const status = await getMintQuoteReservationStatus(
+    tx,
+    operation,
+    quote,
+    input.finalizedBeforeCheck,
+  );
   if (status === 'waiting') return { operation, changed: false };
   assertMintOutputPlan(operation);
   // Complete accounting is positive evidence of issuance, even with a still-active local keyset.
@@ -208,13 +212,19 @@ export const reserveMintQuoteForExecution = defineTransition<
     error: undefined,
   };
   await tx.mintOperations.update(executing);
-  return { operation: executing, changed: true, restoreOnly: status === 'complete' };
+  return {
+    operation: executing,
+    changed: true,
+    restoreOnly: status === 'complete',
+    submissionQuote: quote.reusable && hasV3MintOutputs(operation.outputData) ? quote : undefined,
+  };
 });
 
 async function getMintQuoteReservationStatus(
   tx: CoreTransaction,
   operation: PendingMintOperation,
   quote: MintQuote,
+  finalizedBeforeCheck: Amount | undefined,
 ): Promise<'waiting' | 'claimable' | 'complete'> {
   const facts = await tx.mintQuoteClaims.getFacts(operation, {
     excludeOperationId: operation.id,
@@ -223,14 +233,14 @@ async function getMintQuoteReservationStatus(
   if (assessment.status === 'invalid')
     throw new Error(`Mint quote ${operation.quoteId} has invalid claimability accounting`);
   if (holdsAtomicQuote(quote, facts) || assessment.status === 'waiting') return 'waiting';
-  // Only legacy draws can share a reusable balance. A v3 signature commits to one
-  // position, and only a Quote Observation can advance that position (ADR-0004).
-  if (
-    quote.reusable &&
-    (hasV3MintOutputs(operation.outputData) || hasV3Reservation(facts)) &&
-    (!facts.reservedAmount.isZero() || hasUnobservedIssuance(quote, facts))
-  )
-    return 'waiting';
+  if (quote.reusable) {
+    // A sibling may have settled while the GET was in flight. Its reservation is gone,
+    // but that observation may predate the issuance. Leave the draw pending for a new check.
+    if (hasV3MintOutputs(operation.outputData)) {
+      if (!facts.reservedAmount.isZero() || !finalizedBeforeCheck?.equals(facts.finalizedAmount))
+        return 'waiting';
+    } else if (hasV3Reservation(facts)) return 'waiting';
+  }
   return assessment.status;
 }
 

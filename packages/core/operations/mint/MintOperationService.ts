@@ -56,6 +56,7 @@ import {
 import type { PrepareMintResult } from './MintTransitionTypes.ts';
 import {
   assertUniformMintOutputKeysets,
+  hasV3MintOutputs,
   mintOutputPolicy,
   selectActiveOutputKeyset,
 } from '../../proofs/KeysetSelection.ts';
@@ -290,9 +291,27 @@ export class MintOperationService {
       }
 
       await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
+      let finalizedBeforeCheck: Amount | undefined;
+      const v3Draw = operation.method !== 'bolt11' && hasV3MintOutputs(operation.outputData);
+      if (v3Draw) {
+        const facts = await this.readClaimFacts(operation);
+        if (!facts.reservedAmount.isZero()) return operation;
+        finalizedBeforeCheck = facts.finalizedAmount;
+        const { observation, canonicalQuote } = await this.checkPendingQuote(operation);
+        if (observation.validationFailure)
+          return await this.failPendingOperation(operation, observation.validationFailure);
+        const snapshot = observation.quoteSnapshot;
+        // A conflicting or invalid observation cannot authorize a draw from an older position.
+        if (
+          !canonicalQuote ||
+          snapshot.amount_issued.greaterThan(snapshot.amount_paid) ||
+          snapshot.amount_issued.greaterThan(canonicalQuote.amountIssued)
+        )
+          return operation;
+      }
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
-        tx.perform(beginMintExecution, { operationId, now }),
+        tx.perform(beginMintExecution, { operationId, now, finalizedBeforeCheck }),
       );
       if (authorization.operation.state === 'failed') {
         if (authorization.changed) {
@@ -318,8 +337,7 @@ export class MintOperationService {
       if (authorization.restoreOnly) {
         result = { status: 'ALREADY_ISSUED' };
       } else {
-        // Only a definitive keyset rejection of the initial mint request proves non-issuance
-        // (ADR-0018); errors during post-issuance Restore must keep the operation recoverable.
+        // Only the initial submission can establish non-issuance from a rejection (ADR-0018).
         const handler = this.dependencies.handlerProvider.get(executing.method);
         const wallet = await this.dependencies.walletService.getWallet(
           executing.mintUrl,
@@ -329,10 +347,18 @@ export class MintOperationService {
           result = await handler.execute({
             mintAdapter: this.dependencies.mintAdapter,
             logger: this.dependencies.logger,
-            operation: executing as any,
+            operation: executing,
+            observedQuote: authorization.submissionQuote,
             wallet,
           });
         } catch (e) {
+          // NUT-04 atomically checks the v3 signing position and issues. A rejected
+          // replay, in contrast, could follow a successful request whose response was lost.
+          if (v3Draw && e instanceof MintOperationError && e.code === 20008)
+            return await this.failOperation(executing, e.message, {
+              code: '20008',
+              retryable: false,
+            });
           if (e instanceof MintOperationError && isDefinitiveKeysetRejection(String(e.code))) {
             return await this.failOperation(executing, e.message, {
               code: String(e.code),
@@ -343,15 +369,6 @@ export class MintOperationService {
         }
       }
 
-      if (result.status === 'ALREADY_ISSUED' && result.quoteSnapshot) {
-        // Commit the advanced position before Restore. A later stale check must not
-        // make this request eligible for a retry.
-        await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
-          executing.mintUrl,
-          executing.method,
-          result.quoteSnapshot,
-        );
-      }
       try {
         switch (result.status) {
           case 'ISSUED':
@@ -724,6 +741,9 @@ export class MintOperationService {
       for (const operation of selected) {
         const executed = await this.executeReadyOperation(operation.id);
         claimed.push(executed);
+        // A signature rejection invalidates this claim decision, including its remainder.
+        if (executed.state === 'failed' && executed.terminalFailure?.code === '20008')
+          return claimed;
         // Only a definitive initial keyset failure permits immediate replacement.
         if (!canReplaceMint(executed)) {
           committedAmount = committedAmount.add(operation.amount);
@@ -985,20 +1005,11 @@ export class MintOperationService {
     );
   }
 
-  async observePendingOperation(operationId: string): Promise<PendingMintCheckResult> {
-    await this.assertCanResolve(operationId);
-    const op = await this.getOperation(operationId);
-    if (!op || op.state !== 'pending') {
-      throw new Error(
-        `Cannot check operation ${operationId}: expected state 'pending' but found '${
-          op?.state ?? 'not found'
-        }'`,
-      );
-    }
+  private async checkPendingQuote(op: PendingMintOperation) {
     const handler = this.dependencies.handlerProvider.get(op.method);
 
     const observation = await handler.checkPending({
-      operation: op as PendingMintOperation,
+      operation: op,
       mintAdapter: this.dependencies.mintAdapter,
       logger: this.dependencies.logger,
     });
@@ -1011,6 +1022,21 @@ export class MintOperationService {
         observation.quoteSnapshot,
       );
     }
+
+    return { observation, canonicalQuote };
+  }
+
+  async observePendingOperation(operationId: string): Promise<PendingMintCheckResult> {
+    await this.assertCanResolve(operationId);
+    const op = await this.getOperation(operationId);
+    if (!op || op.state !== 'pending') {
+      throw new Error(
+        `Cannot check operation ${operationId}: expected state 'pending' but found '${
+          op?.state ?? 'not found'
+        }'`,
+      );
+    }
+    const { observation, canonicalQuote } = await this.checkPendingQuote(op);
 
     let result: PendingMintCheckResult;
     if (observation.validationFailure) {

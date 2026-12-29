@@ -131,7 +131,13 @@ async function createV3Context(adapter: 'memory' | 'sqlite') {
     storedQuote: (method: Method, id = quoteId) =>
       services.quoteLifecycle.getMintQuote(mintUrl, method, id),
     reserve: (operationId: string) =>
-      services.runner.run((tx) => tx.perform(beginMintExecution, { operationId, now: 2000 })),
+      services.runner.run((tx) =>
+        tx.perform(beginMintExecution, {
+          operationId,
+          now: 2000,
+          finalizedBeforeCheck: Amount.zero(),
+        }),
+      ),
     requests: (method: Method) =>
       h.mint.requests
         .filter(({ path }) => path === `/v1/mint/${method}`)
@@ -166,6 +172,7 @@ describe.each(['memory', 'sqlite'] as const)(
         ctx.services.runner.run(async (tx) => {
           const { operation } = await tx.perform(beginMintExecution, {
             operationId: pending.id,
+            finalizedBeforeCheck: Amount.zero(),
             now: 2000,
           });
           if (operation.state !== 'executing' || !operation.startingAmountIssued?.equals(3))
@@ -186,7 +193,11 @@ describe.each(['memory', 'sqlite'] as const)(
       const results = await Promise.all(
         [first, second].map(({ id }) =>
           new RepositoryCoreTransactionRunner(ctx.h.repo).run((tx) =>
-            tx.perform(beginMintExecution, { operationId: id, now: 2000 }),
+            tx.perform(beginMintExecution, {
+              operationId: id,
+              now: 2000,
+              finalizedBeforeCheck: Amount.zero(),
+            }),
           ),
         ),
       );
@@ -194,6 +205,46 @@ describe.each(['memory', 'sqlite'] as const)(
       expect(results.find((r) => !r.changed)?.operation.state).toBe('pending');
       const winner = results.find((r) => r.changed)!.operation;
       expect(winner.state === 'executing' && winner.startingAmountIssued?.equals(3)).toBe(true);
+    });
+
+    it('uses the post-batch position even when earlier remote issuance exceeds local issuance', async () => {
+      const method = 'onchain';
+      const quote = await ctx.addQuote(method, 20, 10);
+      await ctx.addQuote(method, 4, 0, 'other');
+      const batch = await ctx.h.coco.ops.mint.batch.execute({
+        mintUrl,
+        method,
+        members: [{ quoteId, amount: 4 }, { quoteId: 'other' }],
+      });
+      expect(batch.state).toBe('finalized');
+      expect(quote.amountIssued).toBe(14);
+      expect((await ctx.storedQuote(method))?.amountIssued.equals(10)).toBe(true);
+
+      const pending = await ctx.prepare(method);
+      const start = ctx.h.mint.requests.length;
+      const result = await ctx.services.mint.execute(pending.id);
+      expect(result.state === 'finalized' && result.startingAmountIssued?.equals(14)).toBe(true);
+      expect((await ctx.storedQuote(method))?.amountIssued.equals(14)).toBe(true);
+      expect(ctx.h.mint.requests.slice(start).map((r) => r.path)).toEqual([
+        `/v1/mint/quote/${method}/${quoteId}`,
+        `/v1/mint/${method}`,
+      ]);
+    });
+
+    it('leaves the v3 draw pending when a sibling settles during its quote check', async () => {
+      const method = 'onchain';
+      await ctx.addQuote(method, 20, 10);
+      const sibling = await ctx.prepareLegacy(method);
+      const pending = await ctx.prepare(method);
+      ctx.h.mint.quoteCheckResponse = async (snapshot) => {
+        ctx.h.mint.quoteCheckResponse = undefined;
+        await ctx.h.coco.ops.mint.execute(sibling.id);
+        return snapshot;
+      };
+      expect((await ctx.services.mint.execute(pending.id)).state).toBe('pending');
+      expect(ctx.requests(method)).toHaveLength(1);
+      const result = await ctx.services.mint.execute(pending.id);
+      expect(result.state === 'finalized' && result.startingAmountIssued?.equals(14)).toBe(true);
     });
 
     describe.each(['bolt12', 'onchain'] as const)('%s', (method) => {
@@ -213,6 +264,9 @@ describe.each(['memory', 'sqlite'] as const)(
         expect((await ctx.storedQuote(method))?.amountIssued.toString()).toBe('7');
 
         quote.amountPaid += 4;
+        await ctx.services.mint.recoverPendingOperations();
+        // Even a later check matching the original position cannot undo the observation of 7.
+        ctx.h.mint.quoteCheckResponse = (r) => ({ ...r, amount_issued: 3 });
         await ctx.services.mint.recoverPendingOperations();
         expect(ctx.requests(method)).toHaveLength(1);
         const executing = await ctx.services.mint.getOperation(pending.id);
@@ -436,29 +490,6 @@ describe('Individual v3 Mint protocol & policy rules', () => {
   describe('reusable reservation & recovery guards', () => {
     const method = 'onchain';
 
-    it.each([0, 5])(
-      'waits for a Quote Observation after local v3 finalization at issued=%d',
-      async (issued) => {
-        await ctx.addQuote(method, 16, issued);
-        const [first, second] = [await ctx.prepare(method), await ctx.prepare(method)];
-        expect((await ctx.services.mint.execute(first.id)).state).toBe('finalized');
-        const start = ctx.h.mint.requests.length;
-        await ctx.services.mint.claimMintQuote(mintUrl, method, quoteId, {
-          autoClaimRemaining: false,
-        });
-        expect(ctx.h.mint.requests.slice(start)).toEqual([]);
-        expect(await ctx.reserve(second.id)).toMatchObject({
-          changed: false,
-          operation: { state: 'pending' },
-        });
-        await ctx.services.quoteLifecycle.refreshMintQuote(mintUrl, method, quoteId);
-        const result = await ctx.services.mint.execute(second.id);
-        expect(
-          result.state === 'finalized' && result.startingAmountIssued?.equals(issued + 4),
-        ).toBe(true);
-      },
-    );
-
     it.each(['v3', 'legacy', 'batch'] as const)(
       'waits when an executing %s sibling holds the position',
       async (sibling) => {
@@ -528,19 +559,60 @@ describe('Individual v3 Mint protocol & policy rules', () => {
       },
     );
 
-    it('never submits if first check moved past starting position or later check regresses', async () => {
-      const quote = await ctx.addQuote(method, 12, 3);
+    it('does not reserve from cached accounting after a contradictory quote check', async () => {
+      await ctx.addQuote(method, 12, 3);
       const pending = await ctx.prepare(method);
-      quote.amountIssued = 7;
-      let checks = 0;
-      ctx.h.mint.quoteCheckResponse = (r) =>
-        ++checks === 1 ? r : { ...r, amount_issued: checks === 2 ? 2 : 3 };
-      await expect(ctx.services.mint.execute(pending.id)).rejects.toThrow();
-      await ctx.services.mint.recoverPendingOperations();
-      await ctx.services.mint.recoverPendingOperations();
+      ctx.h.mint.quoteCheckResponse = (r) => ({ ...r, amount_paid: 2, amount_issued: 3 });
+      expect((await ctx.services.mint.execute(pending.id)).state).toBe('pending');
       expect(ctx.requests(method)).toHaveLength(0);
-      expect((await ctx.services.mint.getOperation(pending.id))?.state).toBe('executing');
-      expect((await ctx.storedQuote(method))?.amountIssued.toString()).toBe('7');
+    });
+
+    it('keeps the operation unreserved if the preflight quote check fails', async () => {
+      await ctx.addQuote(method, 12, 3);
+      const pending = await ctx.prepare(method);
+      ctx.h.mint.quoteCheckBehavior = 'unavailable';
+      await expect(ctx.services.mint.execute(pending.id)).rejects.toThrow();
+      expect(await ctx.services.mint.getOperation(pending.id)).toEqual(pending);
+      expect(ctx.requests(method)).toHaveLength(0);
+    });
+
+    it.each(['bolt12', 'onchain'] as const)(
+      'releases an initial %s 20008 without replay and permits a new draw',
+      async (m) => {
+        const quote = await ctx.addQuote(m, 12, 3);
+        const pending = await ctx.prepare(m);
+        // Another client draws after the GET. The mint verifies our signature against 7.
+        ctx.h.mint.quoteCheckResponse = (snapshot) => {
+          quote.amountIssued = 7;
+          return snapshot;
+        };
+        const start = ctx.h.mint.requests.length;
+        const failed = await ctx.services.mint.execute(pending.id);
+        expect(failed).toMatchObject({
+          state: 'failed',
+          terminalFailure: { code: '20008', retryable: false },
+        });
+        expect(await ctx.services.mint.execute(pending.id)).toEqual(failed);
+        expect(ctx.h.mint.requests.slice(start).map((r) => r.path)).toEqual([
+          `/v1/mint/quote/${m}/${quoteId}`,
+          `/v1/mint/${m}`,
+        ]);
+        const next = await ctx.prepare(m);
+        const result = await ctx.services.mint.execute(next.id);
+        expect(result.state === 'finalized' && result.startingAmountIssued?.equals(7)).toBe(true);
+        expect(ctx.requests(m)[1]!.outputs).not.toEqual(ctx.requests(m)[0]!.outputs);
+      },
+    );
+
+    it('stops automatic claiming after 20008 even if the quote has a remainder', async () => {
+      await ctx.addQuote(method, 12, 3);
+      const pending = await ctx.prepare(method);
+      ctx.h.mint.mintRejections.push({ code: 20008 });
+      const claims = await ctx.services.mint.claimMintQuote(mintUrl, method, quoteId);
+      expect(claims.map(({ id, state }) => ({ id, state }))).toEqual([
+        { id: pending.id, state: 'failed' },
+      ]);
+      expect(ctx.requests(method)).toHaveLength(1);
     });
 
     it('fails closed on a v3 draw missing startingAmountIssued until Restore finds proofs', async () => {

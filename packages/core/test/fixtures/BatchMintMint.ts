@@ -97,7 +97,9 @@ export class FakeBatchMint {
   readonly batchBehaviors: BatchMintBehavior[] = [];
   restoreBehavior: RestoreBehavior = 'all';
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
-  quoteCheckResponse?: (quote: Record<string, unknown>) => Record<string, unknown>;
+  quoteCheckResponse?: (
+    quote: Record<string, unknown>,
+  ) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
   /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
@@ -291,7 +293,7 @@ export class FakeBatchMint {
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
       const quote = this.quoteResponse(quoteMatch[2]!);
-      return json(this.quoteCheckResponse ? this.quoteCheckResponse(quote) : quote);
+      return json(this.quoteCheckResponse ? await this.quoteCheckResponse(quote) : quote);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);

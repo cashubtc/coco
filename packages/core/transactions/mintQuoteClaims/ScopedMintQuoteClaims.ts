@@ -66,19 +66,6 @@ export function hasV3Reservation(facts: MintQuoteClaimFacts): boolean {
   );
 }
 
-/** A quote may already have issued value before this Wallet's first local draw. */
-export function hasUnobservedIssuance(quote: MintQuote, facts: MintQuoteClaimFacts): boolean {
-  return (
-    facts.finalizedAmount.greaterThan(quote.amountIssued) ||
-    facts.standaloneOperations.some(
-      (op) =>
-        op.state === 'finalized' &&
-        op.startingAmountIssued !== undefined &&
-        op.startingAmountIssued.add(op.amount).greaterThan(quote.amountIssued),
-    )
-  );
-}
-
 /**
  * Assess a new local claim of a quote against its shared claim facts: claimability, except that an
  * atomic quote another reservation holds is `waiting`.

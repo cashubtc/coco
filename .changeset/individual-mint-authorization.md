@@ -8,7 +8,7 @@
 '@cashu/coco-indexeddb': minor
 ---
 
-Record each reusable Mint Operation's starting issued amount and ordered outputs. A v3 draw keeps its reservation if issuance advances, even after another payment. Legacy draws can still share a quote balance and retry their original outputs after a sibling issues. Public admission of v3 keysets remains disabled.
+Record each reusable Mint Operation's starting issued amount and ordered outputs. Refresh reusable quotes before reserving a v3 draw. An initial signature rejection (`20008`) releases the reservation and allows a new operation. After a lost response, a rejected replay keeps the original reservation until recovery establishes the outcome. Legacy draws can still share a quote balance and retry their original outputs after a sibling issues. Public admission of v3 keysets remains disabled.
 
 ### Adapter migration notes
 
