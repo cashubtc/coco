@@ -122,6 +122,7 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** How many single-quote requests issue proofs and then lose the response. */
   droppedMintResponses = 0;
   /** CDK 0.17 returns 20006 for an exact replay, while newer mints report signed outputs. */
   duplicateOutputCode: 10002 | 11003 | 20006 = 10002;
