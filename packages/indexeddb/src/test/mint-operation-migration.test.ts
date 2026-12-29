@@ -54,6 +54,9 @@ it('reopens the v2.0.1 Mint Operation fixture at Dexie version 32', async () => 
     expect(await repositories.db.table('coco_cashu_proofs').toArray()).toEqual(
       wallet.tables.coco_cashu_proofs,
     );
+    expect(await repositories.db.table('coco_cashu_mint_quotes').toArray()).toEqual(
+      wallet.tables.coco_cashu_mint_quotes,
+    );
     const rows = await repositories.db.table('coco_cashu_mint_operations').toArray();
     await wallet.check(rows, repositories, expect);
   } finally {

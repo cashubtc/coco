@@ -446,37 +446,6 @@ export class QuoteLifecycle {
     method: M,
     quote: MintMethodQuoteImportSnapshot<M>,
   ): Promise<MintQuote<M>> {
-    const candidate = await this.validateMintQuoteImport(mintUrl, method, quote);
-    const { quote: imported, remoteStateChanged } =
-      await this.resolveAndPersistMintQuoteObservation(candidate);
-    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
-    return imported as MintQuote<M>;
-  }
-
-  /** A legacy row can fill a missing Quote Identity, but cannot update a canonical quote. */
-  async importLegacyMintQuote(legacy: MintQuote<'bolt11'>): Promise<boolean> {
-    // Avoid a possible metadata refresh for quotes already imported on a previous startup.
-    if (await this.getMintQuoteById(legacy)) return false;
-    const candidate = await this.validateMintQuoteImport(
-      legacy.mintUrl,
-      'bolt11',
-      mintQuoteToMethodSnapshot<'bolt11'>(legacy),
-    );
-    // Resolve against the row read inside the observation transaction, including concurrent imports.
-    const { quote, remoteStateChanged, existingQuote } =
-      await this.resolveAndPersistMintQuoteObservationUnderLock(
-        candidate,
-        (existing) => existing ?? candidate,
-      );
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
-    return existingQuote === null;
-  }
-
-  private async validateMintQuoteImport<M extends MintMethod>(
-    mintUrl: string,
-    method: M,
-    quote: MintMethodQuoteImportSnapshot<M>,
-  ): Promise<MintQuote> {
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const trusted = await this.mintService.isTrustedMint(normalizedMintUrl);
     if (!trusted) {
@@ -490,7 +459,11 @@ export class QuoteLifecycle {
       true,
     );
     await this.assertMintQuoteCapabilities(candidate);
-    return candidate;
+
+    const { quote: imported, remoteStateChanged } =
+      await this.resolveAndPersistMintQuoteObservation(candidate);
+    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
+    return imported as MintQuote<M>;
   }
 
   private normalizeImportedMintQuoteSnapshot<M extends MintMethod>(
@@ -569,7 +542,6 @@ export class QuoteLifecycle {
   private async resolveAndPersistMintQuoteObservation(canonicalQuote: MintQuote): Promise<{
     quote: MintQuote;
     remoteStateChanged: boolean;
-    existingQuote: MintQuote | null;
   }> {
     return this.resolveAndPersistMintQuoteObservationUnderLock(
       canonicalQuote,
@@ -583,7 +555,6 @@ export class QuoteLifecycle {
   ): Promise<{
     quote: MintQuote;
     remoteStateChanged: boolean;
-    existingQuote: MintQuote | null;
   }> {
     const observationKey = [ref.mintUrl, ref.method, ref.quoteId].join('::');
     const release = await this.mintQuoteObservationLock.acquire(observationKey);
@@ -603,7 +574,6 @@ export class QuoteLifecycle {
           return {
             quote: resolution.resolvedQuote,
             remoteStateChanged: false,
-            existingQuote: existing,
           };
         }
 
@@ -614,7 +584,6 @@ export class QuoteLifecycle {
         return {
           quote: persisted,
           remoteStateChanged: resolution.disposition === 'accepted-meaningful-change',
-          existingQuote: existing,
         };
       });
     } finally {

@@ -1423,6 +1423,9 @@ it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () =>
     expect(await db.all('SELECT * FROM coco_cashu_proofs')).toMatchObject(
       wallet.tables.coco_cashu_proofs,
     );
+    expect(await db.all('SELECT * FROM coco_cashu_mint_quotes')).toEqual(
+      wallet.tables.coco_cashu_mint_quotes,
+    );
     const rows = await db.all<V2MintRow>('SELECT * FROM coco_cashu_mint_operations');
     await wallet.check(rows, new SqlStorageRepositories({ database: db }), expect);
   } finally {

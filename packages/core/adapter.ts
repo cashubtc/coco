@@ -5,7 +5,6 @@ export type {
   HistoryRepository,
   KeyRingRepository,
   KeysetRepository,
-  LegacyMintQuoteRepository,
   MeltOperationRepository,
   MeltQuoteRepository,
   MintOperationRepository,
