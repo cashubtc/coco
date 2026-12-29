@@ -1,9 +1,8 @@
-import type { Amount, MintQuoteBolt12Response, Wallet } from '@cashu/cashu-ts';
-import { assertSameUnit, normalizeUnitAmount } from '@core/amounts';
-import type { KeyRingService } from '@core/services';
-import { MintQuoteKeyError, MintQuoteValidationError } from '../../../models/Error';
-import { mintQuoteFromBolt12Response, type MintQuote } from '../../../models/MintQuote';
-import { mintQuoteObservationFromBolt12Response } from '../../../models/MintQuoteObservationFactory';
+import type { Amount, MintQuoteBolt12Response } from '@cashu/cashu-ts';
+import { normalizeUnitAmount } from '@core/amounts';
+import { MintQuoteValidationError } from '@core/models/Error.ts';
+import { mintQuoteFromBolt12Response, type MintQuote } from '@core/models/MintQuote.ts';
+import { mintQuoteObservationFromBolt12Response } from '@core/models/MintQuoteObservationFactory.ts';
 import type {
   CreateMintQuoteContext,
   ExecuteContext,
@@ -14,54 +13,47 @@ import type {
   PendingMintObservationResult,
   RecoverExecutingContext,
   RecoverExecutingResult,
-} from '../../../operations/mint';
+} from '@core/operations/mint';
+import type { KeyRingService } from '@core/services/KeyRingService.ts';
 import { executeReusableMint, recoverReusableMint } from './ReusableMintIssuance.ts';
-import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
+import {
+  checkPendingReusableMint,
+  fetchReusableMintQuote,
+  validateReusableMintQuoteForPrepare,
+} from './ReusableMintQuote.ts';
+import { assertCreatedReusableMintQuote } from './ReusableMintQuoteValidation.ts';
 
 export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
   constructor(private readonly keyRingService: KeyRingService) {}
 
   async createQuote(ctx: CreateMintQuoteContext<'bolt12'>): Promise<MintQuote<'bolt12'>> {
-    const quoteKey = await this.keyRingService.generateMintQuoteKeyPair();
+    const { publicKeyHex: pubkey } = await this.keyRingService.generateMintQuoteKeyPair();
     const amount = ctx.createQuoteData.amount
       ? normalizeUnitAmount(ctx.createQuoteData.amount).amount
       : undefined;
-    const remoteQuote = await this.createRemoteQuote(ctx.wallet, {
-      pubkey: quoteKey.publicKeyHex,
-      unit: ctx.createQuoteData.unit,
+    const remoteQuote = await ctx.wallet.createMintQuoteBolt12(pubkey, {
       amount,
       description: ctx.createQuoteData.description,
     });
-
-    this.assertQuoteMatchesRequest(
-      remoteQuote,
-      quoteKey.publicKeyHex,
-      ctx.createQuoteData.unit,
-      amount,
-    );
+    assertCreatedReusableMintQuote(remoteQuote, {
+      method: 'bolt12',
+      unit: ctx.createQuoteData.unit,
+      pubkey,
+    });
+    this.assertQuoteAmount(remoteQuote, amount);
 
     return mintQuoteFromBolt12Response(ctx.mintUrl, remoteQuote);
   }
 
   async fetchRemoteQuote(ctx: FetchRemoteMintQuoteContext<'bolt12'>): Promise<MintQuote<'bolt12'>> {
-    const remoteQuote = await ctx.mintAdapter.checkMintQuote(
-      ctx.quote.mintUrl,
-      'bolt12',
-      ctx.quote.quoteId,
-    );
-
-    this.assertQuoteMatchesRequest(
-      remoteQuote,
-      ctx.quote.quoteData.pubkey,
-      ctx.quote.unit,
-      ctx.quote.quoteData.amount,
-    );
+    const remoteQuote = await fetchReusableMintQuote(ctx);
+    this.assertQuoteAmount(remoteQuote, ctx.quote.quoteData.amount);
 
     return mintQuoteObservationFromBolt12Response(ctx.quote.mintUrl, remoteQuote);
   }
 
-  async validateQuoteForPrepare(quote: MintQuote<'bolt12'>): Promise<void> {
-    await this.requireQuoteKey(quote.quoteData.pubkey);
+  validateQuoteForPrepare(quote: MintQuote<'bolt12'>): Promise<void> {
+    return validateReusableMintQuoteForPrepare(quote, this.keyRingService);
   }
 
   execute(ctx: ExecuteContext<'bolt12'>): Promise<MintExecutionResult> {
@@ -72,88 +64,8 @@ export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
     return recoverReusableMint(ctx, this.keyRingService);
   }
 
-  async checkPending(
-    ctx: PendingContext<'bolt12'>,
-  ): Promise<PendingMintObservationResult<'bolt12'>> {
-    const { operation } = ctx;
-    const observedAt = Date.now();
-    const remoteQuote = await ctx.mintAdapter.checkMintQuote(
-      operation.mintUrl,
-      'bolt12',
-      operation.quoteId,
-    );
-    const expectedPubkey = operation.pubkey;
-
-    const validationError = getReusableMintQuoteValidationError(remoteQuote, operation);
-    if (validationError) {
-      return {
-        observedAt,
-        validationFailure: {
-          reason: validationError.message,
-          code: 'invalid_quote',
-          retryable: false,
-          observedAt,
-        },
-      };
-    }
-
-    if (!expectedPubkey) {
-      return {
-        observedAt,
-        quoteSnapshot: remoteQuote,
-        validationFailure: {
-          reason: `BOLT12 mint operation ${operation.id} is missing NUT-20 quote pubkey`,
-          code: 'missing_quote_pubkey',
-          retryable: false,
-          observedAt,
-        },
-      };
-    }
-
-    return {
-      observedAt,
-      quoteSnapshot: remoteQuote,
-    };
-  }
-
-  private async createRemoteQuote(
-    wallet: Wallet,
-    payload: {
-      pubkey: string;
-      unit: string;
-      amount?: Amount;
-      description?: string;
-    },
-  ): Promise<MintQuoteBolt12Response> {
-    const quote = await wallet.createMintQuoteBolt12(payload.pubkey, {
-      amount: payload.amount,
-      description: payload.description,
-    });
-    assertSameUnit(quote.unit, payload.unit, `BOLT12 mint quote ${quote.quote}`);
-    return quote;
-  }
-
-  private async requireQuoteKey(pubkey: string): Promise<void> {
-    const quoteKey = await this.keyRingService.getMintQuoteKeyPair(pubkey);
-    if (!quoteKey) {
-      throw new MintQuoteKeyError(`Missing NUT-20 mint quote key for pubkey ${pubkey}`);
-    }
-  }
-
-  private assertQuoteMatchesRequest(
-    quote: MintQuoteBolt12Response,
-    expectedPubkey: string,
-    expectedUnit: string,
-    expectedAmount?: Amount,
-  ): void {
-    if (quote.pubkey !== expectedPubkey) {
-      throw new MintQuoteValidationError(
-        `BOLT12 mint quote ${quote.quote} returned pubkey ${quote.pubkey} instead of requested pubkey ${expectedPubkey}`,
-      );
-    }
-
-    assertSameUnit(quote.unit, expectedUnit, `BOLT12 mint quote ${quote.quote}`);
-    this.assertQuoteAmount(quote, expectedAmount);
+  checkPending(ctx: PendingContext<'bolt12'>): Promise<PendingMintObservationResult<'bolt12'>> {
+    return checkPendingReusableMint(ctx);
   }
 
   private assertQuoteAmount(quote: MintQuoteBolt12Response, expectedAmount?: Amount): void {
