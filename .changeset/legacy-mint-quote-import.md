@@ -1,5 +1,5 @@
 ---
-'@cashu/coco-core': patch
+'@cashu/coco-core': major
 ---
 
 Startup now imports legacy BOLT11 quotes only when the canonical quote is missing.
