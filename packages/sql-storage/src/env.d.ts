@@ -18,6 +18,8 @@ declare module 'bun:sqlite' {
 
   export class Database {
     constructor(filename?: string);
+    static deserialize(serialized: Uint8Array): Database;
+    serialize(): Uint8Array;
     prepare(sql: string): Statement;
     exec(sql: string): void;
     close(): void;
