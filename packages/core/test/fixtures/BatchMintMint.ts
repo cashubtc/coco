@@ -118,6 +118,8 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** How many single-quote requests issue proofs and then lose the response. */
+  droppedMintResponses = 0;
   /** Direct, exact-input BOLT11 settlement for a stored test quote. */
   meltResponse?: { quote: string; request: string; amount: number; expiry: number };
   /** Rejections for the next restore requests, in order. */
@@ -308,6 +310,10 @@ export class FakeBatchMint {
         outputs: body.outputs,
         signatures: [body.signature ?? null],
       });
+      if (!('code' in result) && this.droppedMintResponses > 0) {
+        this.droppedMintResponses--;
+        throw new TypeError('connection reset after issuing proofs');
+      }
       return 'code' in result ? error(result.code, result.detail) : json(result);
     }
     if (path === '/v1/restore') {
