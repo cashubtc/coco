@@ -64,7 +64,8 @@ export interface MeltSendProofsInput extends Omit<OwnedProofsInput, 'ownership'>
 /** Proof reads and mutations within an existing transaction; never opens or commits one. */
 export interface ScopedProofs extends ProofQueries {
   importRestored(mintUrl: string, proofs: CoreProof[]): Promise<RestoredProofChanges>;
-  saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<void>;
+  /** Verify existing proofs without changing them and return only newly inserted proofs. */
+  saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<CoreProof[]>;
   selectAndReserve(input: SelectAndReserveProofsInput): Promise<{
     sendAmount: Amount;
     proofs: CoreProof[];
@@ -168,7 +169,7 @@ export class RepositoryScopedProofs implements ScopedProofs {
     return { inserted, updated };
   }
 
-  async saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<void> {
+  async saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<CoreProof[]> {
     const unsaved = new Map(proofs.map((proof) => [proof.secret, proof]));
     if (unsaved.size !== proofs.length) {
       throw new ProofValidationError('Duplicate created proofs');
@@ -194,7 +195,9 @@ export class RepositoryScopedProofs implements ScopedProofs {
       // Existing proofs may already be spent or reserved by a later operation. Never reset them.
       unsaved.delete(stored.secret);
     }
-    if (unsaved.size) await this.proofs.saveProofs(mintUrl, [...unsaved.values()]);
+    const inserted = [...unsaved.values()];
+    if (inserted.length) await this.proofs.saveProofs(mintUrl, inserted);
+    return inserted;
   }
 
   async selectAndReserve(input: SelectAndReserveProofsInput) {

@@ -103,7 +103,7 @@ export class MintOperationService {
         MintService,
         'isTrustedMint' | 'assertMethodUnitSupported' | 'refreshAndCommitIfStale'
       >;
-      walletService: Pick<WalletService, 'getWallet'>;
+      walletService: Pick<WalletService, 'getWallet' | 'tryGetWallet'>;
       mintAdapter: MintAdapter;
       eventBus: EventBus<CoreEvents>;
       logger?: Logger;
@@ -405,17 +405,23 @@ export class MintOperationService {
       result = { status: 'ALREADY_ISSUED' };
     } else {
       const handler = this.dependencies.handlerProvider.get(executing.method);
-      const wallet = await this.dependencies.walletService.getWallet(
+      const setup = await this.dependencies.walletService.tryGetWallet(
         executing.mintUrl,
         executing.unit,
       );
+      if ('error' in setup) {
+        // No issuance request was made. Keep the prepared-ID error contract and never
+        // persist application-provided seed errors on the admitted claim.
+        if (source.kind === 'prepared') throw setup.error;
+        return this.deferRecovery(executing, 'Could not initialize Wallet Instance');
+      }
       try {
         result = await handler.execute({
           mintAdapter: this.dependencies.mintAdapter,
           logger: this.dependencies.logger,
           operation: executing,
           submission: source.kind === 'claim' ? source.submission : undefined,
-          wallet,
+          wallet: setup.wallet,
         });
       } catch (error) {
         // Only a rejection of issuance itself can prove non-effect. Restore and replay cannot.
@@ -427,23 +433,23 @@ export class MintOperationService {
 
     if (result.status === 'FAILED')
       return unresolved(new Error(result.error ?? 'Mint execution failed'));
-    let proofs: Proof[];
-    if (result.status === 'ISSUED') {
-      proofs = result.proofs;
-    } else if (await this.hasSavedOutputs(executing)) {
-      proofs = [];
-    } else {
-      try {
-        proofs = await this.restoreOutputs(executing);
-      } catch (error) {
-        return unresolved(error);
-      }
-    }
-
     try {
+      let proofs: Proof[];
+      if (result.status === 'ISSUED') {
+        proofs = result.proofs;
+      } else if (await this.hasSavedOutputs(executing)) {
+        proofs = [];
+      } else {
+        try {
+          proofs = await this.restoreOutputs(executing);
+        } catch (error) {
+          return unresolved(error);
+        }
+      }
       return await this.finalizeIssuedOperation(executing, proofs);
     } catch (error) {
-      if (error instanceof ProofValidationError) return unresolved(error);
+      if (source.kind === 'prepared' || error instanceof ProofValidationError)
+        return unresolved(error);
       throw error;
     }
   }
@@ -989,11 +995,11 @@ export class MintOperationService {
       tx.perform(applyMintResult, { operation: op, proofs, now }),
     );
     if (result.changed) {
-      for (const keysetId of new Set(result.proofs.map((proof) => proof.id))) {
+      for (const keysetId of new Set(result.inserted.map((proof) => proof.id))) {
         this.dependencies.eventBus.emit('proofs:saved', {
           mintUrl: op.mintUrl,
           keysetId,
-          proofs: result.proofs.filter((proof) => proof.id === keysetId),
+          proofs: result.inserted.filter((proof) => proof.id === keysetId),
         });
       }
       this.dependencies.eventBus.emit('mint-op:finalized', {

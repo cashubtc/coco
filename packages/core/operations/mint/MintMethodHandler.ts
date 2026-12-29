@@ -140,10 +140,9 @@ export interface CreateMintQuoteContext<M extends MintMethod = MintMethod> exten
   wallet: Wallet;
 }
 
-export interface FetchRemoteMintQuoteContext<
-  M extends MintMethod = MintMethod,
-> extends BaseHandlerDeps {
+export interface FetchRemoteMintQuoteContext<M extends MintMethod = MintMethod> {
   quote: MintQuote<M>;
+  mintAdapter: Pick<MintAdapter, 'checkMintQuote'>;
 }
 
 /** Ephemeral inputs checked together at admission. Never stored on the operation or published. */

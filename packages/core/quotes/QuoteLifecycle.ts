@@ -228,8 +228,8 @@ export class QuoteLifecycle {
   ): Promise<MintQuote> {
     const handler = this.mintHandlerProvider.get(existingQuote.method);
     const refreshed = await handler.fetchRemoteQuote({
-      ...this.buildDeps(),
       quote: existingQuote,
+      mintAdapter: this.mintAdapter,
     });
 
     // A standalone claim must stop on a contradictory response even if the ordinary
@@ -245,6 +245,15 @@ export class QuoteLifecycle {
 
     const { quote, remoteStateChanged } =
       await this.resolveAndPersistMintQuoteObservation(refreshed);
+    // The observation lock may have revealed newer or conflicting accounting. An ignored
+    // response can support a new claim only when both counters agree with the resolved row.
+    // Unversioned repeats are also classified as stale, even when the counters are identical.
+    if (
+      purpose === 'claim' &&
+      (!quote.amountPaid.equals(refreshed.amountPaid) ||
+        !quote.amountIssued.equals(refreshed.amountIssued))
+    )
+      throw new MintQuoteValidationError(`Mint quote ${quote.quoteId} has conflicting accounting`);
     this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }

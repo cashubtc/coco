@@ -136,11 +136,6 @@ describe('MintBolt11Handler', () => {
       updatedAt: Date.now(),
     },
     mintAdapter,
-    proofRepository,
-    walletService,
-    mintService,
-    eventBus,
-    logger,
   });
 
   const buildRecoverContext = (): RecoverExecutingContext<'bolt11'> => ({

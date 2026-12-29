@@ -385,10 +385,12 @@ describe('MintOperationService', () => {
       assertMethodUnitSupported: mock(async () => {}),
     } as unknown as MintService;
 
+    const getWalletResult = async (url: string, unit: string) => ({
+      wallet: await walletService.getWallet(url, unit),
+    });
     walletService = {
-      getWalletWithActiveKeysetId: async (url: string, unit: string) => ({
-        wallet: await walletService.getWallet(url, unit),
-      }),
+      tryGetWallet: getWalletResult,
+      getWalletWithActiveKeysetId: getWalletResult,
       getWallet: mock(async (_mintUrl: string, unit: string) => ({
         createMintQuote: mock(async (_method: string, payload: { amount: bigint }) => ({
           quote: quoteId,

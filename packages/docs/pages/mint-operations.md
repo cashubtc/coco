@@ -33,10 +33,15 @@ admission. For these reusable quotes, pass a positive partial amount or omit
 
 Admission rejects an unpaid or unavailable claim without allocating outputs,
 advancing counters or creating a history entry. A quote observation already
-committed remains visible. After admission the result includes the operation ID
-and its stored state. `finalized` means the Wallet has the proofs. A definitive
-rejection can return `failed`. An ambiguous response leaves the request
-`executing` with its reservation intact. If storage fails after admission,
+committed remains visible. A background refresh can keep the previous balance
+when the mint reports stale or conflicting amounts. A fresh reusable claim
+stops if the fetched paid or issued amount disagrees with that balance.
+
+After admission the result includes the operation ID and its stored state.
+`finalized` means the Wallet has verified and recorded every output. A definitive
+rejection can return `failed`. If wallet setup fails before submission or the
+mint's response is ambiguous, the request stays `executing` with its reservation
+intact. If storage fails after admission,
 `MintOperationPersistenceError.operationId` identifies the saved request.
 
 ::: warning Each call requests a new claim
@@ -313,6 +318,9 @@ Follow [Awaiting automatically claimed payments](#awaiting-automatically-claimed
 
 The following events and operation-ID waiter apply to a standalone Mint Operation, such as one
 returned by `coco.ops.mint.prepare()`. Prepared standalone operations are not converted into batches.
+
+Settlement emits `proofs:saved` only for proofs it inserts. If Wallet Restore already saved some
+outputs, those proofs keep their current state. The operation still emits `mint-op:finalized` once.
 
 ```ts
 coco.on('mint-op:pending', ({ operationId, operation }) => {

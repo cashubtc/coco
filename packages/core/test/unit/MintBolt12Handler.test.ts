@@ -92,11 +92,6 @@ describe('MintBolt12Handler', () => {
   const buildFetchRemoteQuoteContext = (): FetchRemoteMintQuoteContext<'bolt12'> => ({
     quote: mintQuoteFromBolt12Response(mintUrl, quote()),
     mintAdapter,
-    proofRepository,
-    walletService,
-    mintService,
-    eventBus,
-    logger,
   });
 
   const buildPendingContext = (remoteQuote: MintQuoteBolt12Response): PendingContext<'bolt12'> => {

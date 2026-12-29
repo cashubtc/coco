@@ -20,13 +20,14 @@ import {
   type PendingOrLaterOperation,
 } from '@core/operations/mint/MintOperation.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
+import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import { hasSameMintQuoteOwnership } from '@core/quotes/MintQuoteOwnership.ts';
 import {
   assertUniformMintOutputKeysets,
   getOutputKeysetIds,
   mintOutputPolicy,
 } from '@core/proofs/KeysetSelection.ts';
-import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
+import { mapProofToCoreProof, normalizeMintUrl, type SerializedOutput } from '@core/utils.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -286,7 +287,7 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
     const current = await requireOperation(tx, input.operation.id);
     if (current.state === 'init' || !sameRequest(current, input.operation))
       throw new Error('Mint result does not match persisted request');
-    if (current.state === 'finalized') return { operation: current, proofs: [], changed: false };
+    if (current.state === 'finalized') return { operation: current, inserted: [], changed: false };
     if (current.state !== 'executing')
       throw new Error(`Cannot finalize operation ${current.id} in state ${current.state}`);
     assertMintOutputPlan(current);
@@ -317,7 +318,7 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
       createdByOperationId: current.id,
       proofs,
     });
-    await tx.proofs.saveCreated(current.mintUrl, proofs);
+    const inserted = await tx.proofs.saveCreated(current.mintUrl, proofs);
     const operation: FinalizedMintOperation = {
       ...current,
       state: 'finalized',
@@ -325,7 +326,7 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
       error: undefined,
     };
     await tx.mintOperations.update(operation);
-    return { operation, proofs: candidates, changed: true };
+    return { operation, inserted, changed: true };
   },
 );
 
@@ -397,7 +398,27 @@ function sameRequest(a: PendingOrLaterOperation, b: PendingOrLaterOperation) {
     a.amount.equals(b.amount) &&
     a.pubkey === b.pubkey &&
     a.request === b.request &&
-    JSON.stringify(a.outputData) === JSON.stringify(b.outputData)
+    sameOutputs(a.outputData.keep, b.outputData.keep) &&
+    sameOutputs(a.outputData.send, b.outputData.send)
+  );
+}
+
+/** Output order is part of the request. An adapter may store object properties in any order. */
+function sameOutputs(left: SerializedOutput[], right: SerializedOutput[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((output, index) => {
+      const other = right[index]!;
+      return (
+        output.blindedMessage.id === other.blindedMessage.id &&
+        output.blindedMessage.amount === other.blindedMessage.amount &&
+        output.blindedMessage.B_ === other.blindedMessage.B_ &&
+        output.blindingFactor === other.blindingFactor &&
+        output.secret === other.secret &&
+        output.ephemeralE === other.ephemeralE &&
+        sameSpendInfo(output.spendInfo, other.spendInfo)
+      );
+    })
   );
 }
 

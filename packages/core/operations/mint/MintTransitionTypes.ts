@@ -68,7 +68,7 @@ export interface BeginMintExecutionResult {
 }
 export interface ApplyMintResult {
   operation: FinalizedMintOperation;
-  proofs: CoreProof[];
+  inserted: CoreProof[];
   changed: boolean;
 }
 export interface FailMintResult {

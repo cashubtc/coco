@@ -38,6 +38,7 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
   let mint: FakeBatchMint;
   let store: Repositories;
   let seed: Uint8Array;
+  let seedUnavailable = false;
   let directory: string | undefined;
   let database: Database | undefined;
   let derivations: number;
@@ -62,7 +63,10 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
     h = await createBatchMintHarness({
       mint,
       repo,
-      seed,
+      seedGetter: async () => {
+        if (seedUnavailable) throw new Error('Seed provider unavailable');
+        return seed;
+      },
       outputDataCreator: makeOutputDataCreator({
         createSingleDeterministicData: OutputData.createSingleDeterministicData,
         createDeterministicData(...args) {
@@ -99,6 +103,7 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
   afterEach(async () => {
     afterWork = undefined;
     beforeNext = undefined;
+    seedUnavailable = false;
     await stop();
     mint.uninstall();
     if (directory) rmSync(directory, { recursive: true, force: true });
@@ -131,12 +136,17 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
   }
 
   /** Intercept a real admission transaction after allocation and insertion, before commit. */
-  function onAdmission(inspect: (op: ExecutingMintOperation) => void) {
+  function onAdmission(
+    inspect: (
+      op: ExecutingMintOperation,
+      scope: RepositoryTransactionScope,
+    ) => void | Promise<void>,
+  ) {
     afterWork = async (scope) => {
       const [op] = await scope.mintOperationRepository.getByState('executing');
       if (op?.state === 'executing') {
         afterWork = undefined;
-        inspect(op);
+        await inspect(op, scope);
       }
     };
   }
@@ -230,6 +240,75 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
       expect(remote.amountIssued).toBe(34);
     },
   );
+
+  for (const method of ['bolt12', 'onchain'] as const) {
+    it.each(['same timestamp', 'unversioned regression'] as const)(
+      `rejects contradictory ${method} accounting before admission (%s)`,
+      async (conflict) => {
+        const quote = { mintUrl, method, quoteId: 'reusable' };
+        const remote = await h.quote({
+          quote: quote.quoteId,
+          method,
+          pubkey,
+          amountPaid: 10,
+          updatedAt: conflict === 'same timestamp' ? 1_700_000_000 : undefined,
+        });
+        if (conflict === 'same timestamp') remote.amountIssued = 10;
+        else remote.amountPaid = 0;
+
+        // Ordinary refresh keeps the last accepted balance. It cannot authorize this claim.
+        expect(await h.coco.quotes.mint.refresh(quote)).toMatchObject({
+          amountPaid: Amount.from(10),
+          amountIssued: Amount.zero(),
+        });
+        await expect(h.coco.ops.mint.execute({ quote })).rejects.toBeInstanceOf(
+          MintQuoteValidationError,
+        );
+        expect(await h.coco.quotes.mint.get(quote)).toMatchObject({
+          amountPaid: Amount.from(10),
+          amountIssued: Amount.zero(),
+        });
+        await expectNoAdmission(quote);
+        expect(derivations).toBe(0);
+
+        remote.amountPaid = 14;
+        remote.amountIssued = 10;
+        remote.updatedAt = 1_700_000_001;
+        const later = await h.coco.ops.mint.execute({ quote });
+        expect(later).toMatchObject({ state: 'finalized', amount: Amount.from(4) });
+        expect(await balance()).toBe(4);
+        expect(posts()).toHaveLength(1);
+      },
+    );
+  }
+
+  it('detects an accounting conflict with an observation committed during the quote check', async () => {
+    const remote = await h.quote({
+      quote: 'offer',
+      method: 'bolt12',
+      pubkey,
+      amountPaid: 0,
+      updatedAt: 1,
+    });
+    remote.updatedAt = 2;
+    remote.amountPaid = 10;
+    remote.amountIssued = 10;
+    mint.onQuoteChecked = async () => {
+      mint.onQuoteChecked = undefined;
+      remote.amountIssued = 0;
+      await h.coco.quotes.mint.refresh(offer);
+      remote.amountIssued = 10;
+    };
+    await expect(h.coco.ops.mint.execute({ quote: offer })).rejects.toThrow(
+      'conflicting accounting',
+    );
+    expect(await h.coco.quotes.mint.get(offer)).toMatchObject({
+      amountPaid: Amount.from(10),
+      amountIssued: Amount.zero(),
+      remoteUpdatedAt: 2,
+    });
+    await expectNoAdmission(offer);
+  });
 
   it('never admits a mismatched reusable quote response or replaces the canonical request', async () => {
     const remote = await h.quote({ quote: 'offer', method: 'bolt12', amountPaid: 10, pubkey });
@@ -461,6 +540,44 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
     expect(await balance()).toBe(10);
   });
 
+  it.each(['seed', 'metadata'] as const)(
+    'returns the saved request when wallet setup fails after admission (%s)',
+    async (failure) => {
+      await invoice();
+      if (failure === 'seed') {
+        h.coco.once('mint-op:executing', () => {
+          seedUnavailable = true;
+        });
+      } else {
+        onAdmission(async (_, tx) => {
+          const current = await tx.mintRepository.getMintByUrl(mintUrl);
+          await tx.mintRepository.updateMint({ ...current, updatedAt: 0 });
+        });
+        // A keyset error from metadata lookup cannot establish an issuance rejection.
+        mint.infoRejection = { code: 12002 };
+      }
+
+      const saved = await h.coco.ops.mint.execute({ quote: bolt11 });
+      expect(saved.state).toBe('executing');
+      expect(saved.error).not.toContain('Seed provider unavailable');
+      expect(await h.coco.ops.mint.get(saved.id)).toEqual(saved);
+      expect(h.eventNames()).toEqual(['mint-op:executing']);
+      expect(posts()).toHaveLength(0);
+      expect(await balance()).toBe(0);
+
+      seedUnavailable = false;
+      mint.infoRejection = undefined;
+      const recovered = await h.coco.ops.mint.refresh(saved.id);
+      expect(recovered).toMatchObject({
+        id: saved.id,
+        state: 'finalized',
+        outputData: saved.outputData,
+      });
+      expect(await balance()).toBe(10);
+      expect(posts()).toHaveLength(1);
+    },
+  );
+
   it('recovers the exact request after storage goes offline between admission and submission', async () => {
     await invoice();
     const cause = new Error('storage offline');
@@ -502,8 +619,44 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
     expect(await h.coco.ops.mint.listByQuote(bolt11)).toHaveLength(1);
   });
 
-  it('rolls back settlement, reports its ID and recovers signed outputs without resubmitting', async () => {
-    await invoice();
+  it.each(['all', 'partial'] as const)(
+    'publishes only new proofs when Wallet Restore overlaps issuance (%s)',
+    async (overlap) => {
+      await invoice();
+      const saved: string[][] = [];
+      h.coco.on('proofs:saved', ({ proofs }) => {
+        saved.push(proofs.map((proof) => proof.secret));
+      });
+      mint.onMintIssued = async () => {
+        mint.restoreBehavior = overlap;
+        await h.coco.wallet.restore(mintUrl, { units: ['sat'] });
+        if (overlap === 'all') {
+          // Both outputs have already left the ready state by the time Mint settles.
+          const send = await h.coco.ops.send.prepare({
+            mintUrl,
+            amount: 10,
+            coverReceiverFees: false,
+          });
+          await h.coco.ops.send.execute(send.id);
+        }
+      };
+
+      const claim = await h.coco.ops.mint.execute({ quote: bolt11 });
+      expect(claim.state).toBe('finalized');
+      expect(await h.coco.ops.mint.refresh(claim.id)).toEqual(claim);
+      expect(h.eventNames()).toEqual(['mint-op:executing', 'mint-op:finalized']);
+      expect(posts()).toHaveLength(1);
+      expect(saved.map((secrets) => secrets.length)).toEqual(overlap === 'all' ? [2] : [1, 1]);
+      expect(new Set(saved.flat()).size).toBe(2);
+      const stored = await store.proofRepository.getProofsBySecrets(mintUrl, saved.flat());
+      expect(stored.map((proof) => proof.state)).toEqual(
+        overlap === 'all' ? ['inflight', 'inflight'] : ['ready', 'ready'],
+      );
+      expect(await balance()).toBe(overlap === 'all' ? 0 : 10);
+    },
+  );
+
+  function failSettlementOnce() {
     const cause = new Error('settlement commit failed');
     afterWork = async (tx) => {
       if ((await tx.mintOperationRepository.getByState('finalized')).length) {
@@ -511,12 +664,58 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
         throw cause;
       }
     };
+    return cause;
+  }
+
+  it.each(['settlement rollback', 'saved proof read failure'] as const)(
+    'recovers prepared-ID execution immediately after a one-time %s',
+    async (failure) => {
+      await h.quote({ quote: bolt11.quoteId, method: 'bolt11', amount: 10, amountPaid: 10 });
+      const prepared = await h.coco.ops.mint.prepare({ quote: bolt11, amount: 10 });
+      if (failure === 'settlement rollback') {
+        failSettlementOnce();
+      } else {
+        // An already issued prepared request first looks for saved proofs before Restore.
+        const issued = await fetch(`${mintUrl}/v1/mint/bolt11`, {
+          method: 'POST',
+          body: JSON.stringify({
+            quote: bolt11.quoteId,
+            outputs: prepared.outputData.keep.map((output) => output.blindedMessage),
+          }),
+        });
+        expect(issued.status).toBe(200);
+        await h.coco.quotes.mint.refresh(bolt11);
+        const read = store.proofRepository.getProofBySecret.bind(store.proofRepository);
+        store.proofRepository.getProofBySecret = async () => {
+          store.proofRepository.getProofBySecret = read;
+          throw new Error('proof read failed');
+        };
+      }
+
+      const settled = await h.coco.ops.mint.execute(prepared.id);
+      expect(settled).toMatchObject({
+        id: prepared.id,
+        state: 'finalized',
+        outputData: prepared.outputData,
+      });
+      expect(await h.coco.ops.mint.get(prepared.id)).toEqual(settled);
+      expect(posts()).toHaveLength(1);
+      expect(mint.requests.filter((r) => r.path === '/v1/restore')).toHaveLength(1);
+      expect(h.eventNames()).toEqual(['mint-op:pending', 'mint-op:executing', 'mint-op:finalized']);
+      expect(await balance()).toBe(10);
+    },
+  );
+
+  it('rolls back settlement, reports its ID and recovers signed outputs without resubmitting', async () => {
+    await invoice();
+    const cause = failSettlementOnce();
     const error = await expectPersistenceError(h.coco.ops.mint.execute({ quote: bolt11 }));
     expect(error.cause).toBe(cause);
     expect((await h.coco.ops.mint.get(error.operationId))?.state).toBe('executing');
     expect(h.eventNames()).toEqual(['mint-op:executing']);
     expect(await balance()).toBe(0);
     expect(mint.signed.size).toBe(2);
+    expect(mint.requests.some((r) => r.path === '/v1/restore')).toBe(false);
 
     await restart();
     const recovered = await h.coco.ops.mint.refresh(error.operationId);
@@ -529,15 +728,56 @@ describe.each(['memory', 'sqlite'] as const)('Standalone Mint claims (%s)', (ada
   });
 
   it.each(['issuance', '12002'] as const)(
-    'does not apply an initial %s response to a different persisted request',
+    'settles %s when storage reorders output object keys but preserves array order',
     async (response) => {
+      await invoice();
+      if (response === '12002') mint.rotateSatKeyset();
+      // Simulate an adapter that canonicalizes JSON object keys on insert.
+      onAdmission(async (operation, tx) => {
+        const outputData: typeof operation.outputData = JSON.parse(
+          JSON.stringify(operation.outputData),
+          (_, value) =>
+            value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(
+                  Object.keys(value)
+                    .sort()
+                    .map((key) => [key, value[key]]),
+                )
+              : value,
+        );
+        await tx.mintOperationRepository.update({ ...operation, outputData });
+      });
+      const claim = await h.coco.ops.mint.execute({ quote: bolt11 });
+      expect(claim.state).toBe(response === 'issuance' ? 'finalized' : 'failed');
+      expect(await h.coco.ops.mint.refresh(claim.id)).toEqual(claim);
+      expect(posts()).toHaveLength(1);
+      if (response === '12002') {
+        expect(claim.terminalFailure?.code).toBe('12002');
+        expect(await balance()).toBe(0);
+        const replacement = await h.coco.ops.mint.execute({ quote: bolt11 });
+        expect(replacement.id).not.toBe(claim.id);
+        expect(replacement.state).toBe('finalized');
+      }
+      expect(await balance()).toBe(10);
+    },
+  );
+
+  it.each([
+    ['issuance', 'output order'],
+    ['12002', 'output order'],
+    ['issuance', 'blinding factor'],
+    ['12002', 'blinding factor'],
+  ] as const)(
+    'does not apply an initial %s response to a different persisted request (%s)',
+    async (response, change) => {
       await invoice();
       if (response === '12002') mint.mintRejections.push({ code: 12002 });
       mint.onMintReceived = async () => {
         const [operation] = await h.coco.ops.mint.listInFlight();
         if (operation?.state !== 'executing') throw new Error('Missing admitted operation');
-        // Simulate the stored output order changing between submission and settlement.
-        operation.outputData.keep.reverse();
+        const outputs = operation.outputData.keep;
+        if (change === 'output order') outputs.reverse();
+        else outputs[0]!.blindingFactor = outputs[1]!.blindingFactor;
         await store.mintOperationRepository.update(operation);
       };
       const error = await expectPersistenceError(h.coco.ops.mint.execute({ quote: bolt11 }));

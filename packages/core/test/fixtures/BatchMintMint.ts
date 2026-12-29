@@ -28,6 +28,7 @@ export interface FakeMintQuote {
   amount?: number;
   amountPaid: number;
   amountIssued: number;
+  updatedAt?: number;
   pubkey?: string;
   expiry: number;
 }
@@ -95,7 +96,10 @@ export class FakeBatchMint {
   readonly batchRequests: BatchMintRequestBody[] = [];
   readonly batchBehaviors: BatchMintBehavior[] = [];
   restoreBehavior: RestoreBehavior = 'all';
+  infoRejection?: MintRejection;
   quoteCheckBehavior: 'ok' | 'unavailable' = 'ok';
+  /** Another observation can commit while this response is in transit. */
+  onQuoteChecked?: () => Promise<void>;
   /** Corrupt Restore at the HTTP boundary, preserving the real parser and recovery checks. */
   restoreResponse?: (response: { outputs: WireOutput[]; signatures: WireSignature[] }) => unknown;
   /** The state `/v1/checkstate` reports for a proof this mint has not seen spent in a swap. */
@@ -192,7 +196,7 @@ export class FakeBatchMint {
       expiry: quote.expiry,
       amount_paid: quote.amountPaid,
       amount_issued: quote.amountIssued,
-      updated_at: null,
+      updated_at: quote.updatedAt ?? null,
     };
     if (quote.method === 'bolt11') {
       return {
@@ -216,7 +220,11 @@ export class FakeBatchMint {
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
     const error = (code: number, detail: string) => json({ code, detail }, 400);
 
-    if (path === '/v1/info') return json(this.info());
+    if (path === '/v1/info') {
+      if (this.infoRejection)
+        return error(this.infoRejection.code, this.infoRejection.detail ?? 'unavailable');
+      return json(this.info());
+    }
     if (path === '/v1/keysets')
       return json({
         keysets: [
@@ -288,7 +296,9 @@ export class FakeBatchMint {
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
-      return json(this.quoteResponse(quoteMatch[2]!));
+      const response = this.quoteResponse(quoteMatch[2]!);
+      await this.onQuoteChecked?.();
+      return json(response);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);

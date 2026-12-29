@@ -17,7 +17,7 @@ import type { Logger } from '../logging/Logger.ts';
 import type { SeedService } from './SeedService.ts';
 import type { MintRequestProvider } from '../infra/MintRequestProvider.ts';
 import { DEFAULT_UNIT, normalizeUnit } from '../amounts.ts';
-import { ProofValidationError } from '../models/Error.ts';
+import { KeysetSyncError, MintFetchError, ProofValidationError } from '../models/Error.ts';
 import {
   normalizeKeysetUnit,
   selectActiveOutputKeyset,
@@ -26,6 +26,8 @@ import {
 } from '../proofs/KeysetSelection.ts';
 import { fromMintKeyset } from '../proofs/KeysetValidation.ts';
 import { normalizeMintUrl } from '../utils.ts';
+
+type WalletSetup = { wallet: Wallet } | { error: unknown };
 
 interface CachedWallet {
   wallet: Wallet;
@@ -39,7 +41,7 @@ export class WalletService {
   private readonly committedEpochs = new WeakMap<MintMetadata, number>();
   private readonly mintService: MintService;
   private readonly seedService: SeedService;
-  private inFlight: Map<string, Promise<Wallet>> = new Map();
+  private inFlight: Map<string, Promise<WalletSetup>> = new Map();
   private readonly logger?: Logger;
   private readonly requestProvider: MintRequestProvider;
   private readonly authProviderGetter?: (mintUrl: string) => AuthProvider | undefined;
@@ -68,6 +70,17 @@ export class WalletService {
   }
 
   async getWallet(mintUrl: string, unit: string, defer?: DeferPublication): Promise<Wallet> {
+    const setup = await this.tryGetWallet(mintUrl, unit, defer);
+    if ('error' in setup) throw setup.error;
+    return setup.wallet;
+  }
+
+  /** Return remote and local setup failures separately from repository failures, which throw. */
+  async tryGetWallet(
+    mintUrl: string,
+    unit: string,
+    defer?: DeferPublication,
+  ): Promise<WalletSetup> {
     if (!mintUrl || mintUrl.trim().length === 0) {
       throw new Error('mintUrl is required');
     }
@@ -84,7 +97,7 @@ export class WalletService {
         mintUrl: normalizedMintUrl,
         unit: normalizedUnit,
       });
-      return cached.wallet;
+      return { wallet: cached.wallet };
     }
 
     // De-duplicate concurrent requests per mintUrl
@@ -198,14 +211,31 @@ export class WalletService {
     mintUrl: string,
     unit: string,
     defer?: DeferPublication,
-  ): Promise<Wallet> {
-    const normalizedMintUrl = normalizeMintUrl(mintUrl);
-    const normalizedUnit = normalizeUnit(unit);
+  ): Promise<WalletSetup> {
     // An older read can finish after a refresh. Only the exact snapshot committed by this
     // build may adopt the new cache epoch when that commit invalidates the previous wallet.
     const startedAt = this.cacheEpoch;
-    const metadata = await this.mintService.ensureUpdatedMint(normalizedMintUrl, defer);
+    let metadata: MintMetadata;
+    try {
+      metadata = await this.mintService.ensureUpdatedMint(mintUrl, defer);
+    } catch (error) {
+      if (error instanceof MintFetchError || error instanceof KeysetSyncError) return { error };
+      throw error;
+    }
     const epoch = this.committedEpochs.get(metadata) ?? startedAt;
+    try {
+      return { wallet: await this.buildFromMetadata(mintUrl, unit, metadata, epoch) };
+    } catch (error) {
+      return { error };
+    }
+  }
+
+  private async buildFromMetadata(
+    normalizedMintUrl: string,
+    normalizedUnit: string,
+    metadata: MintMetadata,
+    epoch: number,
+  ): Promise<Wallet> {
     const { mint, keysets } = metadata;
 
     const validKeysets = keysets.filter(

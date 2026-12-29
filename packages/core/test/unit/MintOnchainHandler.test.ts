@@ -98,11 +98,6 @@ describe('MintOnchainHandler', () => {
       updatedAt: Date.now(),
     },
     mintAdapter,
-    proofRepository,
-    walletService,
-    mintService,
-    eventBus,
-    logger,
   });
 
   const buildOperationContext = () => ({
