@@ -92,6 +92,8 @@ async function main() {
     if (!pkg?.name) continue;
     // Skip packages that don't have the requested script
     if (!pkg.scripts?.[command]) continue;
+    // Keep Cocod's typecheck opt-in while it is unmaintained.
+    if (command === 'typecheck' && pkg.name === 'cocod') continue;
     packageMap.set(pkg.name, pkg);
     nameToDir.set(pkg.name, dir);
   }
