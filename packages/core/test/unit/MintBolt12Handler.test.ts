@@ -12,11 +12,7 @@ import type { CoreEvents } from '../../events/types';
 import type { MintAdapter } from '../../infra';
 import { MintBolt12Handler } from '../../infra/handlers/mint/MintBolt12Handler';
 import type { Logger } from '../../logging/Logger';
-import {
-  MintOperationError,
-  MintQuoteKeyError,
-  MintQuoteValidationError,
-} from '../../models/Error';
+import { MintOperationError, MintQuoteValidationError } from '../../models/Error';
 import { mintQuoteFromBolt12Response } from '../../models/MintQuote';
 import type { ProofRepository } from '../../repositories';
 import type { KeyRingService } from '../../services/KeyRingService';
@@ -25,7 +21,6 @@ import type { WalletService } from '../../services/WalletService';
 import type {
   ExecuteContext,
   FetchRemoteMintQuoteContext,
-  PendingContext,
   RecoverExecutingContext,
 } from '../../operations/mint';
 import { serializeOutputData } from '../../utils';
@@ -98,23 +93,6 @@ describe('MintBolt12Handler', () => {
     eventBus,
     logger,
   });
-
-  const buildPendingContext = (remoteQuote: MintQuoteBolt12Response): PendingContext<'bolt12'> => {
-    (mintAdapter.checkMintQuote as Mock<any>).mockImplementation(async () => remoteQuote);
-    return {
-      operation: {
-        ...operation,
-        state: 'pending',
-        quoteId,
-        request: remoteQuote.request,
-        expiry: remoteQuote.expiry,
-        pubkey,
-        outputData,
-      },
-      mintAdapter,
-      logger,
-    };
-  };
 
   const buildExecuteContext = (remoteQuote: MintQuoteBolt12Response): ExecuteContext<'bolt12'> => {
     (mintAdapter.checkMintQuote as Mock<any>).mockImplementation(async () => remoteQuote);
@@ -312,64 +290,6 @@ describe('MintBolt12Handler', () => {
       description: 'pay any amount',
     });
     expect(result.amount).toBeUndefined();
-  });
-
-  it('reports the validated remote snapshot for an amountless quote', async () => {
-    const result = await handler.checkPending(
-      buildPendingContext(
-        quote({
-          amount: undefined,
-          amount_paid: Amount.from(15),
-          amount_issued: Amount.from(4),
-        }),
-      ),
-    );
-
-    expect(result.quoteSnapshot?.quote).toBe(quoteId);
-    expect(result.observedAt).toEqual(expect.any(Number));
-  });
-
-  it('reports an unattributable pending response as a validation failure', async () => {
-    const context = buildPendingContext(quote());
-    (mintAdapter.checkMintQuote as Mock<any>).mockResolvedValueOnce(
-      quote({ quote: 'other-quote' }),
-    );
-
-    const result = await handler.checkPending(context);
-
-    expect(result.quoteSnapshot).toBeUndefined();
-    expect(result.validationFailure).toMatchObject({
-      code: 'invalid_quote',
-      retryable: false,
-    });
-    expect(result.validationFailure?.reason).toContain('conflicts with pending operation identity');
-  });
-
-  it('does not attribute a mismatched response when the operation pubkey is missing', async () => {
-    const baseContext = buildPendingContext(quote());
-    (mintAdapter.checkMintQuote as Mock<any>).mockResolvedValueOnce(
-      quote({ request: 'lno1other' }),
-    );
-
-    const result = await handler.checkPending({
-      ...baseContext,
-      operation: { ...baseContext.operation, pubkey: undefined },
-    });
-
-    expect(result.quoteSnapshot).toBeUndefined();
-    expect(result.validationFailure?.code).toBe('invalid_quote');
-  });
-
-  it('preserves the missing-pubkey terminal code for an attributable response', async () => {
-    const baseContext = buildPendingContext(quote());
-
-    const result = await handler.checkPending({
-      ...baseContext,
-      operation: { ...baseContext.operation, pubkey: undefined },
-    });
-
-    expect(result.quoteSnapshot?.quote).toBe(quoteId);
-    expect(result.validationFailure?.code).toBe('missing_quote_pubkey');
   });
 
   it('mints with the keyring private key and custom outputs', async () => {

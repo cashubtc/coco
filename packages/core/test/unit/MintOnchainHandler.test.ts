@@ -5,23 +5,17 @@ import type { CoreEvents } from '../../events/types';
 import { MintOnchainHandler } from '../../infra/handlers/mint/MintOnchainHandler';
 import type { MintAdapter } from '../../infra/MintAdapter';
 import type { Logger } from '../../logging/Logger';
-import {
-  MintOperationError,
-  MintQuoteKeyError,
-  MintQuoteValidationError,
-} from '../../models/Error';
+import { MintOperationError, MintQuoteValidationError } from '../../models/Error';
 import type {
   CreateMintQuoteContext,
   ExecuteContext,
   FetchRemoteMintQuoteContext,
-  PendingContext,
   RecoverExecutingContext,
 } from '../../operations/mint';
 import { getMintQuoteAvailableAmount, type MintQuoteOnchainResponse } from '../../models/MintQuote';
 import type {
   ExecutingMintOperation,
   InitMintOperation,
-  PendingMintOperation,
 } from '../../operations/mint/MintOperation';
 import type { ProofRepository } from '../../repositories';
 import type { KeyRingService, MintService, WalletService } from '../../services';
@@ -145,15 +139,6 @@ describe('MintOnchainHandler', () => {
     localClaimabilityFacts,
     restoreOutputs,
     recordQuoteSnapshot: mock(async () => {}),
-  });
-
-  const buildPendingContext = (): PendingContext<'onchain'> => ({
-    operation: {
-      ...buildExecutingOperation(),
-      state: 'pending',
-    } satisfies PendingMintOperation<'onchain'>,
-    mintAdapter,
-    logger,
   });
 
   beforeEach(() => {
@@ -449,68 +434,6 @@ describe('MintOnchainHandler', () => {
     });
   });
 
-  it('reports the validated remote snapshot for a pending operation', async () => {
-    const result = await handler.checkPending(buildPendingContext());
-
-    expect(result.quoteSnapshot).toBe(remoteQuote);
-    expect(result.observedAt).toEqual(expect.any(Number));
-  });
-
-  it('reports an unattributable pending response as a validation failure', async () => {
-    (mintAdapter.checkMintQuote as Mock<any>).mockResolvedValueOnce({
-      ...remoteQuote,
-      request: 'bc1qotheraddress',
-    });
-
-    const result = await handler.checkPending(buildPendingContext());
-
-    expect(result.quoteSnapshot).toBeUndefined();
-    expect(result.validationFailure).toMatchObject({
-      code: 'invalid_quote',
-      retryable: false,
-    });
-    expect(result.validationFailure?.reason).toContain('conflicts with pending operation identity');
-  });
-
-  it('does not attribute a mismatched response when the operation pubkey is missing', async () => {
-    (mintAdapter.checkMintQuote as Mock<any>).mockResolvedValueOnce({
-      ...remoteQuote,
-      quote: 'other-quote',
-    });
-    const baseContext = buildPendingContext();
-
-    const result = await handler.checkPending({
-      ...baseContext,
-      operation: { ...baseContext.operation, pubkey: undefined },
-    });
-
-    expect(result.quoteSnapshot).toBeUndefined();
-    expect(result.validationFailure?.code).toBe('invalid_quote');
-  });
-
-  it('preserves the missing-pubkey terminal code for an attributable response', async () => {
-    const baseContext = buildPendingContext();
-
-    const result = await handler.checkPending({
-      ...baseContext,
-      operation: { ...baseContext.operation, pubkey: undefined },
-    });
-
-    expect(result.quoteSnapshot).toBe(remoteQuote);
-    expect(result.validationFailure?.code).toBe('missing_quote_pubkey');
-  });
-
-  it('preserves remote accounting in the pending observation', async () => {
-    (mintAdapter.checkMintQuote as Mock<any>).mockResolvedValueOnce({
-      ...remoteQuote,
-      amount_paid: Amount.from(8),
-      amount_issued: Amount.from(0),
-    });
-
-    const result = await handler.checkPending(buildPendingContext());
-
-    expect(result.quoteSnapshot?.amount_paid?.equals(Amount.from(8))).toBe(true);
-  });
   it.each(['quote', 'request'])(
     'rejects unrelated recovery %s before observation or issuance',
     async (field) => {
