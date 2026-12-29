@@ -446,23 +446,51 @@ export class QuoteLifecycle {
     method: M,
     quote: MintMethodQuoteImportSnapshot<M>,
   ): Promise<MintQuote<M>> {
+    const candidate = await this.validateMintQuoteImport(mintUrl, method, quote);
+    const { quote: imported, remoteStateChanged } =
+      await this.resolveAndPersistMintQuoteObservation(candidate);
+    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
+    return imported as MintQuote<M>;
+  }
+
+  /** A legacy row can fill a missing Quote Identity, but cannot update a canonical quote. */
+  async importLegacyMintQuote(legacy: MintQuote<'bolt11'>): Promise<boolean> {
+    // Avoid a possible metadata refresh for quotes already imported on a previous startup.
+    if (await this.getMintQuoteById(legacy)) return false;
+    const candidate = await this.validateMintQuoteImport(
+      legacy.mintUrl,
+      'bolt11',
+      mintQuoteToMethodSnapshot<'bolt11'>(legacy),
+    );
+    // Resolve against the row read inside the observation transaction, including concurrent imports.
+    const { quote, remoteStateChanged, existingQuote } =
+      await this.resolveAndPersistMintQuoteObservationUnderLock(
+        candidate,
+        (existing) => existing ?? candidate,
+      );
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+    return existingQuote === null;
+  }
+
+  private async validateMintQuoteImport<M extends MintMethod>(
+    mintUrl: string,
+    method: M,
+    quote: MintMethodQuoteImportSnapshot<M>,
+  ): Promise<MintQuote> {
     const normalizedMintUrl = normalizeMintUrl(mintUrl);
     const trusted = await this.mintService.isTrustedMint(normalizedMintUrl);
     if (!trusted) {
       throw new UnknownMintError(`Mint ${normalizedMintUrl} is not trusted`);
     }
 
-    const { quote: imported, remoteStateChanged } = await this.resolveAndPersistMintQuoteSnapshot(
+    const candidate = this.mintQuoteFromSnapshot(
       normalizedMintUrl,
       method,
       this.normalizeImportedMintQuoteSnapshot(method, quote),
-      {
-        beforePersist: (resolvedQuote) => this.assertMintQuoteCapabilities(resolvedQuote),
-        validateAccounting: true,
-      },
+      true,
     );
-    this.emitMintQuoteUpdatedIfNeeded(imported, remoteStateChanged);
-    return imported as MintQuote<M>;
+    await this.assertMintQuoteCapabilities(candidate);
+    return candidate;
   }
 
   private normalizeImportedMintQuoteSnapshot<M extends MintMethod>(
@@ -491,31 +519,6 @@ export class QuoteLifecycle {
       method,
       updated_at: updatedAt ?? null,
     } as MintMethodQuoteSnapshot<M>;
-  }
-
-  private async resolveAndPersistMintQuoteSnapshot(
-    mintUrl: string,
-    method: MintMethod,
-    quote: MintMethodQuoteSnapshot,
-    options: {
-      beforePersist?: (quote: MintQuote) => Promise<void>;
-      validateAccounting?: boolean;
-    } = {},
-  ): Promise<{ quote: MintQuote; remoteStateChanged: boolean }> {
-    const canonicalQuote = this.mintQuoteFromSnapshot(
-      mintUrl,
-      method,
-      quote,
-      options.validateAccounting ?? false,
-    );
-    const resolution = await this.resolveAndPersistMintQuoteObservation(
-      canonicalQuote,
-      options.beforePersist,
-    );
-    return {
-      quote: resolution.quote,
-      remoteStateChanged: resolution.remoteStateChanged,
-    };
   }
 
   private mintQuoteFromSnapshot(
@@ -563,15 +566,11 @@ export class QuoteLifecycle {
     throw new Error(`Unsupported mint quote import method ${String(method)}`);
   }
 
-  private async resolveAndPersistMintQuoteObservation(
-    canonicalQuote: MintQuote,
-    beforePersist?: (quote: MintQuote) => Promise<void>,
-  ): Promise<{
+  private async resolveAndPersistMintQuoteObservation(canonicalQuote: MintQuote): Promise<{
     quote: MintQuote;
     remoteStateChanged: boolean;
     existingQuote: MintQuote | null;
   }> {
-    await beforePersist?.(canonicalQuote);
     return this.resolveAndPersistMintQuoteObservationUnderLock(
       canonicalQuote,
       () => canonicalQuote,
@@ -655,11 +654,9 @@ export class QuoteLifecycle {
     snapshot: MintMethodQuoteSnapshot,
     defer?: DeferPublication,
   ): Promise<MintQuote> {
-    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteSnapshot(
-      mintUrl,
-      method,
-      snapshot,
-    );
+    const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
+    const { quote, remoteStateChanged } =
+      await this.resolveAndPersistMintQuoteObservation(candidate);
     this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }

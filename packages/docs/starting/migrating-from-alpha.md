@@ -350,8 +350,9 @@ const manager = await initializeCoco({ repo, seedGetter });
 On startup:
 
 - repository initialization runs schema setup or migrations through the adapter
-- `initializeCoco()` reconciles legacy mint quote rows into mint operations
-  before watchers, processors, or mint recovery start
+- `initializeCoco()` imports a legacy BOLT11 quote only if its canonical record is missing.
+  This step runs before watchers, processors and recovery. It does not prepare a Mint
+  Operation. The processor can claim paid quotes when automatic claiming is enabled.
 
 That means alpha users should generally migrate by opening the same persisted
 data with the new package names rather than exporting and re-importing wallet
