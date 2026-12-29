@@ -50,9 +50,8 @@ export class MintScopedLock {
 }
 
 /**
- * The `MintScopedLock` key that serializes every standalone Mint Operation claim of one Mint Quote.
- * Batch Mint admission takes no Quote Identity lock; its serialized Wallet transaction chooses one
- * winner. Automatic claiming reuses the key only to identify one Quote Identity.
+ * Serializes selection of pending and automatic claims for one Mint Quote. Fresh standalone and
+ * batch claims enforce available value in their admission transactions, independently of this lock.
  */
 export function mintQuoteLockKey(quote: MintQuoteRef): string {
   return `${normalizeMintUrl(quote.mintUrl)}::${quote.method}::${quote.quoteId}`;

@@ -8,7 +8,11 @@ import {
   MintQuoteKeyError,
   MintQuoteValidationError,
 } from '../../../models/Error';
-import { mintQuoteFromBolt12Response, type MintQuote } from '../../../models/MintQuote';
+import {
+  mintQuoteFromBolt12Response,
+  mintQuoteToMethodSnapshot,
+  type MintQuote,
+} from '../../../models/MintQuote';
 import { mintQuoteObservationFromBolt12Response } from '../../../models/MintQuoteObservationFactory';
 import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
 import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
@@ -71,7 +75,9 @@ export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
   }
 
   async execute(ctx: ExecuteContext<'bolt12'>): Promise<MintExecutionResult> {
-    const quoteKey = await this.keyRingService.getMintQuoteKeyPair(ctx.operation.pubkey ?? '');
+    const quoteKey =
+      ctx.submission?.quoteKey ??
+      (await this.keyRingService.getMintQuoteKeyPair(ctx.operation.pubkey ?? ''));
     if (!quoteKey) {
       throw new MintQuoteKeyError(
         `Missing NUT-20 mint quote key for pubkey ${ctx.operation.pubkey ?? '(missing)'}`,
@@ -79,11 +85,13 @@ export class MintBolt12Handler implements MintMethodHandler<'bolt12'> {
     }
 
     const outputData = deserializeOutputData(ctx.operation.outputData);
-    const remoteQuote = await ctx.mintAdapter.checkMintQuote(
-      ctx.operation.mintUrl,
-      'bolt12',
-      ctx.operation.quoteId,
-    );
+    const remoteQuote = ctx.submission
+      ? mintQuoteToMethodSnapshot<'bolt12'>(ctx.submission.quote)
+      : await ctx.mintAdapter.checkMintQuote(
+          ctx.operation.mintUrl,
+          'bolt12',
+          ctx.operation.quoteId,
+        );
     const validationError = getReusableMintQuoteValidationError(remoteQuote, ctx.operation);
     if (validationError) throw validationError;
     const assessment = assessMintQuoteClaimability(

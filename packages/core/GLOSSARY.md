@@ -137,9 +137,10 @@ Claimability because reusable mint quotes can already be claimable before anothe
 _Avoid_: Mint quote paid state, payment status
 
 **Mint Quote Reservation**:
-Paid value from a Mint Quote that Coco has committed to an active issuance but the mint has not yet
-reported as issued. A pending Mint Operation does not reserve value; several reservations may
-coexist for a reusable Mint Quote within its claimable balance.
+Paid value committed to an executing Mint Operation or Batch Mint Member. The reservation lasts
+until Coco finalizes the operation locally or records failure on positive evidence of non-issuance.
+It remains in force even when the mint already reports the value as issued. A pending Mint Operation
+reserves no value. Several reservations may coexist within a reusable Mint Quote's claimable balance.
 _Avoid_: Remote issued amount, proof reservation, quote ownership
 
 **Quote Expiry**:

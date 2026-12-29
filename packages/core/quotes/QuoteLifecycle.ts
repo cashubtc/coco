@@ -224,12 +224,24 @@ export class QuoteLifecycle {
   private async refreshResolvedMintQuote(
     existingQuote: MintQuote,
     defer?: DeferPublication,
+    purpose: 'observe' | 'claim' = 'observe',
   ): Promise<MintQuote> {
     const handler = this.mintHandlerProvider.get(existingQuote.method);
     const refreshed = await handler.fetchRemoteQuote({
       ...this.buildDeps(),
       quote: existingQuote,
     });
+
+    // A standalone claim must stop on a contradictory response even if the ordinary
+    // observation policy would ignore it and leave an earlier paid balance in storage.
+    if (purpose === 'claim') {
+      if (!matchesMintQuoteIdentity(existingQuote, mintQuoteToMethodSnapshot(refreshed)))
+        throw new MintQuoteValidationError(`Mint quote ${existingQuote.quoteId} identity changed`);
+      if (refreshed.amountIssued.greaterThan(refreshed.amountPaid))
+        throw new MintQuoteValidationError(
+          `Mint quote ${existingQuote.quoteId} has invalid accounting`,
+        );
+    }
 
     const { quote, remoteStateChanged } =
       await this.resolveAndPersistMintQuoteObservation(refreshed);
@@ -389,6 +401,23 @@ export class QuoteLifecycle {
   }
 
   async requireMintQuoteRefForPrepare(ref: MintQuoteRef): Promise<MintQuote> {
+    const quote = await this.requireMintQuoteRef(ref);
+    this.assertMintQuoteCanPrepare(quote, `mint quote ${ref.quoteId}`);
+    return quote;
+  }
+
+  /**
+   * Return the quote identity and keyset policy for preflight. Reusable methods first commit
+   * their remote observation independently. Only the admission transaction reads the balance
+   * that authorizes issuance.
+   */
+  async requireMintQuoteForExecution(ref: MintQuoteRef): Promise<MintQuote> {
+    const quote = await this.requireMintQuoteRef(ref);
+    if (quote.method !== 'bolt11') await this.refreshResolvedMintQuote(quote, undefined, 'claim');
+    return quote;
+  }
+
+  private async requireMintQuoteRef(ref: MintQuoteRef): Promise<MintQuote> {
     const quote = await this.mintQuoteRepository.getMintQuoteById({
       mintUrl: ref.mintUrl,
       quoteId: ref.quoteId,
@@ -407,7 +436,6 @@ export class QuoteLifecycle {
       );
     }
 
-    this.assertMintQuoteCanPrepare(quote, `mint quote ${ref.quoteId}`);
     return quote;
   }
 

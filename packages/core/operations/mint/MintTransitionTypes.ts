@@ -1,7 +1,7 @@
 import type { Amount, MintKeys, Proof } from '@cashu/cashu-ts';
 import type { Counter } from '@core/models/Counter.ts';
 import type { CoreProof } from '@core/types.ts';
-import type { MintMethod } from '@core/operations/mint/MintMethodHandler.ts';
+import type { MintMethod, MintSubmission } from '@core/operations/mint/MintMethodHandler.ts';
 import type {
   ExecutingMintOperation,
   MintOperationFailure,
@@ -11,16 +11,30 @@ import type {
   TerminalMintOperation,
 } from '@core/operations/mint/MintOperation.ts';
 
-export interface PrepareMintInput {
+interface MintAllocationInput {
   operationId: string;
   mintUrl: string;
   method: MintMethod;
   quoteId: string;
-  amount: Amount;
   unit: string;
   activeKeys: MintKeys;
   seed: Uint8Array;
   now: number;
+}
+
+export interface PrepareMintInput extends MintAllocationInput {
+  amount: Amount;
+}
+
+export interface AdmitMintInput extends MintAllocationInput {
+  /** Omission claims the full balance available in the authorizing transaction. */
+  amount?: Amount;
+}
+
+export interface AdmitMintResult {
+  operation: ExecutingMintOperation;
+  submission: MintSubmission;
+  counter?: Counter;
 }
 
 export interface BeginMintExecutionInput {
@@ -34,12 +48,10 @@ export interface ApplyMintResultInput {
   now: number;
 }
 
-export interface FailMintInput {
-  operationId: string;
-  expectedState: 'pending' | 'executing';
-  failure: MintOperationFailure;
-  now: number;
-}
+export type FailMintInput = { now: number } & (
+  | { operation: PendingMintOperation; failure: MintOperationFailure }
+  | { operation: ExecutingMintOperation; initialRejection: { code: string; reason: string } }
+);
 
 export interface PrepareMintResult {
   operation: PendingMintOperation;
@@ -60,7 +72,7 @@ export interface ApplyMintResult {
   changed: boolean;
 }
 export interface FailMintResult {
-  operation: TerminalMintOperation;
+  operation: ExecutingMintOperation | TerminalMintOperation;
   changed: boolean;
 }
 export interface DeferMintRecoveryInput {

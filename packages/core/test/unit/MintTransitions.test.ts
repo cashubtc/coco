@@ -381,9 +381,8 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     );
     const failed = await runner.run((tx) =>
       tx.perform(failMint, {
-        operationId: operation.id,
-        expectedState: 'executing',
-        failure: { reason: 'late failure', observedAt: 5000 },
+        operation,
+        initialRejection: { code: '12002', reason: 'late failure' },
         now: 5000,
       }),
     );
@@ -392,6 +391,26 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       'finalized',
     );
   });
+  it('requires positive non-issuance evidence and checks it against saved outputs', async () => {
+    const operation = await executing();
+    const reject = (code: string) =>
+      runner.run((tx) =>
+        tx.perform(failMint, {
+          operation,
+          initialRejection: { code, reason: 'rejected' },
+          now: 3000,
+        }),
+      );
+    await expect(reject('12000')).rejects.toThrow('does not establish non-issuance');
+    await repositories.proofRepository.saveProofs(mintUrl, [
+      { ...proofs(operation)[0]!, mintUrl, unit: 'sat', state: 'ready' },
+    ]);
+    expect((await reject('12002')).changed).toBe(false);
+    expect((await repositories.mintOperationRepository.getById(operation.id))?.state).toBe(
+      'executing',
+    );
+  });
+
   it('reuses a prepared child ID without allocating again and rejects a different intent', async () => {
     const prepared = await runner.run((tx) => tx.perform(prepareMint, input('child')));
     const repeated = await runner.run((tx) =>

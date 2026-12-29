@@ -2523,7 +2523,7 @@ describe('MintOperationService', () => {
     expect((await operationRepo.getById(op.id))?.state).toBe('executing');
   });
 
-  it('recoverExecutingOperation fails expired attempts without re-emitting pending', async () => {
+  it('retains the request when a replay rejection cannot establish earlier non-issuance', async () => {
     const op = makeExecutingOp('exec-invalid');
     const finalizedEvents: Array<CoreEvents['mint-op:finalized']> = [];
     const failedEvents: Array<CoreEvents['mint-op:failed']> = [];
@@ -2548,16 +2548,11 @@ describe('MintOperationService', () => {
 
     const stored = await operationRepo.getById(op.id);
 
-    expect(stored?.state).toBe('failed');
+    expect(stored?.state).toBe('executing');
     expect(stored?.error).toBe(`Recovered: quote ${quoteId} expired while executing mint`);
     expect(finalizedEvents).toHaveLength(0);
     expect(pendingEvents).toHaveLength(0);
-    expect(failedEvents).toHaveLength(1);
-    expect(failedEvents[0]?.operationId).toBe(op.id);
-    expect(failedEvents[0]?.operation.state).toBe('failed');
-    expect(failedEvents[0]?.operation.terminalFailure?.reason).toBe(
-      `Recovered: quote ${quoteId} expired while executing mint`,
-    );
+    expect(failedEvents).toHaveLength(0);
   });
 
   it('retains an ambiguous executing operation when recovery finds invalid quote data', async () => {

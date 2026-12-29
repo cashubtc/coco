@@ -28,6 +28,7 @@ export async function createBatchMintHarness(
     watchers?: CocoConfig['watchers'];
     plugins?: CocoConfig['plugins'];
     processors?: CocoConfig['processors'];
+    outputDataCreator?: CocoConfig['outputDataCreator'];
     mint?: FakeBatchMint;
     /** NUT-29 settings the mint advertises when it is added. */
     nut29?: FakeBatchMint['nut29'];
@@ -41,6 +42,7 @@ export async function createBatchMintHarness(
   const repo = options.repo ?? new MemoryRepositories();
   const coco = await initializeCoco({
     repo,
+    outputDataCreator: options.outputDataCreator,
     plugins: options.plugins,
     seedGetter: async () => options.seed ?? new Uint8Array(64).fill(5),
     requestRateLimit: { disabled: true },

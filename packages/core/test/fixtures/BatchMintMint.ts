@@ -102,7 +102,7 @@ export class FakeBatchMint {
   restoredProofState: 'UNSPENT' | 'PENDING' | 'SPENT' = 'UNSPENT';
   /** The Ys of swap inputs, which `/v1/checkstate` reports as spent. */
   private readonly spentYs = new Set<string>();
-  onBatchReceived?: () => void;
+  onBatchReceived?: () => Promise<void> | void;
   private pendingIssuance?: Promise<unknown>;
   /** `legacy` verifies NUT-20 signatures as mints that predate the amended message do. */
   quoteSignatureFormat: 'amended' | 'legacy' = 'amended';
@@ -118,6 +118,9 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** Control a single-quote HTTP exchange on either side of the mint's issuance commit. */
+  onMintReceived?: () => Promise<void> | void;
+  onMintIssued?: (response: { signatures: WireSignature[] }) => Promise<void> | void;
   /** Direct, exact-input BOLT11 settlement for a stored test quote. */
   meltResponse?: { quote: string; request: string; amount: number; expiry: number };
   /** Rejections for the next restore requests, in order. */
@@ -291,6 +294,7 @@ export class FakeBatchMint {
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
     const mintMatch = path.match(/^\/v1\/mint\/(\w+)$/);
     if (mintMatch) {
+      await this.onMintReceived?.();
       const rejection = this.mintRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       if (this.hasInactiveOutput(body.outputs as WireOutput[]))
@@ -301,14 +305,15 @@ export class FakeBatchMint {
         quote_amounts: [
           Number(
             body.amount ??
-              this.quotes.get(body.quote)?.amount ??
               (body.outputs as WireOutput[]).reduce((sum, o) => sum + Number(o.amount), 0),
           ),
         ],
         outputs: body.outputs,
         signatures: [body.signature ?? null],
       });
-      return 'code' in result ? error(result.code, result.detail) : json(result);
+      if ('code' in result) return error(result.code, result.detail);
+      await this.onMintIssued?.(result);
+      return json(result);
     }
     if (path === '/v1/restore') {
       const rejection = this.restoreRejections.shift();
@@ -344,7 +349,7 @@ export class FakeBatchMint {
     error: (code: number, detail: string) => Response,
   ): Promise<Response> {
     this.batchRequests.push(structuredClone(body));
-    this.onBatchReceived?.();
+    await this.onBatchReceived?.();
     const behavior = this.batchBehaviors.shift() ?? 'issue';
     if (behavior === 'network') throw new TypeError('fetch failed');
     if (behavior === 'server') return json({ error: 'internal error' }, 500);

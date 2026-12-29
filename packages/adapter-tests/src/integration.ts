@@ -250,12 +250,13 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForOnchainQuoteAvailable(
+async function waitForReusableQuoteAvailable(
   manager: Manager,
   mintUrl: string,
   quoteId: string,
   amount: UnitAmountLike,
-): Promise<MintQuote<'onchain'>> {
+  method: 'onchain' | 'bolt12',
+): Promise<MintQuote<'onchain' | 'bolt12'>> {
   const requested = parseUnitAmount(amount).amount;
   let latest: MintQuote | undefined;
 
@@ -265,8 +266,8 @@ async function waitForOnchainQuoteAvailable(
       quoteId,
     });
 
-    if (latest.method !== 'onchain') {
-      throw new Error(`Expected onchain quote, got ${latest.method}`);
+    if (latest.method !== method) {
+      throw new Error(`Expected ${method} quote, got ${latest.method}`);
     }
 
     if (getMintQuoteAvailableAmount(latest).greaterThanOrEqual(requested)) {
@@ -277,8 +278,8 @@ async function waitForOnchainQuoteAvailable(
   }
 
   throw new Error(
-    `Onchain quote ${quoteId} did not become funded enough for ${requested.toString()}; last observed available amount: ${
-      latest && latest.method === 'onchain'
+    `${method} quote ${quoteId} did not become funded enough for ${requested.toString()}; last observed available amount: ${
+      latest && latest.method === method
         ? getMintQuoteAvailableAmount(latest).toString()
         : 'unknown'
     }`,
@@ -931,11 +932,12 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           expectAmountEquals(expect, quote.amountPaid, 0);
           expectAmountEquals(expect, quote.amountIssued, 0);
 
-          const fundedQuote = await waitForOnchainQuoteAvailable(
+          const fundedQuote = await waitForReusableQuoteAvailable(
             mgr,
             mintUrl,
             quote.quoteId,
             testAmount(12),
+            'onchain',
           );
           expect(fundedQuote.quoteId).toBe(quote.quoteId);
           expectAmountEquals(expect, fundedQuote.amountIssued, 0);
@@ -1005,7 +1007,13 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             throw new Error(`Expected onchain quote, got ${quote.method}`);
           }
 
-          await waitForOnchainQuoteAvailable(mgr, mintUrl, quote.quoteId, testAmount(12));
+          await waitForReusableQuoteAvailable(
+            mgr,
+            mintUrl,
+            quote.quoteId,
+            testAmount(12),
+            'onchain',
+          );
 
           const first = await mgr.ops.mint.prepare({
             quote,
@@ -2606,6 +2614,50 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           ...(target ? { target: { type: 'p2pk' as const, pubkey: target.pubkey } } : {}),
         });
         return manager.ops.send.execute(prepared.id);
+      }
+
+      for (const method of ['bolt11', 'bolt12', 'onchain'] as const) {
+        it(`executes a fresh ${method} claim without preparation when advertised`, async () => {
+          await withSession(
+            async (manager) => {
+              if (!(await mintSupportsMethodUnit(manager, mintUrl, 4, method, testUnit))) return;
+              const quote = await manager.quotes.mint.create(
+                method === 'onchain'
+                  ? { mintUrl, method, unit: testUnit }
+                  : { mintUrl, method, amount: testAmount(12) },
+              );
+              if (method === 'bolt11') await refreshUntilReady(manager, quote.quoteId);
+              else
+                await waitForReusableQuoteAvailable(
+                  manager,
+                  mintUrl,
+                  quote.quoteId,
+                  testAmount(12),
+                  method,
+                );
+              expect(await manager.ops.mint.listByQuote(quote)).toHaveLength(0);
+
+              const operation = await manager.ops.mint.execute(
+                method === 'bolt11' ? { quote } : { quote, amount: 7 },
+              );
+              const claimed = method === 'bolt11' ? 12 : 7;
+              expect(operation.state).toBe('finalized');
+              expect(operation.unit).toBe(testUnit);
+              expectAmountEquals(expect, operation.amount, claimed);
+              expect((await manager.ops.mint.refresh(operation.id)).state).toBe('finalized');
+              expect(await getMintTotalBalance(manager, mintUrl, testUnit)).toBe(claimed);
+              const history = await manager.history.getPaginatedHistory();
+              expect(history).toHaveLength(1);
+              const entry = history[0];
+              if (entry?.type !== 'mint') throw new Error('Expected Mint history entry');
+              expect(entry.operationId).toBe(operation.id);
+              expect(entry.state).toBe('finalized');
+              expect(entry.unit).toBe(testUnit);
+              expectAmountEquals(expect, entry.amount, claimed);
+            },
+            { processors: { mintSwapOperationProcessor: { disabled: true } } },
+          );
+        }, 30000);
       }
 
       it('claims a cached paid quote without an operation on processor startup', async () => {

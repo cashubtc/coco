@@ -107,7 +107,9 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
 
   async execute(ctx: ExecuteContext<'bolt11'>): Promise<MintExecutionResult> {
     const outputData = deserializeOutputData(ctx.operation.outputData);
-    const signingOptions = await this.getMintQuoteSigningOptions(ctx.operation.pubkey);
+    const signingOptions = ctx.submission?.quoteKey
+      ? { privkey: bytesToHex(ctx.submission.quoteKey.secretKey) }
+      : await this.getMintQuoteSigningOptions(ctx.operation.pubkey);
 
     try {
       const proofs = await ctx.wallet.mintProofs(

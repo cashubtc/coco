@@ -542,25 +542,21 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
   it('fails a bolt11 Mint on initial 12002 and lets a fresh operation claim the quote on the new keyset', async () => {
     const h = await setup();
     await h.quote({ quote: 'q', method: 'bolt11', amount: 8, amountPaid: 8 });
-    const operation = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
-      amount: 8,
-    });
+    const quote = { mintUrl, method: 'bolt11', quoteId: 'q' } as const;
+    const original = h.mint.keysetId();
     h.mint.rotateSatKeyset();
     const start = h.mint.requests.length;
 
-    const failed = await h.coco.ops.mint.execute(operation.id);
+    const failed = await h.coco.ops.mint.execute({ quote });
 
     expect(failed.state).toBe('failed');
     if (failed.state !== 'failed') throw new Error('Expected failed');
     expect(failed.terminalFailure?.code).toBe('12002');
     expect(paths(h, start)).toEqual(['/v1/mint/bolt11']);
 
-    const next = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
-      amount: 8,
-    });
-    const finalized = await h.coco.ops.mint.execute(next.id);
+    const finalized = await h.coco.ops.mint.execute({ quote });
+    expect(finalized.id).not.toBe(failed.id);
+    expect((await h.repo.counterRepository.getCounter(mintUrl, original))?.counter).toBe(1);
     expect(finalized.state).toBe('finalized');
     expect(finalized.state === 'finalized' && finalized.outputData.keep[0]?.blindedMessage.id).toBe(
       h.mint.keysetId(),
@@ -615,11 +611,7 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
         finalized.state === 'finalized' && finalized.outputData.keep[0]?.blindedMessage.id,
       ).toBe(h.mint.keysetId());
       expect((await h.coco.ops.mint.get(prepared.id))?.state).toBe('failed');
-      expect(eventsByOp.get(finalized.id)).toEqual([
-        'mint-op:pending',
-        'mint-op:executing',
-        'mint-op:finalized',
-      ]);
+      expect(eventsByOp.get(finalized.id)).toEqual(['mint-op:executing', 'mint-op:finalized']);
       expect(reentrantState).toBe('failed');
       expect(await readyAmounts(h)).toEqual([8]);
     },
@@ -628,19 +620,17 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
   it('never fails an ambiguous executing Mint on a rejected recovery replay (ADR-0018)', async () => {
     const h = await setup();
     await h.quote({ quote: 'q-ambig', method: 'bolt11', amount: 8, amountPaid: 8 });
-    const operation = await h.coco.ops.mint.prepare({
-      quote: { mintUrl, method: 'bolt11', quoteId: 'q-ambig' },
-      amount: 8,
-    });
+    const quote = { mintUrl, method: 'bolt11', quoteId: 'q-ambig' } as const;
     h.mint.mintRejections.push(outputsPending, keysetInactive);
 
-    expectMintError(
-      await h.coco.ops.mint.execute(operation.id).catch((caught: unknown) => caught),
-      outputsPending.code,
-    );
-    const stored = await h.coco.ops.mint.get(operation.id);
+    const operation = await h.coco.ops.mint.execute({ quote });
+    expect(operation.state).toBe('executing');
+    expect(h.mint.mintRejections).toEqual([keysetInactive]);
+    const stored = await h.coco.ops.mint.refresh(operation.id);
     expect(stored?.state).toBe('executing');
     expect(stored?.state === 'executing' && stored.outputData).toEqual(operation.outputData);
+    expect(h.mint.mintRejections).toHaveLength(0);
+    expect(h.eventNames()).toEqual(['mint-op:executing']);
 
     // The 12002 on replay still marked metadata stale for the next operation.
     h.mint.rotateSatKeyset();
@@ -652,6 +642,8 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
     });
     expect(paths(h, start)).toEqual([...metadataRefresh, `/v1/keys/${h.mint.keysetId()}`]);
     expect(next.outputData.keep[0]?.blindedMessage.id).toBe(h.mint.keysetId());
+    await expect(h.coco.ops.mint.execute({ quote })).rejects.toThrow('not claimable');
+    expect(await h.coco.ops.mint.listByQuote(quote)).toHaveLength(1);
   });
 
   it.each(['restore', 'checkstate'] as const)(
@@ -963,6 +955,11 @@ function keysetRejectionTests(adapter: 'memory' | 'sqlite') {
       retryable: false,
     });
     await expect(prepare()).rejects.toThrow('already tracked');
+    await expect(
+      h.coco.ops.mint.execute({
+        quote: { mintUrl, method: 'bolt11', quoteId: 'q' },
+      }),
+    ).rejects.toThrow('already tracked');
   });
 
   it('submits a pending Mint on its saved keyset while active even when another active keyset is preferred', async () => {

@@ -10,6 +10,7 @@ import type {
   MintOperation,
   PendingMintOperation,
   PendingOrLaterOperation,
+  TerminalMintOperation,
 } from './MintOperation';
 import {
   canReplaceMint,
@@ -18,14 +19,25 @@ import {
   hasPendingData,
   isTerminalOperation,
 } from './MintOperation';
-import type { MintExecutionResult, MintMethod, PendingMintCheckResult } from './MintMethodHandler';
+import type {
+  MintExecutionResult,
+  MintMethod,
+  MintSubmission,
+  PendingMintCheckResult,
+} from './MintMethodHandler';
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
 import type { EventBus } from '../../events/EventBus';
 import type { CoreEvents } from '../../events/types';
 import type { Logger } from '../../logging/Logger';
 import { generateSubId, normalizeMintUrl } from '../../utils';
-import { MintOperationError, OperationInProgressError, UnknownMintError } from '../../models/Error';
+import {
+  MintOperationError,
+  MintOperationPersistenceError,
+  OperationInProgressError,
+  ProofValidationError,
+  UnknownMintError,
+} from '../../models/Error';
 import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
 import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
@@ -41,6 +53,7 @@ import {
 } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import type { CoreTransaction, CoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import {
+  admitMint,
   prepareMint,
   beginMintExecution,
   applyMintResult,
@@ -48,7 +61,7 @@ import {
   cleanupMintInit,
   deferMintRecovery,
 } from './MintTransitions.ts';
-import type { PrepareMintResult } from './MintTransitionTypes.ts';
+import type { AdmitMintResult, PrepareMintResult } from './MintTransitionTypes.ts';
 import {
   assertUniformMintOutputKeysets,
   mintOutputPolicy,
@@ -81,6 +94,7 @@ export class MintOperationService {
       quoteLifecycle: Pick<
         QuoteLifecycle,
         | 'requireMintQuoteRefForPrepare'
+        | 'requireMintQuoteForExecution'
         | 'getMintQuote'
         | 'getPendingMintQuotes'
         | 'recordMintQuoteSnapshot'
@@ -159,6 +173,73 @@ export class MintOperationService {
     return this.recoveryLock !== null;
   }
 
+  /** One fresh claim. Recovery may see the committed request as soon as admission returns. */
+  async executeQuote(
+    ref: MintQuoteRef,
+    amount?: Amount,
+  ): Promise<ExecutingMintOperation | TerminalMintOperation> {
+    const target = {
+      mintUrl: normalizeMintUrl(ref.mintUrl),
+      method: ref.method,
+      quoteId: ref.quoteId,
+    };
+    const operationId = generateSubId();
+    await this.assertCanResolve(target);
+    if (!(await this.dependencies.mintService.isTrustedMint(target.mintUrl)))
+      throw new UnknownMintError(`Mint ${target.mintUrl} is not trusted`);
+    const quote = await this.dependencies.quoteLifecycle.requireMintQuoteForExecution(target);
+    const release = await this.acquireOperationLock(operationId);
+    try {
+      const admitted = await this.admit(operationId, quote, amount);
+      try {
+        if (admitted.counter) this.dependencies.eventBus.emit('counter:updated', admitted.counter);
+        await this.submitInitial(admitted.operation, {
+          kind: 'claim',
+          submission: admitted.submission,
+        });
+        const stored = await this.getOperation(operationId);
+        if (!stored || (stored.state !== 'executing' && !isTerminalOperation(stored)))
+          throw new Error('Missing admitted Mint Operation');
+        return stored;
+      } catch (error) {
+        throw new MintOperationPersistenceError(operationId, error);
+      }
+    } finally {
+      release();
+    }
+  }
+
+  private async admit(
+    operationId: string,
+    quote: MintQuote,
+    amount?: Amount,
+  ): Promise<AdmitMintResult> {
+    const { mintUrl, method, quoteId } = quote;
+    const release = await this.mintScopedLock.acquire(mintUrl);
+    try {
+      const inputs = await this.allocationInputs(quote);
+      return await this.runChecked(quote, (tx) =>
+        tx.perform(admitMint, { ...inputs, operationId, mintUrl, method, quoteId, amount }),
+      );
+    } finally {
+      release();
+    }
+  }
+
+  /** Fix the keyset, seed and clock outside the retryable Wallet transaction. */
+  private async allocationInputs(quote: MintQuote) {
+    const { mintUrl, unit } = quote;
+    const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(mintUrl);
+    const activeKeys = selectActiveOutputKeyset(
+      mintUrl,
+      unit,
+      metadata.keysets,
+      mintOutputPolicy([quote]),
+    );
+    const seed = await this.dependencies.loadSeed();
+    return { unit, activeKeys, seed, now: Date.now() };
+  }
+
   async prepare(quoteRef: MintQuoteRef, requestedAmount: Amount): Promise<PendingMintOperation> {
     await this.assertCanResolve(quoteRef);
     const quote = await this.dependencies.quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
@@ -175,16 +256,8 @@ export class MintOperationService {
         quote.method,
         quote.method === 'onchain' ? quote.unit : { amount, unit: quote.unit },
       );
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
-      const activeKeys = selectActiveOutputKeyset(
-        quote.mintUrl,
-        quote.unit,
-        metadata.keysets,
-        mintOutputPolicy([quote]),
-      );
-      const seed = await this.dependencies.loadSeed();
+      const inputs = await this.allocationInputs(quote);
       const operationId = generateSubId();
-      const now = Date.now();
       result = await this.runChecked(quote, (tx) =>
         tx.perform(prepareMint, {
           operationId,
@@ -192,10 +265,7 @@ export class MintOperationService {
           method: quote.method,
           quoteId: quote.quoteId,
           amount,
-          unit: quote.unit,
-          activeKeys,
-          seed,
-          now,
+          ...inputs,
         }),
       );
     } finally {
@@ -301,64 +371,80 @@ export class MintOperationService {
       }
       if (!authorization.changed || authorization.operation.state !== 'executing')
         return authorization.operation;
-      const executing = authorization.operation;
-
-      this.dependencies.eventBus.emit('mint-op:executing', {
-        mintUrl: executing.mintUrl,
-        operationId: executing.id,
-        operation: executing,
+      return await this.submitInitial(authorization.operation, {
+        kind: 'prepared',
+        restoreOnly: authorization.restoreOnly,
       });
-
-      let result: MintExecutionResult;
-      if (authorization.restoreOnly) {
-        result = { status: 'ALREADY_ISSUED' };
-      } else {
-        // Only a definitive keyset rejection of the initial mint request proves non-issuance
-        // (ADR-0018); errors during post-issuance Restore must keep the operation recoverable.
-        const handler = this.dependencies.handlerProvider.get(executing.method);
-        const wallet = await this.dependencies.walletService.getWallet(
-          executing.mintUrl,
-          executing.unit,
-        );
-        try {
-          result = await handler.execute({
-            mintAdapter: this.dependencies.mintAdapter,
-            logger: this.dependencies.logger,
-            operation: executing as any,
-            wallet,
-          });
-        } catch (e) {
-          if (e instanceof MintOperationError && isDefinitiveKeysetRejection(String(e.code))) {
-            return await this.failOperation(executing, e.message, {
-              code: String(e.code),
-              retryable: true,
-            });
-          }
-          return await this.recoverAfterExecutionError(executing, e);
-        }
-      }
-
-      try {
-        switch (result.status) {
-          case 'ISSUED':
-            return await this.finalizeIssuedOperation(executing, result.proofs);
-          case 'ALREADY_ISSUED':
-            return await this.finalizeIssuedOperation(
-              executing,
-              (await this.hasSavedOutputs(executing)) ? [] : await this.restoreOutputs(executing),
-            );
-          case 'FAILED':
-            throw new Error(result.error ?? 'Mint execution failed');
-          default: {
-            const exhaustive: never = result;
-            throw new Error(`Unexpected mint execution result: ${String(exhaustive)}`);
-          }
-        }
-      } catch (e) {
-        return await this.recoverAfterExecutionError(executing, e);
-      }
     } finally {
       releaseLock();
+    }
+  }
+
+  /** The operation lock covers publication, submission and settlement of the committed request. */
+  private async submitInitial(
+    executing: ExecutingMintOperation,
+    source:
+      | { kind: 'claim'; submission: MintSubmission }
+      | { kind: 'prepared'; restoreOnly?: boolean },
+  ): Promise<MintOperation> {
+    this.dependencies.eventBus.emit('mint-op:executing', {
+      mintUrl: executing.mintUrl,
+      operationId: executing.id,
+      // Listeners run synchronously. They must not be able to change what we sign.
+      operation: { ...executing, outputData: structuredClone(executing.outputData) },
+    });
+
+    const unresolved = (error: unknown) => {
+      // ID-based callers retain their immediate recovery attempt. A fresh call returns its ID
+      // without another issuance attempt, including when the initial response was lost.
+      if (source.kind === 'prepared') return this.recoverAfterExecutionError(executing, error);
+      return this.deferRecovery(executing, error instanceof Error ? error.message : String(error));
+    };
+    let result: MintExecutionResult;
+    if (source.kind === 'prepared' && source.restoreOnly) {
+      result = { status: 'ALREADY_ISSUED' };
+    } else {
+      const handler = this.dependencies.handlerProvider.get(executing.method);
+      const wallet = await this.dependencies.walletService.getWallet(
+        executing.mintUrl,
+        executing.unit,
+      );
+      try {
+        result = await handler.execute({
+          mintAdapter: this.dependencies.mintAdapter,
+          logger: this.dependencies.logger,
+          operation: executing,
+          submission: source.kind === 'claim' ? source.submission : undefined,
+          wallet,
+        });
+      } catch (error) {
+        // Only a rejection of issuance itself can prove non-effect. Restore and replay cannot.
+        if (error instanceof MintOperationError && isDefinitiveKeysetRejection(String(error.code)))
+          return this.failInitialSubmission(executing, error);
+        return unresolved(error);
+      }
+    }
+
+    if (result.status === 'FAILED')
+      return unresolved(new Error(result.error ?? 'Mint execution failed'));
+    let proofs: Proof[];
+    if (result.status === 'ISSUED') {
+      proofs = result.proofs;
+    } else if (await this.hasSavedOutputs(executing)) {
+      proofs = [];
+    } else {
+      try {
+        proofs = await this.restoreOutputs(executing);
+      } catch (error) {
+        return unresolved(error);
+      }
+    }
+
+    try {
+      return await this.finalizeIssuedOperation(executing, proofs);
+    } catch (error) {
+      if (error instanceof ProofValidationError) return unresolved(error);
+      throw error;
     }
   }
 
@@ -576,11 +662,10 @@ export class MintOperationService {
           await this.finalizeIssuedOperation(executing, result.proofs);
           break;
         }
-        case 'UNRESOLVED':
-          await this.deferRecovery(executing, result.error);
-          break;
         case 'REJECTED':
-          await this.failOperation(executing, result.error);
+        case 'UNRESOLVED':
+          // Rejecting a replay cannot disprove issuance by an earlier submission (ADR-0018).
+          await this.deferRecovery(executing, result.error);
           break;
       }
     } finally {
@@ -725,8 +810,7 @@ export class MintOperationService {
             : currentAssessment.claimAmount;
 
           if (!autoClaimAmount.isZero()) {
-            const autoClaim = await this.createAutoClaimOperation(refreshedQuote, autoClaimAmount);
-            claimed.push(await this.executeReadyOperation(autoClaim.id));
+            claimed.push(await this.executeQuote(refreshedQuote, autoClaimAmount));
           }
         }
       }
@@ -836,16 +920,6 @@ export class MintOperationService {
     }
   }
 
-  private async createAutoClaimOperation(
-    quote: MintQuote,
-    amount: Amount,
-  ): Promise<PendingMintOperation> {
-    return this.prepare(
-      { mintUrl: quote.mintUrl, method: quote.method, quoteId: quote.quoteId },
-      amount,
-    );
-  }
-
   /** Informational read of the shared claim facts; authorizing transitions reread them in scope. */
   private readClaimFacts(
     quote: MintQuoteRef,
@@ -931,24 +1005,14 @@ export class MintOperationService {
     return result.operation;
   }
 
-  private async failOperation(
+  private async failInitialSubmission(
     op: ExecutingMintOperation,
-    error: string,
-    options?: { code?: string; retryable?: boolean },
+    rejection: MintOperationError,
   ): Promise<MintOperation> {
     const now = Date.now();
+    const initialRejection = { code: String(rejection.code), reason: rejection.message };
     const result = await this.runChecked(op.id, (tx) =>
-      tx.perform(failMint, {
-        operationId: op.id,
-        expectedState: 'executing',
-        failure: {
-          reason: error,
-          ...(options?.code ? { code: options.code } : {}),
-          ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
-          observedAt: now,
-        },
-        now,
-      }),
+      tx.perform(failMint, { operation: op, initialRejection, now }),
     );
     if (result.changed && result.operation.state === 'failed')
       this.dependencies.eventBus.emit('mint-op:failed', {
@@ -959,9 +1023,9 @@ export class MintOperationService {
     return result.operation;
   }
 
-  private async deferRecovery(op: ExecutingMintOperation, error?: string): Promise<void> {
+  private async deferRecovery(op: ExecutingMintOperation, error?: string): Promise<MintOperation> {
     const now = Date.now();
-    await this.runChecked(op.id, (tx) =>
+    return this.runChecked(op.id, (tx) =>
       tx.perform(deferMintRecovery, { operation: op, error, now }),
     );
   }
@@ -1053,7 +1117,7 @@ export class MintOperationService {
   private async failPendingOperation(
     op: PendingMintOperation,
     terminalFailure: FailedMintOperation['terminalFailure'],
-  ): Promise<FailedMintOperation | FinalizedMintOperation> {
+  ): Promise<void> {
     if (!terminalFailure) {
       throw new Error(`Cannot fail pending operation ${op.id} without terminal failure details`);
     }
@@ -1061,8 +1125,7 @@ export class MintOperationService {
     const now = Date.now();
     const result = await this.runChecked(op.id, (tx) =>
       tx.perform(failMint, {
-        operationId: op.id,
-        expectedState: 'pending',
+        operation: op,
         failure: terminalFailure,
         now,
       }),
@@ -1073,7 +1136,6 @@ export class MintOperationService {
         operationId: op.id,
         operation: result.operation,
       });
-    return result.operation;
   }
 
   private async hasSavedOutputs(op: PendingOrLaterOperation): Promise<boolean> {

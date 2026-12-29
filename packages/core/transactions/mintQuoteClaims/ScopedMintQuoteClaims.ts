@@ -21,8 +21,8 @@ export interface MintQuoteClaimFacts {
    */
   reservedAmount: Amount;
   /**
-   * Every standalone Mint Operation for the quote, ordered by createdAt then ID. Nonterminal ones
-   * keep claiming the quote; fixed-amount quotes admit no second standalone operation at all.
+   * Every standalone Mint Operation for the quote, ordered by createdAt then ID. A new BOLT11
+   * claim also checks that any prior operation is eligible for replacement.
    */
   standaloneOperations: MintOperation[];
   /** Every Batch Mint Operation with a member for the quote, ordered by createdAt then ID. */

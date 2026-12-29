@@ -64,6 +64,17 @@ export class MintQuoteKeyError extends Error {
   }
 }
 
+/** A claim was admitted. Recover by this ID after storage is available again. */
+export class MintOperationPersistenceError extends Error {
+  constructor(
+    readonly operationId: string,
+    cause: unknown,
+  ) {
+    super(`Could not persist or read the outcome of Mint Operation ${operationId}`, { cause });
+    this.name = 'MintOperationPersistenceError';
+  }
+}
+
 export class DerivationIndexExhaustedError extends Error {
   readonly purpose: KeypairPurpose;
 

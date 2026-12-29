@@ -22,6 +22,7 @@ import type {
 import type { MintAdapter } from '../../infra/MintAdapter';
 import type { UnitAmount } from '../../amounts.ts';
 import type { MintQuote } from '../../models/MintQuote';
+import type { Keypair } from '../../models/Keypair';
 
 type OptionalImportQuoteMetadata<T extends MintQuoteBaseResponse> = Omit<
   T,
@@ -145,8 +146,16 @@ export interface FetchRemoteMintQuoteContext<
   quote: MintQuote<M>;
 }
 
+/** Ephemeral inputs checked together at admission. Never stored on the operation or published. */
+export interface MintSubmission<M extends MintMethod = MintMethod> {
+  quote: MintQuote<M>;
+  quoteKey?: Keypair;
+}
+
 export interface ExecuteContext<M extends MintMethod = MintMethod> {
   operation: ExecutingMintOperation<M>;
+  /** Fresh claims already have an attributable observation and, for locked quotes, a signing key. */
+  submission?: MintSubmission<M>;
   wallet: Wallet;
   mintAdapter: MintAdapter;
   logger?: Logger;
@@ -155,7 +164,7 @@ export interface ExecuteContext<M extends MintMethod = MintMethod> {
 export interface RecoverExecutingContext<
   M extends MintMethod = MintMethod,
 > extends ExecuteContext<M> {
-  /** Canonical observation already committed by the owning coordinator; avoids a second poll. */
+  /** A committed observation may already establish that BOLT11 recovery needs Restore. */
   observedQuote?: MintQuote<M>;
   restoreOutputs(): Promise<Proof[]>;
   /** The coordinator persists observations before recovery advances the operation. */

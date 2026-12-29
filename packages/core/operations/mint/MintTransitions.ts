@@ -1,10 +1,15 @@
 import { Amount } from '@cashu/cashu-ts';
 import { assertSameUnit, normalizeUnit } from '@core/amounts.ts';
-import { MintQuoteKeyError, ProofValidationError } from '@core/models/Error.ts';
+import {
+  MintQuoteKeyError,
+  MintQuoteValidationError,
+  ProofValidationError,
+} from '@core/models/Error.ts';
 import { getMintQuoteAmount, type MintQuote } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
 import {
   canReplaceMint,
+  isDefinitiveKeysetRejection,
   getOutputProofSecrets,
   isTerminalOperation,
   type ExecutingMintOperation,
@@ -26,10 +31,13 @@ import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 import {
+  assessMintQuoteClaim,
   claimabilityFacts,
   holdsAtomicQuote,
 } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import type {
+  AdmitMintInput,
+  AdmitMintResult,
   ApplyMintResultInput,
   ApplyMintResult,
   PrepareMintResult,
@@ -40,6 +48,47 @@ import type {
   FailMintInput,
   PrepareMintInput,
 } from './MintTransitionTypes.ts';
+
+/**
+ * Admit exactly one new standalone claim. The coordinator checks ordinary authority over the
+ * quote in this same scope. The executing row itself reserves the amount until local settlement.
+ */
+export const admitMint = defineTransition<AdmitMintInput, AdmitMintResult>(async (tx, input) => {
+  const { operationId, method, quoteId } = input;
+  const mintUrl = normalizeMintUrl(input.mintUrl);
+  if (
+    (await tx.mintOperations.getById(operationId)) ||
+    (await tx.batchMintOperations.getById(operationId)) ||
+    (await tx.mintSwapOperations.getByChild('mint', operationId))
+  )
+    throw new Error(`Mint operation ID ${operationId} is already in use`);
+
+  const quote = await tx.mintQuotes.getMintQuote(mintUrl, method, quoteId);
+  if (!quote)
+    throw new MintQuoteValidationError(`Mint quote ${quoteId} for ${method} was not found`);
+  assertSameUnit(quote.unit, input.unit, `Mint quote ${quoteId}`);
+  const facts = await tx.mintQuoteClaims.getFacts(quote);
+  const assessment = assessMintQuoteClaim(quote, facts, input.amount);
+  const amount = assessment.claimAmount;
+  if (assessment.status !== 'claimable' || !amount || amount.isZero())
+    throw new MintQuoteValidationError(
+      `Mint quote ${quoteId} is not claimable for the requested amount`,
+    );
+  if (method === 'bolt11') {
+    // Keep an earlier prepared plan or non-replaceable failure authoritative during the transition.
+    const sibling = facts.standaloneOperations.find((op) => !canReplaceMint(op));
+    if (sibling)
+      throw new MintQuoteValidationError(
+        `Mint quote ${quoteId} is already tracked by operation ${sibling.id}`,
+      );
+  }
+  await tx.mintMetadata.assertCanMint(mintUrl, method, quote.unit, amount);
+  const { plan, counter, quoteKey } = await allocateMint(tx, quote, { ...input, amount });
+  const operation: ExecutingMintOperation = { ...plan, state: 'executing' };
+  assertMintOutputPlan(operation);
+  await tx.mintOperations.create(operation);
+  return { operation, submission: { quote, quoteKey }, counter };
+});
 
 /** Persist the complete output plan and its counter allocation in the caller's transaction. */
 export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>(
@@ -95,46 +144,56 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
           `Mint quote ${quote.quoteId} is already claimed by Batch Mint Operation ${batch.id} in state ${batch.state}`,
         );
     }
-    const pubkey = quote.pubkey;
-    if (
-      (quote.method !== 'bolt11' && !pubkey) ||
-      (pubkey && !(await tx.keypairs.getMintQuoteKey(pubkey)))
-    ) {
-      throw new MintQuoteKeyError('Missing NUT-20 mint quote key');
-    }
-    const allocation = await tx.outputs.allocate({
-      mintUrl,
-      unit,
-      activeKeys: input.activeKeys,
-      policy: mintOutputPolicy([quote]),
-      seed: input.seed,
-      keepAmount: input.amount,
-      sendAmount: Amount.zero(),
-    });
-    if (allocation.outputData.keep.length === 0)
-      throw new Error('Failed to create deterministic outputs for mint operation');
+    const { plan, counter } = await allocateMint(tx, quote, input);
     const operation: PendingMintOperation = {
-      id: input.operationId,
-      mintUrl,
-      method: input.method,
-      methodData: existing?.methodData ?? {},
-      quoteId: quote.quoteId,
-      amount: input.amount,
-      unit,
-      request: quote.request,
-      expiry: quote.expiry,
-      pubkey,
-      outputData: allocation.outputData,
+      ...plan,
+      methodData: existing?.methodData ?? plan.methodData,
+      createdAt: existing?.createdAt ?? plan.createdAt,
       state: 'pending',
-      createdAt: existing?.createdAt ?? input.now,
-      updatedAt: input.now,
     };
     assertMintOutputPlan(operation);
     if (existing) await tx.mintOperations.update(operation);
     else await tx.mintOperations.create(operation);
-    return { operation, counter: allocation.counter, changed: true };
+    return { operation, counter, changed: true };
   },
 );
+
+/** Allocate only after the caller has established authority and the exact claim amount. */
+async function allocateMint(tx: CoreTransaction, quote: MintQuote, input: PrepareMintInput) {
+  const { mintUrl, pubkey } = quote;
+  const unit = normalizeUnit(quote.unit);
+  const quoteKey = pubkey ? await tx.keypairs.getMintQuoteKey(pubkey) : undefined;
+  if ((quote.method !== 'bolt11' || pubkey) && !quoteKey) {
+    throw new MintQuoteKeyError('Missing NUT-20 mint quote key');
+  }
+  const allocation = await tx.outputs.allocate({
+    mintUrl,
+    unit,
+    activeKeys: input.activeKeys,
+    policy: mintOutputPolicy([quote]),
+    seed: input.seed,
+    keepAmount: input.amount,
+    sendAmount: Amount.zero(),
+  });
+  if (allocation.outputData.keep.length === 0)
+    throw new Error('Failed to create deterministic outputs for mint operation');
+  const plan = {
+    id: input.operationId,
+    mintUrl,
+    method: input.method,
+    methodData: {},
+    quoteId: quote.quoteId,
+    amount: input.amount,
+    unit,
+    request: quote.request,
+    expiry: quote.expiry,
+    pubkey,
+    outputData: allocation.outputData,
+    createdAt: input.now,
+    updatedAt: input.now,
+  };
+  return { plan, counter: allocation.counter, quoteKey: quoteKey ?? undefined };
+}
 
 /**
  * Ordinary issuance requires current trust before reserving paid quote value. If committed mint
@@ -152,8 +211,7 @@ export const beginMintExecution = defineTransition<
   const reservation = await tx.perform(reserveMintQuoteForExecution, input);
   if (!reservation.inactiveKeysetIds) return reservation;
   return tx.perform(failMint, {
-    operationId: operation.id,
-    expectedState: 'pending',
+    operation,
     failure: {
       reason: `Output keyset ${reservation.inactiveKeysetIds.join(', ')} is inactive`,
       code: 'output_keyset_inactive',
@@ -271,18 +329,34 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
   },
 );
 
-/** Call only with positive non-issuance evidence; transport/validation failures remain recoverable. */
+/** Only an unsubmitted plan or a definitive rejection of the first submission can release value. */
 export const failMint = defineTransition<FailMintInput, FailMintResult>(async (tx, input) => {
-  const current = await requireOperation(tx, input.operationId);
+  const current = await requireOperation(tx, input.operation.id);
+  if (current.state === 'init' || !sameRequest(current, input.operation))
+    throw new Error('Mint failure does not match persisted request');
   if (isTerminalOperation(current)) return { operation: current, changed: false };
-  if (current.state !== input.expectedState)
+  if (current.state !== input.operation.state)
     throw new Error(`Cannot fail operation ${current.id} in state ${current.state}`);
+  let failure;
+  if ('initialRejection' in input) {
+    if (current.state !== 'executing' || !isDefinitiveKeysetRejection(input.initialRejection.code))
+      throw new Error('Mint rejection does not establish non-issuance');
+    // Even partial evidence from an independent Wallet Restore contradicts non-issuance.
+    const saved = await tx.proofs.getProofsBySecrets(
+      current.mintUrl,
+      getOutputProofSecrets(current),
+    );
+    if (saved.length) return { operation: current, changed: false };
+    failure = { ...input.initialRejection, retryable: true, observedAt: input.now };
+  } else {
+    failure = input.failure;
+  }
   const operation: FailedMintOperation = {
     ...current,
     state: 'failed',
     updatedAt: input.now,
-    error: input.failure.reason,
-    terminalFailure: input.failure,
+    error: failure.reason,
+    terminalFailure: failure,
   };
   await tx.mintOperations.update(operation);
   return { operation, changed: true };
@@ -296,13 +370,15 @@ export const cleanupMintInit = defineTransition<string, void>(async (tx, operati
 });
 
 /** Preserve the executing reservation and exact request after inconclusive recovery. */
-export const deferMintRecovery = defineTransition<DeferMintRecoveryInput, void>(
+export const deferMintRecovery = defineTransition<DeferMintRecoveryInput, MintOperation>(
   async (tx, input) => {
     const current = await requireOperation(tx, input.operation.id);
-    if (current.state !== 'executing') return;
+    if (current.state !== 'executing') return current;
     if (!sameRequest(current, input.operation))
       throw new Error('Mint recovery does not match persisted request');
-    await tx.mintOperations.update({ ...current, updatedAt: input.now, error: input.error });
+    const operation = { ...current, updatedAt: input.now, error: input.error };
+    await tx.mintOperations.update(operation);
+    return operation;
   },
 );
 
@@ -312,7 +388,7 @@ async function requireOperation(tx: CoreTransaction, id: string): Promise<MintOp
   return operation;
 }
 
-function sameRequest(a: Exclude<MintOperation, { state: 'init' }>, b: ExecutingMintOperation) {
+function sameRequest(a: PendingOrLaterOperation, b: PendingOrLaterOperation) {
   return (
     a.mintUrl === b.mintUrl &&
     a.method === b.method &&

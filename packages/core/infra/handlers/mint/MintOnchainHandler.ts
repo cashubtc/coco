@@ -13,6 +13,7 @@ import {
 } from '../../../models/Error';
 import {
   mintQuoteFromOnchainResponse,
+  mintQuoteToMethodSnapshot,
   type MintQuote,
   type MintQuoteOnchainResponse,
 } from '../../../models/MintQuote';
@@ -65,7 +66,9 @@ export class MintOnchainHandler implements MintMethodHandler<'onchain'> {
   }
 
   async execute(ctx: ExecuteContext<'onchain'>): Promise<MintExecutionResult> {
-    const quoteKey = await this.keyRingService.getMintQuoteKeyPair(ctx.operation.pubkey ?? '');
+    const quoteKey =
+      ctx.submission?.quoteKey ??
+      (await this.keyRingService.getMintQuoteKeyPair(ctx.operation.pubkey ?? ''));
     if (!quoteKey) {
       throw new MintQuoteKeyError(
         `Missing NUT-20 mint quote key for pubkey ${ctx.operation.pubkey ?? '(missing)'}`,
@@ -73,11 +76,13 @@ export class MintOnchainHandler implements MintMethodHandler<'onchain'> {
     }
 
     const outputData = deserializeOutputData(ctx.operation.outputData);
-    const remoteQuote = await ctx.mintAdapter.checkMintQuote(
-      ctx.operation.mintUrl,
-      'onchain',
-      ctx.operation.quoteId,
-    );
+    const remoteQuote = ctx.submission
+      ? mintQuoteToMethodSnapshot<'onchain'>(ctx.submission.quote)
+      : await ctx.mintAdapter.checkMintQuote(
+          ctx.operation.mintUrl,
+          'onchain',
+          ctx.operation.quoteId,
+        );
     const validationError = getReusableMintQuoteValidationError(remoteQuote, ctx.operation);
     if (validationError) throw validationError;
     const assessment = assessMintQuoteClaimability(

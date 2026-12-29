@@ -1,20 +1,64 @@
 # Mint Operations
 
-Mint operations track quote-backed issuance from operation preparation through
-proof redemption. They are durable so apps can wait for remote payment, recover
-after crashes, and avoid losing issued proofs.
+A Mint Quote tracks payment. A Mint Operation records a claim against that
+quote. Creating a quote saves the payment request. A fresh standalone claim
+enters history when Coco commits its exact outputs and reserves the amount.
 
-Bare quote creation is durable quote state, not a value movement. It does not
-create history; history starts when an operation exists.
+## Claim paid value
+
+Automatic claiming is enabled by default. To control when and how much you claim,
+set `processors.mintOperationProcessor.autoClaimMintQuotes` to `false` when
+initializing Coco. Otherwise the processor can claim the remaining balance.
+
+For a paid BOLT11 invoice, refresh the stored quote if the watcher has not
+observed payment yet. Then claim its full amount.
+
+```ts
+const quote = await coco.quotes.mint.refresh({ mintUrl, quoteId });
+const claim = await coco.ops.mint.execute({ quote });
+await saveClaimId(claim.id);
+
+if (claim.state === 'executing') {
+  // Recover this exact request, including after a restart.
+  const latest = await coco.ops.mint.refresh(claim.id);
+  console.log(latest.state);
+}
+```
+
+`quote` can also be a `MintQuoteRef` containing `{ mintUrl, method, quoteId }`.
+Pass an optional `AmountLike` in the quote's unit. BOLT11 requires the full,
+unreserved invoice amount. Coco refreshes BOLT12 and on-chain quotes before
+admission. For these reusable quotes, pass a positive partial amount or omit
+`amount` to claim all available value. Expiry alone does not prevent redemption.
+
+Admission rejects an unpaid or unavailable claim without allocating outputs,
+advancing counters or creating a history entry. A quote observation already
+committed remains visible. After admission the result includes the operation ID
+and its stored state. `finalized` means the Wallet has the proofs. A definitive
+rejection can return `failed`. An ambiguous response leaves the request
+`executing` with its reservation intact. If storage fails after admission,
+`MintOperationPersistenceError.operationId` identifies the saved request.
+
+::: warning Each call requests a new claim
+Do not automatically retry `execute({ quote, amount })` after losing a result.
+Coco generates the ID. Use `refresh(id)` or `finalize(id)` to recover that claim.
+If you lost the ID, inspect `coco.ops.mint.listByQuote({ mintUrl, quoteId })`
+before deciding whether to claim again. Multiple claims can share a quote and amount.
+
+For example, if a 10 sat claim against a 30 sat offer finalized before the result
+was lost, recovering it by ID leaves 20 sats available. Calling
+`execute({ quote, amount: 10 })` again can claim another 10 sats under a new ID.
+:::
 
 ## API Surface (`coco.ops.mint`)
 
 The operation lifecycle API is exposed through `coco.ops.mint`:
 
+- `execute({ quote, amount? })` admits and submits a new standalone claim
 - `prepare({ quote, amount })` prepares a pending mint operation from an
   existing canonical quote or quote ref. Reusable onchain quotes require
   `amount` because one quote can fund multiple operations.
-- `execute(operationOrId)` redeems a paid quote and returns the terminal state
+- `execute(operationOrId)` resumes an existing operation
 - `checkPayment(operationId)` checks the remote quote state for a pending
   operation
 - `refresh(operationId)` checks or recovers an operation and returns the latest
@@ -102,43 +146,42 @@ after reload without creating or loading a mint operation:
 `mint-quote:updated` is emitted when a quote is created/imported or remote
 settlement state changes. Stable metadata-only updates do not emit. Importing a
 quote can therefore start watcher interest, but it does not create history or a
-mint operation; call `coco.ops.mint.prepare(...)` when you want to redeem it.
+mint operation. Use `coco.ops.mint.execute({ quote })` to claim paid value manually.
 Use `coco.on('mint-quote:updated', ...)` for live application quote state, and
 use `mint-op:finalized`, `mint-op:failed`, or `coco.ops.mint.finalize(...)` for
 issuance completion.
 
 For BOLT11 quotes, the invoice is available at `quote.request`. For reusable
-onchain quotes, the address/payment request is also available at `quote.request`
-and claimable balance is derived from `quote.amountPaid -
-quote.amountIssued`.
+onchain quotes, the address/payment request is also available at `quote.request`.
+The reusable balance available to a new claim is
+`max(0, paid − max(issued, locally finalized) − reserved)`.
+Count standalone operations and each matching batch member. An executing claim
+reserves its amount until local finalization or proven non-issuance, even when
+the mint already reports that amount as issued.
 
 ## Operation States
 
-Mint operations progress through the following states:
+Fresh explicit and automatic standalone claims start at `executing` and emit
+`mint-op:executing` after commit. Only prepared operations emit `mint-op:pending`.
 
 | State       | Description                                                                    |
 | ----------- | ------------------------------------------------------------------------------ |
-| `init`      | Local mint intent exists before a quote snapshot is attached                   |
+| `init`      | Legacy intent without allocated outputs                                        |
 | `pending`   | Quote and deterministic output data are persisted; payment may settle remotely |
 | `executing` | Quote redemption or recovery is in progress                                    |
 | `finalized` | Quote was issued and proofs were saved or recovered                            |
-| `failed`    | Quote reached a terminal non-issued state, such as expiry                      |
-
-```
-init -> pending -> executing -> finalized
-          ^          |
-          +----------+-> failed
-```
+| `failed`    | Coco has positive evidence that this operation issued no proofs                |
 
 ## Lifecycle Actions
 
-| Action                      | Valid input state                                       | Resulting state                                 | Use when                                                       |
-| --------------------------- | ------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
-| `prepare(...)`              | canonical quote                                         | `pending`                                       | You are ready to track a quote as a mint operation.            |
-| `checkPayment(operationId)` | `pending`                                               | latest remote observation; may queue redemption | You want to update UI after the invoice may have been paid.    |
-| `execute(operationOrId)`    | `pending`                                               | `finalized` or `failed`                         | You know the quote is payable and want to redeem it now.       |
-| `refresh(operationId)`      | any, actively checks `pending` and recovers `executing` | latest stored state                             | You are showing stale persisted state or a recovery screen.    |
-| `finalize(operationId)`     | `pending`, `executing`, or terminal                     | terminal state when possible                    | You want one explicit call to settle or recover the operation. |
+| Action                        | Valid input state                                       | Resulting state                                 | Use when                                                       |
+| ----------------------------- | ------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
+| `execute({ quote, amount? })` | claimable quote                                         | `executing`, `finalized` or `failed`            | You want to make a new claim.                                  |
+| `prepare(...)`                | canonical quote                                         | `pending`                                       | You are ready to track a quote as a mint operation.            |
+| `checkPayment(operationId)`   | `pending`                                               | latest remote observation; may queue redemption | You want to update UI after the invoice may have been paid.    |
+| `execute(operationOrId)`      | `pending`                                               | `finalized` or `failed`                         | You know the quote is payable and want to redeem it now.       |
+| `refresh(operationId)`        | any, actively checks `pending` and recovers `executing` | latest stored state                             | You are showing stale persisted state or a recovery screen.    |
+| `finalize(operationId)`       | `pending`, `executing`, or terminal                     | terminal state when possible                    | You want one explicit call to settle or recover the operation. |
 
 With the default mint watcher and processor enabled, apps usually do not need to
 poll `refresh()` in the happy path. BOLT11 mint quotes and reusable onchain mint
@@ -191,7 +234,7 @@ const refreshed = await coco.quotes.mint.refresh({
   quoteId: quote.quoteId,
 });
 
-const claimable = refreshed.amountPaid.subtract(refreshed.amountIssued);
+const remotelyAvailable = refreshed.amountPaid.subtract(refreshed.amountIssued);
 ```
 
 To mint part of the available balance explicitly, prepare an operation with the
@@ -214,8 +257,8 @@ await coco.ops.mint.finalize(second.id);
 
 BOLT12 uses the same quote-first flow. A fixed amount on a BOLT12 quote is
 encoded into the reusable offer and constrains each payer payment, but it does
-not constrain the later mint operation amount. Always pass the amount you want
-to mint from the currently claimable quote balance.
+not constrain the later mint operation amount. Pass an explicit amount to claim
+part of the balance.
 
 ```ts
 const quote = await coco.quotes.mint.create({

@@ -1,12 +1,9 @@
 /**
- * State machine for mint operations:
- *
- * init -> pending -> executing -> finalized
- *                    +-> failed
+ * Fresh claims start at executing. Previously prepared operations can also reach executing.
  *
  * - init: Legacy quote-bound intent without outputs, cleaned up during recovery
  * - pending: Output allocation and intent persisted atomically; quote may now settle remotely
- * - executing: Exact issuance authorized; quote balance reserved until its outcome is known
+ * - executing: Exact issuance authorized and quote balance reserved until local settlement
  * - finalized: Exact output proofs and local issuance committed atomically
  * - failed: Operation reached a terminal non-issued state (for example, invalid quote data)
  */

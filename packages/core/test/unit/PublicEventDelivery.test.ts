@@ -138,13 +138,13 @@ describe.each(['memory', 'sqlite'] as const)('public event delivery (%s)', (adap
     },
   );
 
-  it('lets a plugin execute the pending Mint Operation during automatic claiming', async () => {
+  it('lets a plugin join the executing Mint Operation during automatic claiming', async () => {
     const nested = Promise.withResolvers<MintOperation>();
     await start(true, [
       {
-        name: 'claim-pending',
+        name: 'join-claim',
         onReady(ctx) {
-          return ctx.once('mint-op:pending', async ({ operationId }) => {
+          return ctx.once('mint-op:executing', async ({ operationId }) => {
             nested.resolve(ctx.ops.mint.execute(operationId));
             await nested.promise;
           });
