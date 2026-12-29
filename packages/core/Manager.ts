@@ -83,14 +83,9 @@ import {
   PaymentRequestsApi,
 } from './api';
 import { PluginHost } from './plugins/PluginHost.ts';
-import type { MintMethodQuoteSnapshot } from './operations/mint';
 import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
-import {
-  getMintQuoteAmount,
-  isStatefulMintQuote,
-  mintQuoteToMethodSnapshot,
-} from './models/MintQuote.ts';
+import { isStatefulMintQuote } from './models/MintQuote.ts';
 import { assessMintQuoteClaimability } from './models/MintQuoteClaimability.ts';
 import {
   RepositoryCoreTransactionRunner,
@@ -644,8 +639,7 @@ export class Manager {
     // Initialize plugin system (must complete before watchers for extensions to be available)
     await this.initPlugins(plugins);
 
-    // Reconcile legacy mint quote rows into mint operations before any watcher,
-    // processor, or mint recovery path starts.
+    // Make legacy quotes visible to startup discovery before any background owner starts.
     await this.reconcileLegacyMintQuotes();
 
     // Activate the selected owners once, in the established startup order.
@@ -682,6 +676,10 @@ export class Manager {
     await this.paymentRequestReceiveService.recoverPendingAttempts();
   }
 
+  /**
+   * Import missing canonical BOLT11 quotes without preparing Mint Operations.
+   * Only newly stored quote IDs appear in `reconciled`. Existing quotes are `skipped`.
+   */
   async reconcileLegacyMintQuotes(
     mintUrl?: string,
   ): Promise<{ reconciled: string[]; skipped: string[] }> {
@@ -690,13 +688,9 @@ export class Manager {
     const quotes = await this.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
 
     for (const quote of quotes) {
-      if (!isStatefulMintQuote(quote)) {
-        skipped.push(quote.quote);
-        continue;
-      }
-
-      if (assessMintQuoteClaimability(quote).status === 'complete') {
-        skipped.push(quote.quote);
+      const { quoteId } = quote;
+      if (!isStatefulMintQuote(quote) || assessMintQuoteClaimability(quote).status === 'complete') {
+        skipped.push(quoteId);
         continue;
       }
 
@@ -704,42 +698,25 @@ export class Manager {
       if (!trusted) {
         this.logger.debug('Skipping legacy mint quote reconciliation for untrusted mint', {
           mintUrl: quote.mintUrl,
-          quoteId: quote.quote,
+          quoteId,
         });
-        skipped.push(quote.quote);
-        continue;
-      }
-
-      const existing = await this.mintOperationService.getOperationByQuote(
-        quote.mintUrl,
-        quote.method,
-        quote.quoteId,
-      );
-      if (existing && existing.state !== 'init') {
-        skipped.push(quote.quote);
+        skipped.push(quoteId);
         continue;
       }
 
       try {
-        const imported = await this.quoteLifecycle.importMintQuote(
-          quote.mintUrl,
-          'bolt11',
-          mintQuoteToMethodSnapshot(quote) as MintMethodQuoteSnapshot<'bolt11'>,
-        );
-        const amount = getMintQuoteAmount(imported);
-        if (!amount) {
-          throw new Error(`Legacy mint quote ${imported.quoteId} does not have a fixed amount`);
+        if (await this.quoteLifecycle.importLegacyMintQuote(quote)) {
+          reconciled.push(quoteId);
+        } else {
+          skipped.push(quoteId);
         }
-
-        const operation = await this.mintOperationService.prepare(imported, amount);
-        reconciled.push(operation.quoteId);
       } catch (err) {
         this.logger.warn('Failed to reconcile legacy mint quote', {
           mintUrl: quote.mintUrl,
-          quoteId: quote.quote,
+          quoteId,
           err,
         });
-        skipped.push(quote.quote);
+        skipped.push(quoteId);
       }
     }
 

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Amount } from '@cashu/cashu-ts';
 import { initializeCoco } from '@cashu/coco-core';
+import { v2MintWallet, type V2MintRow } from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
 import { legacyMintPlan, v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { SqlStorageRepositories } from '../repositories.ts';
 import {
@@ -1431,6 +1432,41 @@ itWithDatabase(
     expect(restored?.state === 'executing' && restored.startingAmountIssued?.isZero()).toBe(true);
   },
 );
+
+async function seedV2MintWallet(db: SqlDatabase) {
+  // The stop ID is exclusive. v2.0.1 shipped through 037_mint_quote_accounting.
+  await ensureSchemaUpTo(db, '038_keypair_derivation_allocations');
+  const wallet = v2MintWallet();
+  for (const [table, rows] of Object.entries(wallet.tables)) {
+    for (const row of rows) {
+      const columns = Object.keys(row);
+      await db.run(
+        `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+        Object.values(row).map((value) => (typeof value === 'boolean' ? Number(value) : value)),
+      );
+    }
+  }
+  return wallet;
+}
+
+it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () => {
+  const legacy = new Database(':memory:');
+  let reopened: Database | undefined;
+  try {
+    const wallet = await seedV2MintWallet(createBunSqlDatabase(legacy));
+    reopened = Database.deserialize(legacy.serialize());
+    const db = createBunSqlDatabase(reopened);
+    expect((await getMigrationIds(db)).at(-1)).toBe('037_mint_quote_accounting');
+    expect(await db.all('SELECT * FROM coco_cashu_proofs')).toMatchObject(
+      wallet.tables.coco_cashu_proofs,
+    );
+    const rows = await db.all<V2MintRow>('SELECT * FROM coco_cashu_mint_operations');
+    await wallet.check(rows, new SqlStorageRepositories({ database: db }), expect);
+  } finally {
+    reopened?.close();
+    legacy.close();
+  }
+});
 
 describe('Batch Mint migration', () => {
   itWithDatabase(
