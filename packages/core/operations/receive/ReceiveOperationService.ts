@@ -36,7 +36,6 @@ import { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import {
   createReceiveOperation,
-  receiveStatus,
   type ReceiveOperation,
   type ReceiveOperationSource,
   type InitReceiveOperation,
@@ -165,10 +164,10 @@ export class ReceiveOperationService {
         this.deps.eventBus.emit('receive-op:prepared', {
           mintUrl: prepared.operation.mintUrl,
           operationId: prepared.operation.id,
-          operation: receiveStatus(prepared.operation),
+          operation: prepared.operation,
         }),
       );
-      return receiveStatus(prepared.operation);
+      return prepared.operation;
     });
   }
 
@@ -188,7 +187,7 @@ export class ReceiveOperationService {
     const id = typeof operationOrId === 'string' ? operationOrId : operationOrId.id;
     return this.locked(id, async (publications) => {
       const current = await this.require(id);
-      if (current.state === 'finalized') return receiveStatus(current);
+      if (current.state === 'finalized') return current;
       if (current.state !== 'prepared')
         throw new ReceiveOperationConflictError(
           id,
@@ -239,7 +238,7 @@ export class ReceiveOperationService {
         // A competing recovery or a lost response may already have committed this exact request.
         await this.tryRecover(id, publications);
         const recovered = await this.require(id);
-        if (recovered.state === 'finalized') return receiveStatus(recovered);
+        if (recovered.state === 'finalized') return recovered;
         throw error;
       }
       return this.apply(executing, received, publications);
@@ -393,7 +392,7 @@ export class ReceiveOperationService {
     );
     if (!result) throw new ProofValidationError('Receive result is incomplete');
     this.publishApplied(publications, result);
-    return receiveStatus(result.operation);
+    return result.operation;
   }
 
   private async openRemote(operation: ReceiveOperation) {
@@ -444,17 +443,16 @@ export class ReceiveOperationService {
     });
   }
 
-  async getOperation(operationId: string) {
-    const operation = await this.deps.operations.getById(operationId);
-    return operation && receiveStatus(operation);
+  getOperation(operationId: string) {
+    return this.deps.operations.getById(operationId);
   }
-  async getPendingOperations() {
-    return (await this.deps.operations.getPending()).map(receiveStatus);
+  getPendingOperations() {
+    return this.deps.operations.getPending();
   }
   async getPreparedOperations(): Promise<PreparedReceiveOperation[]> {
-    return (await this.deps.operations.getByState('prepared'))
-      .filter((operation): operation is PreparedReceiveOperation => operation.state === 'prepared')
-      .map(receiveStatus);
+    return (await this.deps.operations.getByState('prepared')).filter(
+      (operation): operation is PreparedReceiveOperation => operation.state === 'prepared',
+    );
   }
   isOperationLocked(operationId: string) {
     return this.operationLocks.isLocked(operationId);
@@ -496,7 +494,7 @@ export class ReceiveOperationService {
         this.deps.eventBus.emit('proofs:saved', {
           mintUrl: result.operation.mintUrl,
           keysetId,
-          proofs: proofs.map(({ spend_info, ...proof }) => proof),
+          proofs,
         }),
       );
     if (result.spentSecrets.length)
@@ -511,7 +509,7 @@ export class ReceiveOperationService {
       this.deps.eventBus.emit('receive-op:finalized', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
-        operation: receiveStatus(result.operation),
+        operation: result.operation,
       }),
     );
   }
@@ -521,7 +519,7 @@ export class ReceiveOperationService {
       this.deps.eventBus.emit('receive-op:rolled-back', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
-        operation: receiveStatus(operation),
+        operation,
       }),
     );
   }

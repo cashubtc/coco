@@ -29,7 +29,6 @@ import type {
 import {
   assertSameReceiveRequest,
   authorizedInputs,
-  swapInput,
   type ReceiveAuthorization,
 } from './ReceiveSwap.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -190,8 +189,6 @@ export const applyReceiveResult = defineTransition(
     });
     const finalized: FinalizedReceiveOperation = {
       ...current,
-      // History projects the stored inputs directly, including after interrupted issuance.
-      inputProofs: current.inputProofs.map(swapInput),
       state: 'finalized',
       revision: (current.revision ?? 0) + 1,
       updatedAt: input.updatedAt,
@@ -215,7 +212,6 @@ export const failReceiveExecution = defineTransition(
     }
     const failed: RolledBackReceiveOperation = {
       ...current,
-      inputProofs: current.inputProofs.map(swapInput),
       state: 'rolled_back',
       revision: input.expectedRevision + 1,
       updatedAt: input.updatedAt,
@@ -244,7 +240,6 @@ export const cancelReceive = defineTransition(
       );
     const cancelled: RolledBackReceiveOperation = {
       ...current,
-      inputProofs: current.inputProofs.map(swapInput),
       state: 'rolled_back',
       revision: (current.revision ?? 0) + 1,
       updatedAt: input.updatedAt,

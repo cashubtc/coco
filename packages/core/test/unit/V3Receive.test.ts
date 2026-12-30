@@ -96,12 +96,10 @@ it('retains the bearer key until the allocated Receive swap is signed and sends 
   expect(saved.inputProofs[0]?.spend_info).toEqual(bearer.spend_info);
   expect(saved.inputProofs[0]?.witness).toBeUndefined();
   const [output] = saved.outputData.keep;
-  const statuses = [
-    prepared,
-    await api.get(prepared.id),
-    await api.listPrepared(),
-    await api.execute(prepared),
-  ];
+  expect(prepared).toEqual(saved);
+  expect(await api.get(prepared.id)).toEqual(saved);
+  expect(await api.listPrepared()).toEqual([saved]);
+  const finalized = await api.execute(prepared);
   expect(committed).toMatchObject([
     { state: 'executing', inputProofs: [{ witness: expect.any(String) }] },
   ]);
@@ -115,12 +113,17 @@ it('retains the bearer key until the allocated Receive swap is signed and sends 
     'secret',
     'witness',
   ]);
-  expect(events).toHaveLength(3);
-  const visible = JSON.stringify({ events, statuses, swaps });
-  expect(visible).not.toMatch(/spend_info|spendInfo|discard|private metadata/);
-  expect(visible).not.toContain(bearer.spend_info.k);
-  expect(visible).not.toContain(output!.spendInfo!.k!);
-  expect(visible).not.toContain(output!.blindingFactor);
+  expect(events).toMatchObject([
+    { operation: saved },
+    { proofs: [{ spend_info: output!.spendInfo }] },
+    { operation: finalized },
+  ]);
+  expect(finalized.outputData).toEqual(saved.outputData);
+  const wire = JSON.stringify(swaps);
+  expect(wire).not.toMatch(/spend_info|spendInfo|discard|private metadata/);
+  expect(wire).not.toContain(bearer.spend_info.k);
+  expect(wire).not.toContain(output!.spendInfo!.k!);
+  expect(wire).not.toContain(output!.blindingFactor);
   expect((await repo.proofRepository.getAvailableProofs(receiveMint))[0]?.spend_info).toEqual(
     output!.spendInfo,
   );
@@ -154,7 +157,7 @@ it('never signs an executing request missing its v3 authorization during recover
   await api.recovery.run();
   expect(swaps).toHaveLength(0);
   expect((await api.get(saved.id))?.state).toBe('executing');
-  expect(JSON.stringify(await api.listInFlight())).not.toContain(bearer.spend_info.k);
+  expect(await api.listInFlight()).toMatchObject([{ inputProofs: saved.inputProofs }]);
 });
 
 it('resumes before signing, then replays the exact committed Swap after SQLite restarts', async () => {
