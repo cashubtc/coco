@@ -120,6 +120,27 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     expect(await owner()).toBeNull();
   });
 
+  it('rejects a changed payment request before dispatch or admission of a remainder', async () => {
+    const remote = await fund();
+    const pending = await prepare(6);
+    const request = remote.request;
+    remote.request = 'different-request';
+    await expect(h.coco.ops.mint.execute(pending.id)).rejects.toThrow('changed identity');
+    expect(await owner()).toBe(pending.id);
+    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('pending');
+    expect(submissions()).toHaveLength(0);
+
+    remote.request = request;
+    expect((await h.coco.ops.mint.execute(pending.id)).state).toBe('finalized');
+    const before = await counter();
+    remote.request = 'different-request';
+    await expect(prepare(4)).rejects.toThrow('changed identity');
+    expect((await h.coco.quotes.mint.get(ref()))?.request).toBe(request);
+    expect(await owner()).toBeNull();
+    expect(await counter()).toBe(before);
+    expect(submissions()).toHaveLength(1);
+  });
+
   it('checks a possible remainder after outside issuance before allocating another plan', async () => {
     const remote = await fund('a', 50, 20);
     const first = await prepare(30);

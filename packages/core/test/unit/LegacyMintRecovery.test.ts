@@ -177,6 +177,20 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(9);
   });
 
+  it('stops restoring old plans when the mint loses trust during the first Restore', async () => {
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE quoteId IS NOT 'reusable'");
+    mint.restoreResponse = (response) => {
+      database.run('UPDATE coco_cashu_mints SET trusted = 0');
+      return response;
+    };
+    const h = await open(false);
+    expect(mint.requests.filter(({ path }) => path === '/v1/restore')).toHaveLength(1);
+    expect(submissions()).toEqual([]);
+    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
+    expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('pending');
+    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
+  });
+
   it('retains the original pending rows through unavailable Restore, including explicit checks', async () => {
     mint.restoreBehavior = 'unavailable';
     const h = await open(false);
