@@ -127,7 +127,7 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     expect((await prepare()).state).toBe('pending');
   });
 
-  it('excludes terminal batch requests from legacy recovery and counts only finalized value', async () => {
+  it('protects an unassigned batch and counts only finalized value', async () => {
     for (const [state, amount] of [
       ['finalized', 5],
       ['executing', 10],
@@ -140,9 +140,8 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     const facts = await runner.run((tx) => tx.mintQuoteClaims.getFacts(quote));
     expect(facts.finalizedAmount.toString()).toBe('5');
     expect(facts.reservation).toEqual({
-      kind: 'legacy',
-      standalone: [],
-      firstExecutingId: 'executing',
+      kind: 'unassigned',
+      id: 'executing',
     });
     const differentMethod = await runner.run((tx) =>
       tx.mintQuoteClaims.getFacts({ ...quote, method: 'bolt11' }),

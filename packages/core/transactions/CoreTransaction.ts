@@ -50,7 +50,7 @@ export interface CoreTransaction {
   >;
   readonly mintOperations: Pick<
     MintOperationRepository,
-    'getById' | 'getByQuoteId' | 'create' | 'update' | 'delete'
+    'getById' | 'getByQuoteId' | 'create' | 'update' | 'delete' | 'deleteArchivedOutputs'
   >;
   readonly mintQuotes: Pick<MintQuoteRepository, 'getMintQuote' | 'getMintQuoteById'>;
   readonly meltOperations: Pick<

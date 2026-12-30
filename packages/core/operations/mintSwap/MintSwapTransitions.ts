@@ -147,22 +147,19 @@ async function children(tx: CoreTransaction, parent: MintSwapOperation) {
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'source');
   if (!destination.outputData?.keep.length || destination.outputData.send.length)
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'destination');
-  if (destination.state === 'pending' || destination.state === 'executing') {
-    // Older Mint Swaps pinned their exact child IDs before the reservation column existed.
-    // Only the active parent may adopt its sole matching child while validating both legs.
+  if (
+    (destination.state === 'pending' || destination.state === 'executing') &&
+    !(await tx.mintQuoteClaims.isReservedBy(destination, destination.id))
+  ) {
+    // Only the active parent may adopt its exact child if the quote was missing during upgrade.
     const { reservation } = await tx.mintQuoteClaims.getFacts(destination);
     if (
-      reservation.kind === 'legacy' &&
-      !isMintSwapQuiescentState(parent.state) &&
-      reservation.standalone.length === 1 &&
-      reservation.standalone[0]?.id === destination.id &&
-      (!reservation.firstExecutingId || reservation.firstExecutingId === destination.id)
-    ) {
-      if (!(await tx.mintQuoteClaims.reserve(destination, destination.id)))
-        throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    } else if (reservation.kind !== 'reserved' || reservation.id !== destination.id) {
+      isMintSwapQuiescentState(parent.state) ||
+      reservation.kind !== 'unassigned' ||
+      reservation.standalone?.id !== destination.id ||
+      !(await tx.mintQuoteClaims.reserve(destination, destination.id))
+    )
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    }
   }
   return { source, destination, canonical };
 }

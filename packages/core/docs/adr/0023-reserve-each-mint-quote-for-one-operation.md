@@ -41,16 +41,32 @@ covers a crash between settlement and publication.
 
 ## Upgrade and consequences
 
-Install the reservation column offline. Backfill an executing request only when every quote
-exists and no other unfinished request overlaps it. Older versions could return a submitted
-request to pending. An empty reservation with outstanding work therefore permits only recovery.
-Preserve existing requests, proofs, keys and [allocated positions](0019-never-lower-or-reclaim-allocated-positions.md).
+Classify pending and executing requests offline, before assigning any reservations. Preserve
+each uncontested request and reserve all its quotes together. If a canonical row is missing,
+only recovery can acquire the reservation once the quote exists. Older releases could return
+a submitted draw to pending. Move an unreserved pending reusable draw to executing so ordinary
+recovery checks its saved and restorable outputs even at zero balance. Keep a pending request
+that already owns its reservation as pending.
 
-Check saved and restorable standalone outputs even at zero balance. Settle signed requests
-first. Keep partial or unavailable evidence unresolved. For replay, prioritize executing
-requests, then pending plans by creation time and ID. Adopt the original ID and outputs
-atomically. Batches retain [their exact replay rules](0016-model-batch-minting-as-a-standalone-atomic-operation.md).
-Each settlement leaves any other outstanding work protected across restart.
+When several requests share a quote, archive their output sets and remove their operations,
+batch members and matching reservations in the same upgrade transaction. Keep a batch whole
+even if only one member overlaps. Preserve the exact destination child referenced by a Mint
+Swap. Keep terminal history, canonical quotes, proofs, keys and
+[allocated positions](0019-never-lower-or-reclaim-allocated-positions.md). Retired IDs disappear
+from operation history. This removes the need to order old requests or arbitrate between them
+during ordinary issuance.
+
+At startup, before automatic claiming, check each archived set with NUT-09 Restore for trusted
+mints. Import a complete set of unspent proofs and delete its entry in one transaction. Delete
+an entry on a well-formed empty response too. Leave incomplete, invalid or unavailable results
+for the next startup. Archived outputs never authorize issuance or reserve a quote. Refresh the
+affected quotes so new draws can use the remaining balance without relying on retired history.
+
+This is a one-time exception to [the evidence rule](0018-release-operation-owned-value-only-on-positive-evidence.md)
+and [exact batch replay](0016-model-batch-minting-as-a-standalone-atomic-operation.md). An empty
+Restore can precede a late signature. We accept losing targeted recovery in that window. A
+separate Wallet Restore may find the proof. Normal pending and executing requests retain their
+existing recovery guarantees.
 
 A caller choosing each withdrawal amount needs automatic claiming disabled and must finish
 one draw before preparing the next. An abandoned plan or an ambiguous batch can hold quotes

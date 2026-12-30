@@ -233,68 +233,14 @@ async function getMintQuoteReservationStatus(
   return assessment.status;
 }
 
-/**
- * Older Wallets could put a submitted request back into pending. Adopt only the saved plan.
- * Positive proof evidence takes priority over replay order and available balance.
- */
-export const adoptLegacyMint = defineTransition<
-  { operation: PendingMintOperation | ExecutingMintOperation; signed: boolean; now: number },
-  ExecutingMintOperation | null
->(async (tx, { operation, signed, now }) => {
-  const current = await requireOperation(tx, operation.id);
-  if (
-    (current.state !== 'pending' && current.state !== 'executing') ||
-    current.state !== operation.state ||
-    !sameRequest(current, operation)
-  )
-    return null;
-  const facts = await tx.mintQuoteClaims.getFacts(current);
-  const { reservation } = facts;
-  if (reservation.kind !== 'legacy' || !reservation.standalone.some((op) => op.id === current.id))
-    return null;
-  const quote = await tx.mintQuotes.getMintQuote(current.mintUrl, current.method, current.quoteId);
-  if (!quote) return null;
-  assertMintOutputPlan(current);
-  if (!signed) {
-    await tx.mintMetadata.assertTrusted(current.mintUrl);
-    const first = reservation.firstExecutingId ?? reservation.standalone[0]?.id;
-    if (
-      first !== current.id ||
-      quote.request !== current.request ||
-      quote.unit !== current.unit ||
-      !hasSameMintQuoteOwnership(current.method, quote.pubkey, current.pubkey)
-    )
-      return null;
-    // A wallet Restore may have committed between the remote check and this transaction.
-    if (
-      (await tx.proofs.getProofsBySecrets(current.mintUrl, getOutputProofSecrets(current))).length
-    )
-      return null;
-    if (current.state === 'pending') {
-      if (
-        assessMintQuoteClaimability(quote, {
-          finalizedAmount: facts.finalizedAmount,
-          requestedAmount: current.amount,
-        }).status !== 'claimable'
-      )
-        return null;
-      if (current.method !== 'bolt11' && !current.pubkey) return null;
-      if (current.pubkey && !(await tx.keypairs.getMintQuoteKey(current.pubkey))) return null;
-      const inactive = await tx.mintMetadata.findInactiveKeysets(
-        current.mintUrl,
-        current.unit,
-        getOutputKeysetIds(current.outputData),
-        mintOutputPolicy([quote]),
-      );
-      if (inactive.length) return null;
-    }
-  }
-  if (!(await tx.mintQuoteClaims.reserve(current, current.id))) return null;
-  if (current.state === 'executing') return current;
-  const executing: ExecutingMintOperation = { ...current, state: 'executing', updatedAt: now };
-  await tx.mintOperations.update(executing);
-  return executing;
-});
+/** Archive rows are immutable and can only be created by an offline upgrade. */
+export const applyArchivedMintOutputs = defineTransition(
+  async (tx, input: { id: string; mintUrl: string; proofs: CoreProof[] }) => {
+    await tx.mintMetadata.assertTrusted(input.mintUrl);
+    if (!(await tx.mintOperations.deleteArchivedOutputs(input.id)) || !input.proofs.length) return;
+    return tx.proofs.importRestored(input.mintUrl, input.proofs);
+  },
+);
 
 /** Exact output proofs and finalized issuance commit together. Remote accounting is not fabricated. */
 export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintResult>(

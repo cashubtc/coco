@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { Amount } from '@cashu/cashu-ts';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { v2MintWallet } from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
@@ -77,131 +78,252 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     mint.requests
       .filter(({ path }) => path === '/v1/mint/bolt12')
       .map(({ body }) => (body as { outputs: Array<{ B_: string }> }).outputs[0]!.B_);
-  function originalOutput(id: string): string {
+  function storedOutput(id: string) {
     const row = wallet.tables.coco_cashu_mint_operations.find((row) => row.id === id)!;
-    return JSON.parse(row.outputDataJson!).keep[0].blindedMessage.B_;
+    return JSON.parse(row.outputDataJson!).keep[0];
   }
 
-  it.each([true, false])(
-    'keeps the residual 4 for the second 8-sat plan across restart with automatic claiming %s',
-    async (auto) => {
-      let h = await open(auto);
-      expect(await h.coco.ops.mint.get('init')).toBeNull();
-      for (const id of [
-        'pending-stale',
-        'pending-issued',
-        'pending-paid',
-        'executing',
-        'sibling-a',
-      ])
-        expect((await h.coco.ops.mint.get(id))?.state).toBe('finalized');
-      expect((await h.coco.ops.mint.get('pending-unpaid'))?.state).toBe('pending');
-      expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('pending');
-      expect(submissions()).toEqual([originalOutput('sibling-a')]);
-      h = await open(auto);
-      expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
-      await expect(h.coco.ops.mint.prepare({ quote: reusable, amount: 4 })).rejects.toMatchObject({
-        reason: 'quote_busy',
-      });
-      expect(submissions()).toHaveLength(1);
-      mint.quotes.get('reusable')!.amountPaid += 4;
-      await h.coco.quotes.mint.refresh(reusable);
-      if (!auto) await h.coco.ops.mint.recovery.run();
-      await h.coco.waitForMintOperationProcessor();
-      expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('finalized');
-      expect(submissions()).toEqual([originalOutput('sibling-a'), originalOutput('sibling-b')]);
-      expect((await h.coco.ops.mint.listByQuote(reusable)).map((op) => op.id).sort()).toEqual([
-        'finalized',
-        'sibling-a',
-        'sibling-b',
-      ]);
-      expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(
-        9,
-      );
-    },
-  );
+  function originalOutput(id: string): string {
+    return storedOutput(id).blindedMessage.B_;
+  }
 
-  it('settles signed plans even when an earlier request cannot be funded', async () => {
+  function onlyReusableQuote() {
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE quoteId != 'reusable'");
+    database.run("DELETE FROM coco_cashu_canonical_mint_quotes WHERE quoteId != 'reusable'");
+    database.run('DELETE FROM coco_cashu_mint_quotes');
+  }
+  const archived = (h: BatchMintHarness) => h.repo.mintOperationRepository.listArchivedOutputs();
+  const checked = (id: string) =>
+    mint.requests.filter(
+      ({ path, body }) =>
+        path === '/v1/restore' &&
+        (body as { outputs: { B_: string }[] }).outputs.some((o) => o.B_ === originalOutput(id)),
+    );
+
+  it('discards empty Restore results once and lets the caller choose a fresh draw', async () => {
+    let h = await open(false);
+    expect(await h.coco.ops.mint.get('init')).toBeNull();
+    for (const id of ['pending-stale', 'pending-issued', 'pending-paid', 'executing'])
+      expect((await h.coco.ops.mint.get(id))?.state).toBe('finalized');
+    expect((await h.coco.ops.mint.get('pending-unpaid'))?.state).toBe('pending');
+    expect((await h.coco.ops.mint.listByQuote(reusable)).map((op) => op.id)).toEqual(['finalized']);
+    expect(await archived(h)).toEqual([]);
+    expect(submissions()).toEqual([]);
+    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
+    // A signature that appears after the empty result no longer has a targeted Restore.
+    wallet.sign('sibling-b');
+    mint.quotes.get('reusable')!.amountIssued += 8;
+    h = await open(false);
+    for (const id of ['sibling-a', 'sibling-b']) {
+      expect(checked(id)).toHaveLength(1);
+      expect(await h.coco.ops.mint.get(id)).toBeNull();
+      expect(await h.coco.history.getHistoryEntryById('mint:' + id)).toBeNull();
+    }
+    expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(9);
+    const plan = await h.coco.ops.mint.prepare({ quote: reusable, amount: 4 });
+    expect(plan.outputData.keep[0]!.blindedMessage.B_).not.toBe(originalOutput('sibling-a'));
+    expect((await h.coco.ops.mint.execute(plan.id)).state).toBe('finalized');
+
+    // The seed scan can still find the late signature within its gap limit.
+    const before = (await h.coco.wallet.balances.total()).spendable;
+    await h.coco.wallet.restore(mintUrl);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(before.toNumber() + 8);
+    expect(await h.coco.ops.mint.get('sibling-b')).toBeNull();
+  });
+
+  it('restores a signed sibling before automatically claiming only the remaining four sats', async () => {
+    onlyReusableQuote();
+    database.run(
+      "UPDATE coco_cashu_mint_operations SET state = 'executing' WHERE id = 'sibling-b'",
+    );
     wallet.sign('sibling-b');
     mint.quotes.get('reusable')!.amountIssued += 8;
     const h = await open();
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
+    expect(await archived(h)).toEqual([]);
+    expect(submissions()).toHaveLength(1);
+    expect(submissions()).not.toContain(originalOutput('sibling-a'));
+    expect(submissions()).not.toContain(originalOutput('sibling-b'));
+    expect(
+      (await h.coco.ops.mint.listByQuote(reusable)).map((op) => op.amount.toNumber()).sort(),
+    ).toEqual([4, 8]);
+    expect(mint.requests.indexOf(checked('sibling-b')[0]!)).toBeLessThan(
+      mint.requests.findIndex((r) => r.path === '/v1/mint/bolt12'),
+    );
+    expect((await (await open()).coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
+    expect(checked('sibling-b')).toHaveLength(1);
+  });
+
+  it('refreshes an archived quote with no local issuance history before preparing a replacement', async () => {
+    onlyReusableQuote();
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE id='finalized'");
+    database.run('DELETE FROM coco_cashu_proofs');
+    database.run(
+      "UPDATE coco_cashu_canonical_mint_quotes SET amountIssued = '0' WHERE quoteId='reusable'",
+    );
+    wallet.sign('sibling-a');
+    const h = await open();
+    expect(mint.quotes.get('reusable')!.amountIssued).toBe(20);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
+    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
+  });
+
+  it('imports an overlapping batch once as a single output set and never replays either request', async () => {
+    onlyReusableQuote();
+    const db = new SqliteDb({ database });
+    await ensureSchemaUpTo(db, '049_archive_mint_outputs');
+    const repo = new SqlStorageRepositories({ database: db });
+    const quote = await repo.mintQuoteRepository.getMintQuoteById(reusable);
+    if (quote?.method !== 'bolt12') throw new Error('Missing fixture quote');
+    const other = mint.addQuote({
+      quote: 'other',
+      method: 'bolt12',
+      unit: 'sat',
+      amountPaid: 4,
+      amountIssued: 4,
+      pubkey: quote.pubkey,
+    });
+    await repo.mintQuoteRepository.upsertMintQuote({
+      ...quote,
+      quote: 'other',
+      quoteId: 'other',
+      request: other.request,
+      amountPaid: Amount.from(4),
+      amountIssued: Amount.zero(),
+    });
+    // The old batch drew 4 sats from each member into one 8-sat output.
+    database.exec(`
+      INSERT INTO coco_cashu_batch_mint_operations(id,mintUrl,method,unit,state,createdAt,updatedAt,outputDataJson)
+        SELECT 'batch',mintUrl,method,unit,'executing',createdAt,updatedAt,outputDataJson
+        FROM coco_cashu_mint_operations WHERE id='sibling-b';
+      DELETE FROM coco_cashu_mint_operations WHERE id='sibling-b';
+      INSERT INTO coco_cashu_batch_mint_members(operationId,ordinal,mintUrl,quoteId,amount,request,pubkey)
+        SELECT 'batch',CASE quoteId WHEN 'reusable' THEN 0 ELSE 1 END,mintUrl,quoteId,'4',request,pubkey
+        FROM coco_cashu_canonical_mint_quotes;
+      UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='batch';
+    `);
+    wallet.sign('sibling-b');
+    mint.quotes.get('reusable')!.amountIssued += 4;
+    const h = await open(false);
+    expect(await h.coco.ops.mint.batch.get('batch')).toBeNull();
+    expect(await h.coco.ops.mint.get('sibling-a')).toBeNull();
+    expect(database.query('SELECT * FROM coco_cashu_batch_mint_members').all()).toEqual([]);
+    expect(mint.batchRequests).toEqual([]);
+    expect(submissions()).toEqual([]);
+    expect(checked('sibling-b')).toHaveLength(1);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(16);
+    for (const quoteId of ['reusable', 'other'])
+      expect(
+        await h.repo.mintQuoteRepository.getMintQuoteReservation({ ...reusable, quoteId }),
+      ).toBeNull();
+    expect(await archived(h)).toEqual([]);
+  });
+
+  it('keeps a partially restored plan until every signature is available and unspent', async () => {
+    onlyReusableQuote();
+    // Use two separately allocated positions from the fixture for one 16-sat draw.
+    const ids = ['sibling-b', 'pending-paid'];
+    database.run(
+      "UPDATE coco_cashu_mint_operations SET amount='16', outputDataJson=? WHERE id='sibling-b'",
+      [JSON.stringify({ keep: ids.map(storedOutput), send: [] })],
+    );
+    for (const id of ids) wallet.sign(id);
+    const remote = mint.quotes.get('reusable')!;
+    remote.amountIssued = remote.amountPaid = 24;
+    mint.restoreBehavior = 'partial';
+    let h = await open(false);
+    expect((await archived(h)).map(({ id }) => id)).toEqual(['sibling-b']);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+    mint.restoreBehavior = 'all';
+    mint.restoredProofState = 'PENDING';
+    h = await open(false);
+    expect(await archived(h)).toHaveLength(1);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+    mint.restoredProofState = 'UNSPENT';
+    h = await open(false);
+    expect(await archived(h)).toEqual([]);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(24);
+    expect(submissions()).toEqual([]);
+  });
+
+  it('rolls archive deletion back with a failed proof write and retries once on restart', async () => {
+    onlyReusableQuote();
+    wallet.sign('sibling-b');
+    mint.quotes.get('reusable')!.amountIssued += 8;
+    await ensureSchemaUpTo(new SqliteDb({ database }), '049_archive_mint_outputs');
+    database.exec(`CREATE TRIGGER reject_proofs BEFORE INSERT ON coco_cashu_proofs
+      BEGIN SELECT RAISE(ABORT, 'storage failure'); END;`);
+    let h = await open(false);
+    expect((await archived(h)).map((row) => row.id)).toEqual(['sibling-b']);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+    database.run('DROP TRIGGER reject_proofs');
+    h = await open(false);
+    expect(await archived(h)).toEqual([]);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(16);
+    expect(checked('sibling-a')).toHaveLength(1);
+    expect(checked('sibling-b')).toHaveLength(2);
+  });
+
+  it('recovers a lone pending reusable request at zero balance under its original ID', async () => {
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE id='sibling-a'");
+    wallet.sign('sibling-b');
+    const remote = mint.quotes.get('reusable')!;
+    remote.amountPaid = remote.amountIssued = 16;
+    const h = await open(false);
     expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('finalized');
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
     expect(await h.repo.proofRepository.getProofsByOperationId(mintUrl, 'sibling-b')).toHaveLength(
       1,
     );
     expect(submissions()).toEqual([]);
-    await expect(h.coco.ops.mint.prepare({ quote: reusable, amount: 4 })).rejects.toMatchObject({
-      reason: 'quote_busy',
-    });
-    expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(9);
+    expect(await archived(h)).toEqual([]);
   });
 
-  it('prioritizes an executing request over an older pending plan', async () => {
-    database.run(
-      "UPDATE coco_cashu_mint_operations SET state = 'executing' WHERE id = 'sibling-b'",
-    );
-    const h = await open(false);
-    expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('finalized');
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
-    expect(submissions()).toEqual([originalOutput('sibling-b')]);
-    await expect(h.coco.ops.mint.prepare({ quote: reusable, amount: 4 })).rejects.toMatchObject({
-      reason: 'quote_busy',
-    });
-  });
-
-  it('reconstructs a missing invoice but waits for a canonical reusable quote', async () => {
+  it('recovers a missing invoice without requiring a canonical reusable quote to restore archived proofs', async () => {
     database.run(
       "DELETE FROM coco_cashu_canonical_mint_quotes WHERE quoteId IN ('paid', 'reusable')",
     );
+    wallet.sign('sibling-a');
     const h = await open(false);
     expect((await h.coco.ops.mint.get('pending-paid'))?.state).toBe('finalized');
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
     expect(await h.coco.quotes.mint.get(reusable)).toBeNull();
+    expect(await archived(h)).toEqual([]);
+    expect(checked('sibling-a')).toHaveLength(1);
     expect(submissions()).toEqual([]);
-    await h.persist('reusable');
-    await expect(h.coco.ops.mint.prepare({ quote: reusable, amount: 4 })).rejects.toMatchObject({
-      reason: 'quote_busy',
-    });
-    await h.coco.ops.mint.recovery.run();
-    expect(submissions()).toEqual([originalOutput('sibling-a')]);
   });
 
-  it('leaves old requests intact without contacting an untrusted mint', async () => {
+  it('retains the archive for untrusted mints and rechecks trust before each request', async () => {
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE quoteId != 'reusable'");
     database.run('UPDATE coco_cashu_mints SET trusted = 0');
-    const h = await open();
+    let h = await open(false);
     expect(mint.requests).toHaveLength(0);
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
-    expect((await h.coco.ops.mint.get('pending-stale'))?.state).toBe('pending');
-    expect((await h.coco.ops.mint.get('executing'))?.state).toBe('executing');
-    expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(9);
-  });
-
-  it('stops restoring old plans when the mint loses trust during the first Restore', async () => {
-    database.run("DELETE FROM coco_cashu_mint_operations WHERE quoteId IS NOT 'reusable'");
+    expect(await archived(h)).toHaveLength(2);
+    database.run('UPDATE coco_cashu_mints SET trusted = 1');
     mint.restoreResponse = (response) => {
       database.run('UPDATE coco_cashu_mints SET trusted = 0');
       return response;
     };
-    const h = await open(false);
+    h = await open(false);
     expect(mint.requests.filter(({ path }) => path === '/v1/restore')).toHaveLength(1);
+    expect(await archived(h)).toHaveLength(2);
     expect(submissions()).toEqual([]);
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
-    expect((await h.coco.ops.mint.get('sibling-b'))?.state).toBe('pending');
-    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
   });
 
-  it('retains the original pending rows through unavailable Restore, including explicit checks', async () => {
+  it('retries unavailable and malformed Restore responses on startup without submitting archived plans', async () => {
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE quoteId != 'reusable'");
+    wallet.sign('sibling-a');
+    mint.quotes.get('reusable')!.amountIssued += 8;
     mint.restoreBehavior = 'unavailable';
-    const h = await open(false);
-    await h.coco.ops.mint.checkPayment('pending-stale');
-    await h.coco.ops.mint.execute('sibling-a');
-    expect((await h.coco.ops.mint.get('pending-stale'))?.state).toBe('pending');
-    expect((await h.coco.ops.mint.get('sibling-a'))?.state).toBe('pending');
-    expect(submissions()).toEqual([]);
+    let h = await open(false);
+    expect(await archived(h)).toHaveLength(2);
     mint.restoreBehavior = 'all';
-    await h.coco.ops.mint.recovery.run();
-    expect((await h.coco.ops.mint.get('pending-stale'))?.state).toBe('finalized');
-    expect(submissions()).toEqual([originalOutput('sibling-a')]);
+    mint.restoreResponse = ({ outputs }) => ({ outputs, signatures: [] });
+    h = await open(false);
+    expect(await archived(h)).toHaveLength(1);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+    mint.restoreResponse = undefined;
+    h = await open(false);
+    expect(await archived(h)).toEqual([]);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(16);
+    expect(submissions()).toEqual([]);
   });
 });

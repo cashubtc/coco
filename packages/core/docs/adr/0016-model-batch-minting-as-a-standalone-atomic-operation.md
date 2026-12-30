@@ -16,6 +16,10 @@ Automatic claiming is the main consumer and may afterwards claim still-claimable
 individually. Members keep per-quote mint history entries so batching does not change what a
 Wallet's history shows.
 
+The [reservation upgrade](0023-reserve-each-mint-quote-for-one-operation.md#upgrade-and-consequences)
+retires older batches that overlap another outstanding request. Their combined output sets are
+checked through Restore alone. The following replay rules apply to batches kept as operations.
+
 ## Recovery through exact replay
 
 Operation Recovery first finalizes from a complete set of locally saved proofs. Otherwise it replays

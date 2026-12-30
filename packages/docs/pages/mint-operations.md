@@ -225,12 +225,29 @@ rechecked for trusted mints, and executing operations are recovered by checking
 whether deterministic outputs were saved or can be restored. This runs even with
 automatic claiming disabled.
 
-Wallets upgraded with several outstanding requests for a quote can still show
-multiple unfinished operations. Recovery checks the original outputs for signatures,
-including on old pending requests, before replaying eligible requests one at a time.
-An underfunded or ambiguous request can block new claims indefinitely. Keep its ID
-and resume it after funding or when the mint is reachable again. Use
-`ops.mint.recovery.run()` to revisit the outstanding standalone requests.
+### Upgrading wallets with outstanding requests
+
+Close older writers before upgrading core and storage together. A single outstanding
+request keeps its ID and outputs. A pending reusable draw from an older release may
+already have reached the mint. Coco recovers it as `executing` and checks its outputs
+even at zero balance. Use `ops.mint.recovery.run()` to retry an unresolved draw.
+
+If several unfinished requests share a quote, the upgrade moves their output data
+to a Restore archive. The old operations and their history entries disappear. This
+includes an entire batch if any member overlaps. A Mint Swap keeps its exact
+destination child. The upgrade preserves the quotes and never reuses output positions.
+
+Before automatic claiming starts, Coco checks the archived outputs at trusted mints.
+A complete set of unspent proofs is saved once. **A successful empty Restore deletes
+the archived data too.** If the mint signs later, targeted recovery has ended and
+[Wallet Restore](./bip39.md#restore) may be needed. Unavailable, partial or invalid
+responses leave the data for another startup.
+
+Coco never resubmits an archived request. It refreshes the affected quotes and can
+prepare fresh draws for the remaining balance. With automatic claiming off, use
+`ops.mint.prepare` to choose a new amount.
+
+### Resuming an operation
 
 Use `refresh(operationId)` when a screen is opened with an old operation id:
 

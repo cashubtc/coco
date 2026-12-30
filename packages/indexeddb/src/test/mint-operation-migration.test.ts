@@ -65,7 +65,7 @@ it('reopens the v2.0.1 Mint Operation fixture at Dexie version 32', async () => 
   }
 });
 
-it('upgrades Dexie 32 and preserves all v2 requests across a second open', async () => {
+it('upgrades Dexie 32 and preserves uncontested requests and archives overlaps across a second open', async () => {
   const name = `mint-operation-upgrade-${crypto.randomUUID()}`;
   try {
     const wallet = await seedV2MintWallet(name);
@@ -73,8 +73,6 @@ it('upgrades Dexie 32 and preserves all v2 requests across a second open', async
       const repositories = new IndexedDbRepositories({ name });
       try {
         await repositories.init();
-        const rows = await repositories.db.table('coco_cashu_mint_operations').toArray();
-        await wallet.check(rows, repositories, expect);
         await wallet.checkUpgrade(repositories, expect);
       } finally {
         repositories.db.close();
@@ -85,7 +83,32 @@ it('upgrades Dexie 32 and preserves all v2 requests across a second open', async
   }
 });
 
-it('upgrades Dexie 37 without partially reserving overlapping batches', async () => {
+it('leaves both original operations in Dexie 32 if the second output set cannot be archived', async () => {
+  const name = `mint-operation-rollback-${crypto.randomUUID()}`;
+  const legacy = new Dexie(name);
+  const repo = new IndexedDbRepositories({ name });
+  try {
+    await seedV2MintWallet(name);
+    await legacy.open();
+    await legacy.table('coco_cashu_mint_operations').update('sibling-b', { outputDataJson: null });
+    legacy.close();
+    await repo.init();
+    await expect(repo.db.open()).rejects.toThrow('Missing archived Mint Operation outputs');
+    await legacy.open();
+    expect(legacy.verno).toBe(32);
+    expect(legacy.tables.map((table) => table.name)).not.toContain('coco_cashu_mint_restore');
+    const requests = await legacy
+      .table('coco_cashu_mint_operations')
+      .bulkGet(['sibling-a', 'sibling-b']);
+    expect(requests.map((request) => request?.state)).toEqual(['pending', 'pending']);
+  } finally {
+    legacy.close();
+    repo.db.close();
+    await Dexie.delete(name);
+  }
+});
+
+it('upgrades Dexie 37 by archiving whole conflicting batches', async () => {
   const name = `mint-operation-overlap-${crypto.randomUUID()}`;
   const legacy = new Dexie(name);
   legacy.version(37).stores({

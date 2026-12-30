@@ -14,8 +14,8 @@ type ActiveMint = PendingMintOperation | ExecutingMintOperation;
 export type MintQuoteReservation =
   | { kind: 'free' }
   | { kind: 'reserved'; id: string; standalone?: ActiveMint }
-  // Old pending rows could already have been submitted. Only recovery can select an original ID.
-  | { kind: 'legacy'; standalone: ActiveMint[]; firstExecutingId?: string };
+  // A missing canonical row can prevent reservation during upgrade.
+  | { kind: 'unassigned'; id: string; standalone?: ActiveMint };
 
 export interface MintQuoteClaimFacts {
   finalizedAmount: Amount;
@@ -28,6 +28,7 @@ export interface MintQuoteClaimFacts {
 export interface ScopedMintQuoteClaims {
   getFacts(quote: MintQuoteRef): Promise<MintQuoteClaimFacts>;
   reserve(quote: MintQuoteRef, operationId: string): Promise<boolean>;
+  isReservedBy(quote: MintQuoteRef, operationId: string): Promise<boolean>;
   assertReserved(quote: MintQuoteRef, operationId: string): Promise<void>;
   release(quote: MintQuoteRef, operationId: string): Promise<void>;
 }
@@ -60,25 +61,16 @@ export class RepositoryScopedMintQuoteClaims implements ScopedMintQuoteClaims {
       if (member) finalizedAmount = finalizedAmount.add(member.amount);
     }
 
-    const standalone = singles.filter(
+    const standalone = singles.find(
       (op): op is ActiveMint => op.state === 'pending' || op.state === 'executing',
     );
-    let reservation: MintQuoteReservation;
-    if (id !== null) {
-      reservation = { kind: 'reserved', id, standalone: standalone.find((op) => op.id === id) };
-    } else {
-      const byAge = (a: { createdAt: number; id: string }, b: { createdAt: number; id: string }) =>
-        a.createdAt - b.createdAt || a.id.localeCompare(b.id);
-      // Old adapter versions need not return the requests in execution order.
-      standalone.sort(byAge);
-      const firstExecuting = [...standalone, ...batches]
-        .filter((op) => op.state === 'executing')
-        .sort(byAge)[0];
-      reservation =
-        standalone.length || firstExecuting
-          ? { kind: 'legacy', standalone, firstExecutingId: firstExecuting?.id }
+    const outstanding = standalone ?? batches.find((op) => op.state === 'executing');
+    const reservation: MintQuoteReservation =
+      id !== null
+        ? { kind: 'reserved', id, standalone: standalone?.id === id ? standalone : undefined }
+        : outstanding
+          ? { kind: 'unassigned', id: outstanding.id, standalone }
           : { kind: 'free' };
-    }
     return {
       finalizedAmount,
       reservation,
@@ -95,8 +87,12 @@ export class RepositoryScopedMintQuoteClaims implements ScopedMintQuoteClaims {
     return this.quotes.reserveMintQuote(quote, operationId);
   }
 
+  async isReservedBy(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    return (await this.quotes.getMintQuoteReservation(quote)) === operationId;
+  }
+
   async assertReserved(quote: MintQuoteRef, operationId: string): Promise<void> {
-    if ((await this.quotes.getMintQuoteReservation(quote)) !== operationId)
+    if (!(await this.isReservedBy(quote, operationId)))
       throw new Error(`Mint quote ${quote.quoteId} is not reserved by operation ${operationId}`);
   }
 

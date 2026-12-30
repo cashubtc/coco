@@ -309,64 +309,20 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(14);
   });
 
-  it('recovers a legacy batch before an overlapping pending draw and preserves both output plans', async () => {
-    await fund();
-    await fund('b');
-    const pending = await prepare(4);
-    // Construct the pre-upgrade rows with two real plans sharing one counter sequence.
-    // The old database had no reservation column and allowed both operations at once.
-    await h.repo.mintQuoteRepository.releaseMintQuote(ref(), pending.id);
-    await h.repo.mintOperationRepository.delete(pending.id);
-    h.mint.batchBehaviors.push('network');
-    const original = await batch(6);
-    await h.repo.mintOperationRepository.create(pending);
-    for (const member of original.members)
-      await h.repo.mintQuoteRepository.releaseMintQuote(ref(member.quoteId), original.id);
-    const before = await counter();
-    await expect(prepare(1)).rejects.toMatchObject({ reason: 'quote_busy' });
-    await expect(h.coco.ops.mint.prepare({ quote: ref('b'), amount: 1 })).rejects.toMatchObject({
-      reason: 'quote_busy',
-    });
-    await h.coco.ops.mint.recovery.run();
-    expect(submissions()).toHaveLength(0);
-    h.mint.batchBehaviors.push('network');
-    await h.coco.ops.mint.batch.recovery.run();
-    for (const member of original.members)
-      expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(ref(member.quoteId))).toBe(
-        original.id,
-      );
-    await enable();
-    expect((await h.coco.ops.mint.batch.get(original.id))?.state).toBe('finalized');
-    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('finalized');
-    expect(h.mint.batchRequests).toHaveLength(3);
-    const { quotes, quote_amounts, outputs } = h.mint.batchRequests[0]!;
-    for (const replay of h.mint.batchRequests.slice(1))
-      expect(replay).toMatchObject({ quotes, quote_amounts, outputs });
-    expect(submissions()).toHaveLength(1);
-    expect((submissions()[0]!.body as { outputs: unknown[] }).outputs).toMatchObject(
-      pending.outputData.keep.map((output) => ({ B_: output.blindedMessage.B_ })),
-    );
-    expect(await counter()).toBe(before);
-    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
-  });
-
-  it('keeps partial proof evidence from authorizing a legacy replay after empty Restore', async () => {
+  it('keeps partial proof evidence from authorizing a replay after empty Restore', async () => {
     const remote = await fund();
     const pending = await prepare(10);
     h.mint.droppedMintResponses = 1;
     h.mint.restoreBehavior = 'partial';
     await expect(h.coco.ops.mint.execute(pending.id)).rejects.toThrow();
-    // Model a v2 recovery returning this submitted request to pending.
-    await h.repo.mintOperationRepository.update(pending);
-    await h.repo.mintQuoteRepository.releaseMintQuote(ref(), pending.id);
     remote.amountPaid += 10;
     await h.coco.quotes.mint.refresh(ref());
     await h.coco.ops.mint.recovery.run();
-    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('pending');
+    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('executing');
     await h.coco.wallet.restore(h.mint.mintUrl);
     h.mint.restoreBehavior = 'none';
     await h.coco.ops.mint.recovery.run();
-    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('pending');
+    expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('executing');
     expect(submissions()).toHaveLength(1);
     h.mint.restoreBehavior = 'all';
     await h.coco.ops.mint.recovery.run();

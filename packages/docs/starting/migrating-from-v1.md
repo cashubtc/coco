@@ -216,9 +216,10 @@ next withdrawal. Handle `MintAdmissionError` by resuming an existing operation
 supports preparation before payment.
 
 When upgrading an existing wallet, close older writers and open it with matching
-versions of core and storage. Existing pending requests may have reached the mint.
-Coco preserves their IDs and outputs, checks for saved or restorable proofs and
-recovers them one at a time. Multiple old requests can remain visible until resolved.
+versions of core and storage. Uncontested requests keep their IDs. If several
+outstanding requests share a quote, the upgrade retires the conflicting IDs and
+archives the outputs for startup Restore. An empty response deletes the archived
+outputs. Use the canonical quote to prepare a new draw for any remaining value.
 See [Mint recovery](../pages/mint-operations.md#recovery).
 
 Mint operation prepare derives the quote method, unit, request details, and
@@ -365,7 +366,8 @@ Custom repository implementations must provide the current repository contract:
 - `MeltQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
   method-aware exact lookup
 - `LegacyMintQuoteRepository` for startup reconciliation of old mint quote rows
-- method-aware `MintOperationRepository.getByQuoteId(...)`
+- `MintOperationRepository` with method-aware `getByQuoteId(...)`,
+  `listArchivedOutputs()` and `deleteArchivedOutputs(id)`
 - `ProofRepository` methods that accept `ProofUnitFilter`, plus stored
   `CoreProof.unit`
 - `ReceiveOperationRepository.getByPaymentRequestAttemptId(...)`
@@ -375,10 +377,11 @@ Custom repository implementations must provide the current repository contract:
   operation repositories instead of mutated through an activity table
 
 Keep the reservation ID private, preserve it across observations and make acquisition
-and matching release atomic in the caller's transaction. Follow SQL migration 048 or
-IndexedDB version 38. The helper `backfillMintQuoteReservations` from
-`@cashu/coco-core/adapter` assigns only uncontested executing requests with every
-member present. Validate upgrades with `runMintQuoteRepositoryContract` from
+and matching release atomic in the caller's transaction. Follow SQL migrations 048
+and 049 or IndexedDB versions 38 and 39. Run `migrateMintQuoteReservations` from
+`@cashu/coco-core/adapter` in the upgrade transaction to reserve uncontested requests
+and archive overlapping output sets. Delete each immutable archive row in the same
+transaction as proof import, returning false if already removed. Validate upgrades with `runMintQuoteRepositoryContract` from
 `@cashu/coco-adapter-tests`, including two repositories over the same store.
 
 Incoming payment-request receive state is now persisted under

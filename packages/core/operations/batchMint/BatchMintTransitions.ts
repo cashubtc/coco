@@ -85,12 +85,7 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
         );
       const facts = await tx.mintQuoteClaims.getFacts(quote);
       const { reservation } = facts;
-      const standalone =
-        reservation.kind === 'reserved'
-          ? reservation.standalone
-          : reservation.kind === 'legacy'
-            ? reservation.standalone[0]
-            : undefined;
+      const standalone = reservation.kind === 'free' ? undefined : reservation.standalone;
       if (standalone)
         throw new BatchMintAdmissionError(
           'standalone_operation',
@@ -156,10 +151,7 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
   },
 );
 
-/**
- * Verify every member before replay. A legacy batch can acquire the whole group only when it is
- * the first outstanding execution on each member. Do all reads before writing any reservation.
- */
+/** An incomplete batch can only acquire its reservations when every quote is present. */
 export const authorizeBatchMintRecovery = defineTransition<
   { operation: ExecutingBatchMintOperation; saved: boolean },
   boolean
@@ -171,9 +163,9 @@ export const authorizeBatchMintRecovery = defineTransition<
   for (const { quoteId } of current.members) {
     const ref = { mintUrl: current.mintUrl, method: current.method, quoteId };
     await tx.perform(assertOrdinaryChildWork, { kind: 'mint', target: ref, authority: 'resolve' });
+    if (await tx.mintQuoteClaims.isReservedBy(ref, current.id)) continue;
     const { reservation } = await tx.mintQuoteClaims.getFacts(ref);
-    if (reservation.kind === 'reserved' && reservation.id === current.id) continue;
-    if (reservation.kind !== 'legacy' || reservation.firstExecutingId !== current.id) return false;
+    if (reservation.kind !== 'unassigned' || reservation.id !== current.id) return false;
     if (!(await tx.mintQuotes.getMintQuote(ref.mintUrl, ref.method, quoteId))) return false;
     missing.push(ref);
   }

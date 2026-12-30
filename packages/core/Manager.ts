@@ -641,6 +641,7 @@ export class Manager {
 
     // Make legacy quotes visible to startup discovery before any background owner starts.
     await this.reconcileLegacyMintQuotes();
+    await this.mintOperationService.restoreArchivedOutputs();
 
     // Activate the selected owners once, in the established startup order.
     await this.mintOperationWatcher?.start();

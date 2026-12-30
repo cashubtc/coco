@@ -254,20 +254,53 @@ export function v2MintWallet() {
     repo: Repositories,
     expect: (value: unknown) => { toEqual(expected: unknown): void },
   ) {
+    const archived = await repo.mintOperationRepository.listArchivedOutputs();
+    expect(archived.map((row) => row.id).sort()).toEqual(['sibling-a', 'sibling-b']);
     for (const quote of tables.coco_cashu_canonical_mint_quotes) {
       const stored = await repo.mintQuoteRepository.getMintQuoteById(quote);
       if (!stored) throw new Error('Missing canonical quote after upgrade');
       expect('usedByOperationId' in stored).toEqual(false);
       expect(await repo.mintQuoteRepository.getMintQuoteReservation(stored)).toEqual(
-        quote.quoteId === interrupted.quoteId ? 'executing' : null,
+        quote.reusable
+          ? null
+          : (operations.find(
+              (row) =>
+                row.quoteId === quote.quoteId &&
+                (row.state === 'pending' || row.state === 'executing'),
+            )?.id ?? null),
       );
     }
     for (const row of operations) {
       if (!row.outputDataJson) continue;
       const operation = await repo.mintOperationRepository.getById(row.id);
+      if (row.id === 'sibling-a' || row.id === 'sibling-b') {
+        expect(operation).toEqual(null);
+        expect(archived.find((entry) => entry.id === row.id)).toEqual({
+          id: row.id,
+          mintUrl,
+          unit,
+          quoteIds: ['reusable'],
+          outputData: JSON.parse(row.outputDataJson),
+        });
+        continue;
+      }
       if (!operation || operation.state === 'init') throw new Error('Lost original mint plan');
+      expect(operation.state).toEqual(row.state);
       expect(operation.outputData).toEqual(JSON.parse(row.outputDataJson));
     }
+    await checkMaterial(repo, expect);
+    // A failed proof import must roll the archive deletion back as well.
+    const rollback = new Error('abort import');
+    try {
+      await repo.withTransaction(async (tx) => {
+        expect(await tx.mintOperationRepository.deleteArchivedOutputs('sibling-a')).toEqual(true);
+        expect(await tx.mintOperationRepository.deleteArchivedOutputs('sibling-a')).toEqual(false);
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
+    expect((await repo.mintOperationRepository.listArchivedOutputs()).length).toEqual(2);
   }
 
   async function check(
@@ -321,6 +354,13 @@ export function v2MintWallet() {
     expect(requests.get('failed')?.state).toEqual('failed');
     expect(requests.get('finalized')?.state).toEqual('finalized');
     expect(secrets.size).toEqual(9);
+    await checkMaterial(repo, expect);
+  }
+
+  async function checkMaterial(
+    repo: Repositories,
+    expect: (value: unknown) => { toEqual(expected: unknown): void },
+  ) {
     expect(await repo.mintRepository.isTrustedMint(mintUrl)).toEqual(true);
     const legacy = await repo.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
     expect(legacy.map((quote) => quote.quoteId)).toEqual(['unpaid']);
@@ -387,6 +427,16 @@ export function overlappingMintRequests() {
     repo: Repositories,
     expect: (value: unknown) => { toEqual(expected: unknown): void },
   ) {
+    const archive = await repo.mintOperationRepository.listArchivedOutputs();
+    expect(archive.map(({ id, quoteIds }) => [id, ...quoteIds]).sort()).toEqual([
+      ['left', 'c', 'd'],
+      ['mixed', 'f', 'g'],
+      ['right', 'd', 'e'],
+      ['single', 'g'],
+    ]);
+    expect(await repo.mintOperationRepository.getById('single')).toEqual(null);
+    const active = await repo.batchMint.operationRepository.listInFlight();
+    expect(active.map((op) => op.id).sort()).toEqual(['alone', 'missing']);
     for (const { quoteId } of quotes) {
       const owner = await repo.mintQuoteRepository.getMintQuoteReservation({
         mintUrl,

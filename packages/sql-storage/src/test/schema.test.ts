@@ -69,6 +69,7 @@ const EXPECTED_MIGRATION_IDS = [
   '046_keyset_final_expiry',
   '047_proof_spend_info',
   '048_mint_quote_reservations',
+  '049_archive_mint_outputs',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1440,7 +1441,7 @@ it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () =>
   }
 });
 
-it('upgrades SQL 037 and preserves all v2 requests across a second open', async () => {
+it('upgrades SQL 037 and preserves uncontested requests and archives overlaps across a second open', async () => {
   const database = new Database(':memory:');
   let reopened: Database | undefined;
   try {
@@ -1449,8 +1450,6 @@ it('upgrades SQL 037 and preserves all v2 requests across a second open', async 
     const upgrade = async (storage: SqlDatabase) => {
       const repo = new SqlStorageRepositories({ database: storage });
       await repo.init();
-      const rows = await storage.all<V2MintRow>('SELECT * FROM coco_cashu_mint_operations');
-      await wallet.check(rows, repo, expect);
       await wallet.checkUpgrade(repo, expect);
     };
     await upgrade(db);
@@ -1462,7 +1461,26 @@ it('upgrades SQL 037 and preserves all v2 requests across a second open', async 
   }
 });
 
-itWithDatabase('upgrades SQL 047 without partially reserving overlapping batches', async (db) => {
+itWithDatabase(
+  'rolls back retirement of every sibling if the archive upgrade fails',
+  async (db) => {
+    const wallet = await seedV2MintWallet(db);
+    await ensureSchemaUpTo(db, '049_archive_mint_outputs');
+    await db.exec(`CREATE TRIGGER interrupt_archive BEFORE DELETE ON coco_cashu_mint_operations
+    WHEN OLD.id = 'sibling-b' BEGIN SELECT RAISE(ABORT, 'interrupted archive'); END;`);
+    const repo = new SqlStorageRepositories({ database: db });
+    await expect(repo.init()).rejects.toThrow('interrupted archive');
+    expect((await getMigrationIds(db)).at(-1)).toBe('048_mint_quote_reservations');
+    expect(await getColumnNames(db, 'coco_cashu_mint_restore')).toEqual([]);
+    for (const id of ['sibling-a', 'sibling-b'])
+      expect((await repo.mintOperationRepository.getById(id))?.state).toBe('pending');
+    await db.exec('DROP TRIGGER interrupt_archive');
+    await repo.init();
+    await wallet.checkUpgrade(repo, expect);
+  },
+);
+
+itWithDatabase('upgrades SQL 047 by archiving whole conflicting batches', async (db) => {
   await ensureSchemaUpTo(db, '048_mint_quote_reservations');
   const wallet = overlappingMintRequests();
   await insertMintRows(db, wallet.tables);
@@ -1470,6 +1488,43 @@ itWithDatabase('upgrades SQL 047 without partially reserving overlapping batches
   await repo.init();
   await wallet.check(repo, expect);
 });
+
+itWithDatabase(
+  'upgrades SQL 048 without retiring a pinned swap child or changing a reserved pending draw',
+  async (db) => {
+    await seedV2MintWallet(db);
+    await ensureSchemaUpTo(db, '049_archive_mint_outputs');
+    await db.exec(`
+    UPDATE coco_cashu_mint_operations SET quoteId='paid', method='bolt11' WHERE id='sibling-a';
+    UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='sibling-a' WHERE quoteId='paid';
+    UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='sibling-b' WHERE quoteId='reusable';
+    INSERT INTO coco_cashu_mint_swap_operations(
+      id, state, revision, createdAt, updatedAt, sourceQuoteMintUrl, sourceQuoteMethod, sourceQuoteId,
+      destinationQuoteMintUrl, destinationQuoteMethod, destinationQuoteId, sourceOperationId, destinationOperationId, recordJson
+    ) SELECT 'swap','prepared',0,1,1,'https://source.test','bolt11','source',mintUrl,method,quoteId,
+        'melt','pending-paid','{}' FROM coco_cashu_canonical_mint_quotes WHERE quoteId='paid';
+  `);
+    const repo = new SqlStorageRepositories({ database: db });
+    await repo.init();
+    expect((await repo.mintOperationRepository.listArchivedOutputs()).map(({ id }) => id)).toEqual([
+      'sibling-a',
+    ]);
+    for (const [quoteId, id] of [
+      ['paid', 'pending-paid'],
+      ['reusable', 'sibling-b'],
+    ] as const) {
+      const op = await repo.mintOperationRepository.getById(id);
+      expect(op?.state).toBe('pending');
+      expect(
+        await repo.mintQuoteRepository.getMintQuoteReservation({
+          mintUrl: 'https://mint.test',
+          method: quoteId === 'paid' ? 'bolt11' : 'bolt12',
+          quoteId,
+        }),
+      ).toBe(id);
+    }
+  },
+);
 
 describe('Batch Mint migration', () => {
   itWithDatabase(

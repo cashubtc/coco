@@ -1,5 +1,5 @@
 import {
-  backfillMintQuoteReservations,
+  migrateMintQuoteReservations,
   normalizeMintUrl,
   stringifyJson,
 } from '@cashu/coco-core/adapter';
@@ -1323,44 +1323,50 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
 
-  db.version(38)
-    .stores({})
+  // Version 38 adds the unindexed reservation field. Version 39 also upgrades early v38 stores.
+  db.version(38).stores({});
+  db.version(39)
+    .stores({ coco_cashu_mint_restore: '&id' })
     .upgrade(async (tx) => {
-      const singles = await tx
-        .table<MintOperationRow>('coco_cashu_mint_operations')
-        .where('state')
-        .anyOf('pending', 'executing')
-        .toArray();
-      const batches = await tx
-        .table<BatchMintOperationRow>('coco_cashu_batch_mint_operations')
-        .where('state')
-        .equals('executing')
-        .toArray();
+      const singles = tx.table<MintOperationRow>('coco_cashu_mint_operations');
+      const batches = tx.table<BatchMintOperationRow>('coco_cashu_batch_mint_operations');
+      const members = tx.table<BatchMintMemberRow>('coco_cashu_batch_mint_members');
       const quotes = tx.table<MintQuoteRow, [string, string, string]>(
         'coco_cashu_canonical_mint_quotes',
       );
-      const requests = singles.flatMap(({ id, state, mintUrl, method, quoteId }) =>
-        quoteId == null ? [] : [{ id, state, mintUrl, method, quoteIds: [quoteId] }],
-      );
-      for (const { id, state, mintUrl, method } of batches) {
-        const members = await tx
-          .table<BatchMintMemberRow>('coco_cashu_batch_mint_members')
-          .where('operationId')
-          .equals(id)
-          .toArray();
-        requests.push({
-          id,
-          state,
-          mintUrl,
-          method,
-          quoteIds: members.map((member) => member.quoteId),
-        });
-      }
-      await backfillMintQuoteReservations(
-        requests,
-        async ({ mintUrl, method, quoteId }) => !!(await quotes.get([mintUrl, method, quoteId])),
-        async ({ mintUrl, method, quoteId }, id) => {
-          await quotes.update([mintUrl, method, quoteId], { usedByOperationId: id });
+      await migrateMintQuoteReservations(
+        await singles.where('state').anyOf('pending', 'executing').toArray(),
+        await batches.where('state').equals('executing').toArray(),
+        {
+          async members(id) {
+            return (await members.where('operationId').equals(id).sortBy('ordinal')).map(
+              (m) => m.quoteId,
+            );
+          },
+          async isSwapChild(id) {
+            return !!(await tx
+              .table('coco_cashu_mint_swap_operations')
+              .get({ destinationOperationId: id }));
+          },
+          async owner(key) {
+            const quote = await quotes.get(key);
+            return quote ? (quote.usedByOperationId ?? null) : undefined;
+          },
+          async setOwner(key, id) {
+            await quotes.update(key, { usedByOperationId: id });
+          },
+          async markExecuting(id) {
+            await singles.update(id, { state: 'executing' });
+          },
+          async archive(outputs, batch) {
+            await tx.table('coco_cashu_mint_restore').add(outputs);
+            if (batch) {
+              await members.where('operationId').equals(outputs.id).delete();
+              await batches.delete(outputs.id);
+            } else {
+              await singles.delete(outputs.id);
+            }
+          },
         },
       );
     });

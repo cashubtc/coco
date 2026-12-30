@@ -1,4 +1,8 @@
-import { backfillMintQuoteReservations, normalizeMintUrl } from '@cashu/coco-core/adapter';
+import {
+  migrateMintQuoteReservations,
+  normalizeMintUrl,
+  type LegacyMintRequest,
+} from '@cashu/coco-core/adapter';
 import type { SqlDatabase } from './index.ts';
 
 export interface Migration {
@@ -1661,45 +1665,65 @@ const MIGRATIONS: readonly Migration[] = [
   {
     id: '048_mint_quote_reservations',
     sql: 'ALTER TABLE coco_cashu_canonical_mint_quotes ADD COLUMN usedByOperationId TEXT',
+  },
+  {
+    id: '049_archive_mint_outputs',
+    sql: 'CREATE TABLE coco_cashu_mint_restore (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
     async run(db) {
-      const singles = await db.all<{
-        id: string;
-        state: string;
-        mintUrl: string;
-        method: string;
-        quoteId: string;
-      }>(
-        `SELECT id, state, mintUrl, method, quoteId FROM coco_cashu_mint_operations
-         WHERE state IN ('pending','executing') AND quoteId IS NOT NULL`,
+      const singles = await db.all<LegacyMintRequest>(
+        `SELECT id, state, mintUrl, method, quoteId, unit, outputDataJson
+         FROM coco_cashu_mint_operations WHERE state IN ('pending','executing')`,
       );
-      const batches = await db.all<{ id: string; state: string; mintUrl: string; method: string }>(
-        "SELECT id, state, mintUrl, method FROM coco_cashu_batch_mint_operations WHERE state = 'executing'",
+      const batches = await db.all<LegacyMintRequest>(
+        "SELECT id, state, mintUrl, method, unit, outputDataJson FROM coco_cashu_batch_mint_operations WHERE state = 'executing'",
       );
-      const requests = singles.map(({ quoteId, ...request }) => ({
-        ...request,
-        quoteIds: [quoteId],
-      }));
-      for (const batch of batches) {
-        const members = await db.all<{ quoteId: string }>(
-          'SELECT quoteId FROM coco_cashu_batch_mint_members WHERE operationId = ?',
-          [batch.id],
-        );
-        requests.push({ ...batch, quoteIds: members.map((member) => member.quoteId) });
-      }
-      await backfillMintQuoteReservations(
-        requests,
-        async ({ mintUrl, method, quoteId }) =>
-          !!(await db.get(
-            'SELECT 1 FROM coco_cashu_canonical_mint_quotes WHERE mintUrl = ? AND method = ? AND quoteId = ?',
-            [mintUrl, method, quoteId],
-          )),
-        async ({ mintUrl, method, quoteId }, id) => {
+      await migrateMintQuoteReservations(singles, batches, {
+        async members(id) {
+          const members = await db.all<{ quoteId: string }>(
+            'SELECT quoteId FROM coco_cashu_batch_mint_members WHERE operationId = ? ORDER BY ordinal',
+            [id],
+          );
+          return members.map((member) => member.quoteId);
+        },
+        async isSwapChild(id) {
+          return !!(await db.get(
+            'SELECT 1 FROM coco_cashu_mint_swap_operations WHERE destinationOperationId = ?',
+            [id],
+          ));
+        },
+        async owner(key) {
+          const row = await db.get<{ usedByOperationId: string | null }>(
+            'SELECT usedByOperationId FROM coco_cashu_canonical_mint_quotes WHERE mintUrl = ? AND method = ? AND quoteId = ?',
+            key,
+          );
+          return row?.usedByOperationId;
+        },
+        async setOwner(key, id) {
           await db.run(
             'UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId = ? WHERE mintUrl = ? AND method = ? AND quoteId = ?',
-            [id, mintUrl, method, quoteId],
+            [id, ...key],
           );
         },
-      );
+        async markExecuting(id) {
+          await db.run("UPDATE coco_cashu_mint_operations SET state = 'executing' WHERE id = ?", [
+            id,
+          ]);
+        },
+        async archive(outputs, batch) {
+          await db.run('INSERT INTO coco_cashu_mint_restore (id, data) VALUES (?, ?)', [
+            outputs.id,
+            JSON.stringify(outputs),
+          ]);
+          if (batch) {
+            await db.run('DELETE FROM coco_cashu_batch_mint_members WHERE operationId = ?', [
+              outputs.id,
+            ]);
+            await db.run('DELETE FROM coco_cashu_batch_mint_operations WHERE id = ?', [outputs.id]);
+          } else {
+            await db.run('DELETE FROM coco_cashu_mint_operations WHERE id = ?', [outputs.id]);
+          }
+        },
+      });
     },
   },
 ];
