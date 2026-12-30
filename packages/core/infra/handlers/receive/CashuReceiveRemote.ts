@@ -4,6 +4,7 @@ import {
   isBlsKeyset,
   type Keys,
   type OutputDataLike,
+  type Proof,
   type SerializedBlindedSignature,
 } from '@cashu/cashu-ts';
 import { createStrictWallet } from '@core/infra/StrictWallet.ts';
@@ -15,7 +16,7 @@ import type {
   ReceiveRemote,
   ReceiveRemoteSession,
 } from '@core/operations/receive/ReceiveRemote.ts';
-import { receiveSwapPreview, swapInput } from '@core/operations/receive/ReceiveSwap.ts';
+import { receiveSwapPreview } from '@core/operations/receive/ReceiveSwap.ts';
 import { deserializeOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
@@ -57,12 +58,8 @@ export class CashuReceiveRemote implements ReceiveRemote {
         if (request.mintUrl !== mintUrl || normalizeUnit(request.unit) !== normalizeUnit(unit)) {
           throw new ProofValidationError('Receive request has a different mint or unit');
         }
-        // completeSwap can sign missing witnesses. Supply only committed wire fields so
-        // neither an initial submission nor a replay can manufacture new authorization.
         const preview = receiveSwapPreview(request);
-        preview.inputs = request.inputProofs.map(swapInput);
-        if (preview.inputs.some(({ id, witness }) => isBlsKeyset(id) && !witness))
-          throw new ProofValidationError('Missing persisted Receive witness');
+        preview.inputs = request.inputProofs.map(toSwapWireInput);
         const result = await wallet.completeSwap(preview);
         return result.keep;
       },
@@ -92,4 +89,11 @@ export class CashuReceiveRemote implements ReceiveRemote {
       },
     };
   }
+}
+
+// completeSwap can sign missing witnesses. Pass only committed wire fields on every submission.
+function toSwapWireInput({ id, amount, secret, C, witness }: Proof): Proof {
+  if (isBlsKeyset(id) && !witness)
+    throw new ProofValidationError('Missing persisted Receive witness');
+  return { id, amount, secret, C, witness };
 }

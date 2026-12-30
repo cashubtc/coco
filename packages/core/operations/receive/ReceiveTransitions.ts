@@ -29,6 +29,7 @@ import type {
 import {
   assertSameReceiveRequest,
   authorizedInputs,
+  withoutV3Witness,
   type ReceiveAuthorization,
 } from './ReceiveSwap.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -213,6 +214,7 @@ export const failReceiveExecution = defineTransition(
     const failed: RolledBackReceiveOperation = {
       ...current,
       state: 'rolled_back',
+      inputProofs: current.inputProofs.map(withoutV3Witness),
       revision: input.expectedRevision + 1,
       updatedAt: input.updatedAt,
       error: input.error,

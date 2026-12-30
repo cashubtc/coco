@@ -14,7 +14,7 @@ import { v3Id, v3Keys, v3Proofs, v3Signature } from '../../../adapter-tests/src/
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import type { MintRequestFn } from '../../infra/MintRequestProvider.ts';
-import { ReceiveOperationConflictError } from '../../models/Error.ts';
+import { MintOperationError, ReceiveOperationConflictError } from '../../models/Error.ts';
 import {
   RepositoryTransactionConflictError,
   type Repositories,
@@ -76,7 +76,7 @@ async function setup(repo: Repositories = new ReceiveTestRepositories()) {
   };
 }
 
-it('retains the bearer key until the allocated Receive swap is signed and sends only the committed witness', async () => {
+it('retains the bearer key locally and sends only the committed witness', async () => {
   const { repo, prepare, api, eventBus, swaps, committed } = await setup();
   const events: unknown[] = [];
   for (const name of ['receive-op:prepared', 'receive-op:finalized', 'proofs:saved'] as const)
@@ -129,7 +129,7 @@ it('retains the bearer key until the allocated Receive swap is signed and sends 
   );
 });
 
-it('preserves legacy P2PK and ordinary inputs around a v3 input in a mixed Swap', async () => {
+async function prepareMixedSwap() {
   const { repo, prepare, request, swaps } = await setup();
   await repo.keyRingRepository.setPersistedKeyPair({ publicKeyHex, secretKey, purpose: 'p2pk' });
   const locked = receiveToken(4, JSON.stringify(['P2PK', { nonce: 'one', data: publicKeyHex }]))
@@ -138,6 +138,23 @@ it('preserves legacy P2PK and ordinary inputs around a v3 input in a mixed Swap'
   const prepared = await prepare(token(locked, bearer, ordinary));
   expect(hasP2PKSignedProof(publicKeyHex, prepared.inputProofs[0]!)).toBe(true);
   await repo.keyRingRepository.deletePersistedKeyPair(publicKeyHex, 'p2pk');
+  return { repo, prepared, request, swaps, locked, ordinary };
+}
+
+it('restores mixed inputs including the bearer key and legacy witness on definitive rejection', async () => {
+  const { repo, prepared } = await prepareMixedSwap();
+  const reject: MintRequestFn = async () => {
+    throw new MintOperationError(12002, 'Keyset rotated');
+  };
+  const { api } = v3ReceiveSession(repo, receiveMint, reject, noSeed);
+  await expect(api.execute(prepared.id)).rejects.toMatchObject({ code: 12002 });
+  const failed = await api.get(prepared.id);
+  expect(failed?.state).toBe('rolled_back');
+  expect(failed?.inputProofs).toEqual(prepared.inputProofs);
+});
+
+it('preserves legacy P2PK and ordinary inputs around a v3 input in a mixed Swap', async () => {
+  const { repo, prepared, request, swaps, locked, ordinary } = await prepareMixedSwap();
   const restart = v3ReceiveSession(repo, receiveMint, request, noSeed);
   await restart.api.execute(prepared.id);
   const inputs = swaps[0]!.inputs as Proof[];
@@ -193,7 +210,7 @@ it('resumes before signing, then replays the exact committed Swap after SQLite r
     const saved = await repo.receiveOperationRepository.getById(prepared.id);
     expect(saved?.state).toBe('executing');
     expect(saved?.inputProofs[0]?.witness).toBeTruthy();
-    expect(saved?.inputProofs[0]?.spend_info).toBeUndefined();
+    expect(saved?.inputProofs[0]?.spend_info).toEqual(bearer.spend_info);
     expect(env.swaps).toHaveLength(1);
     expect(await repo.proofRepository.getAvailableProofs(receiveMint)).toHaveLength(0);
     env.mint.state = 'UNSPENT';

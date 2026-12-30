@@ -1,22 +1,48 @@
 import { execFileSync } from 'node:child_process';
-import { getEncodedToken, sumProofs, type Proof } from '@cashu/cashu-ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { getEncodedToken, sumProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { expect, it } from 'bun:test';
+import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
+import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
 import { MintRequestProvider, type MintRequestFn } from '../../infra/MintRequestProvider.ts';
 import { fromMintKeyset } from '../../proofs/KeysetValidation.ts';
+import type { Repositories } from '../../repositories';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { mintEight } from '../fixtures/MintEight.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
 import { v3ReceiveSession } from '../fixtures/V3Receive.ts';
 
 const profile = process.env.MINT_PROFILE;
+const mintUrl = process.env.MINT_URL!;
+
+function rotate(version: 'v2' | 'v3') {
+  execFileSync(process.env.MINT_ROTATE_CMD!, [version], {
+    env: { ...process.env, CUSTOM_UNIT: 'sat' },
+  });
+}
+
+async function seedV3Mint(repo: Repositories, adapter: MintAdapter, wallet: Wallet) {
+  const { mintInfo, keysets } = await adapter.fetchMintMetadata(mintUrl, []);
+  await repo.mintRepository.addNewMint({
+    mintUrl,
+    name: 'CDK',
+    trusted: true,
+    mintInfo,
+    createdAt: 1,
+    updatedAt: Math.floor(Date.now() / 1000),
+  });
+  const keyset = wallet.getKeyset();
+  const active = fromMintKeyset(mintUrl, keyset.toMintKeyset(), keyset.keys);
+  await repo.keysetRepository.addKeyset(active);
+  return { active, keysets };
+}
+
 if (profile === 'mixed' || profile === 'v3') {
   it('Coco v3 Receive recovers a lost CDK Swap response without a second spend', async () => {
-    const mintUrl = process.env.MINT_URL!;
-    const rotate = (version: string) =>
-      execFileSync(process.env.MINT_ROTATE_CMD!, [version], {
-        env: { ...process.env, CUSTOM_UNIT: 'sat' },
-      });
     const repo = new MemoryRepositories();
     await repo.init();
     const provider = new MintRequestProvider({ disabled: true });
@@ -25,25 +51,13 @@ if (profile === 'mixed' || profile === 'v3') {
     try {
       if (legacy) rotate('v3');
       const current = await mintEight(mintUrl, '02');
-      const { mintInfo, keysets } = await adapter.fetchMintMetadata(mintUrl, []);
-      await repo.mintRepository.addNewMint({
-        mintUrl,
-        name: 'CDK',
-        trusted: true,
-        mintInfo,
-        createdAt: 1,
-        updatedAt: Math.floor(Date.now() / 1000),
-      });
+      const { keysets } = await seedV3Mint(repo, adapter, current.wallet);
       const inputs = legacy ? [legacy.proof, current.proof] : [current.proof];
       if (legacy) {
         const retired = keysets.find(({ id }) => id === legacy.proof.id)!;
         expect(retired.active).toBe(false);
         await repo.keysetRepository.addKeyset(retired);
       }
-      const keyset = current.wallet.getKeyset();
-      await repo.keysetRepository.addKeyset(
-        fromMintKeyset(mintUrl, keyset.toMintKeyset(), keyset.keys),
-      );
       const swaps: Record<string, unknown>[] = [];
       const send = provider.getRequestFn(mintUrl);
       let offline = false;
@@ -89,6 +103,67 @@ if (profile === 'mixed' || profile === 'v3') {
       expect(received.every((p) => p.spend_info?.k && p.id === current.proof.id)).toBe(true);
     } finally {
       if (legacy) rotate('v2');
+    }
+  }, 60_000);
+}
+
+if (profile === 'mixed') {
+  it('Coco v3 Receive can redeem rolled-back inputs after CDK rejects retired outputs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'receive-rotation-'));
+    const path = join(dir, 'wallet.sqlite');
+    let database: Database | undefined;
+    const provider = new MintRequestProvider({ disabled: true });
+    const adapter = new MintAdapter(provider);
+    const request = provider.getRequestFn(mintUrl);
+    const seed = crypto.getRandomValues(new Uint8Array(64));
+    async function openSession() {
+      database?.close();
+      database = new Database(path);
+      const repo = new SqlStorageRepositories({ database: new SqliteDb({ database }) });
+      await repo.init();
+      return { repo, ...v3ReceiveSession(repo, mintUrl, request, async () => seed) };
+    }
+
+    let rotatedBack = false;
+    try {
+      rotate('v3');
+      const { wallet, proof } = await mintEight(mintUrl, '02');
+      const session = await openSession();
+      const { active } = await seedV3Mint(session.repo, adapter, wallet);
+      const prepared = await session.prepare({ mint: mintUrl, unit: 'sat', proofs: [proof] });
+      const counter = await session.repo.counterRepository.getCounter(mintUrl, active.id);
+      expect(counter).not.toBeNull();
+
+      // Rotate behind the Wallet's fresh snapshot so only the mint knows the outputs retired.
+      const restart = await openSession();
+      rotate('v2');
+      rotatedBack = true;
+      await expect(restart.api.execute(prepared.id)).rejects.toMatchObject({ code: 12002 });
+      expect(await wallet.checkProofsStates([proof])).toMatchObject([{ state: 'UNSPENT' }]);
+
+      const retry = await openSession();
+      const { repo } = retry;
+      const failed = await retry.api.get(prepared.id);
+      if (failed?.state !== 'rolled_back') throw new Error('Expected a definitive rollback');
+      expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
+      expect(await repo.counterRepository.getCounter(mintUrl, active.id)).toEqual(counter);
+      expect(failed.inputProofs[0]?.spend_info).toEqual(proof.spend_info);
+      expect(failed.inputProofs[0]?.witness).toBeUndefined();
+
+      const { keysets } = await adapter.fetchMintMetadata(mintUrl, []);
+      await repo.keysetRepository.addKeyset({ ...active, active: false });
+      await repo.keysetRepository.addKeyset(keysets.find((k) => k.active && k.unit === 'sat')!);
+      const fresh = await retry.prepare(
+        { mint: failed.mintUrl, unit: failed.unit, proofs: failed.inputProofs },
+        'replacement',
+      );
+      expect((await retry.api.execute(fresh.id)).state).toBe('finalized');
+      expect(sumProofs(await repo.proofRepository.getAvailableProofs(mintUrl)).toNumber()).toBe(7);
+      expect(await repo.counterRepository.getCounter(mintUrl, active.id)).toEqual(counter);
+    } finally {
+      database?.close();
+      rmSync(dir, { recursive: true, force: true });
+      if (!rotatedBack) rotate('v2');
     }
   }, 60_000);
 }

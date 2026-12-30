@@ -48,13 +48,13 @@ export function v3ReceiveSession(
   return {
     api: new ReceiveOpsApi(service),
     eventBus,
-    async prepare(token: Token | string) {
+    async prepare(token: Token | string, operationId = 'receive') {
       const { keysets } = await mintMetadataRefresh.refreshAndCommitIfStale(mintUrl);
       const decoded = resolveTokenWithKeysets(token, keysets);
       const proofs = await prepareProofsForReceiving(decoded, keysets, signer.forPreparation());
       return service.prepare(
         createReceiveOperation(
-          'receive',
+          operationId,
           mintUrl,
           { amount: sumProofs(proofs), unit: decoded.unit! },
           proofs,

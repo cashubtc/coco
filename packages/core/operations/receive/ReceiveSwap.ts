@@ -12,8 +12,11 @@ import { deserializeOutputData } from '@core/utils.ts';
 import type { PreparedOrLaterOperation, PreparedReceiveOperation } from './ReceiveOperation.ts';
 import type { ReceiveRequest } from './ReceiveRemote.ts';
 
-export function swapInput({ id, amount, secret, C, witness }: Proof): Proof {
-  return { id, amount, secret, C, witness };
+/** A v3 witness authorizes only its original Swap. Legacy P2PK signatures remain valid. */
+export function withoutV3Witness(proof: Proof): Proof {
+  if (!isBlsKeyset(proof.id)) return proof;
+  const { witness: _, ...input } = proof;
+  return input;
 }
 
 /** Both SDK calls must see the same inputs and outputs, including cashu-ts's stable wire sort. */
@@ -38,7 +41,7 @@ export interface ReceiveAuthorization {
   witnesses: Proof['witness'][];
 }
 
-/** No seed, network or counter access. Only the prepared record holds the bearer keys. */
+/** Sign with the prepared bearer keys without seed, network or counter access. */
 export async function signReceiveSwap(
   expected: PreparedReceiveOperation,
 ): Promise<ReceiveAuthorization | undefined> {
@@ -46,10 +49,7 @@ export async function signReceiveSwap(
   const preview = receiveSwapPreview(expected);
   if (!preview.fees.equals(expected.fee)) throw new ProofValidationError('Invalid Receive fee');
   const wallet = createStrictWallet(new Mint(expected.mintUrl), { unit: expected.unit });
-  // Even a previously populated witness in a draft cannot authorize this allocation.
-  preview.inputs = preview.inputs.map((proof) =>
-    isBlsKeyset(proof.id) ? { ...proof, witness: undefined } : proof,
-  );
+  preview.inputs = preview.inputs.map(withoutV3Witness);
   try {
     const signed = await wallet.signSwapPreview(preview);
     return { expected, witnesses: signed.inputs.map((proof) => proof.witness) };
@@ -92,6 +92,7 @@ export function authorizedInputs(
     const witness = authorization?.witnesses[index];
     if (typeof witness !== 'string' || !witness)
       throw new ProofValidationError('Missing Receive swap authorization');
-    return swapInput({ ...proof, witness });
+    // A definitive rejection can leave this input unspent. Only the wire request omits its key.
+    return { ...proof, witness };
   });
 }
