@@ -27,6 +27,8 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
 
   async function prepareDraw() {
     const { remote, ref } = await seedQuote();
+    remote.amountPaid = 5;
+    await h.coco.quotes.mint.refresh(ref);
     const pending = await h.coco.ops.mint.prepare({ quote: ref, amount: 5 });
     return { remote, ref, pending };
   }
@@ -34,6 +36,8 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
   it('can prepare a draw with the key allocated when creating the quote', async () => {
     const quote = await h.coco.quotes.mint.create({ mintUrl: h.mint.mintUrl, method, unit: 'sat' });
 
+    h.mint.quotes.get(quote.quoteId)!.amountPaid = 5;
+    await h.coco.quotes.mint.refresh(quote);
     const pending = await h.coco.ops.mint.prepare({ quote, amount: 5 });
 
     expect(pending.pubkey).toBe(quote.pubkey);
@@ -119,7 +123,7 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
       observedAt: result.observedRemoteStateAt,
     });
     expect(result.terminalFailure?.reason).toContain(reason);
-    expect((await h.coco.quotes.mint.get(ref))?.amountPaid.toNumber()).toBe(0);
+    expect((await h.coco.quotes.mint.get(ref))?.amountPaid.toNumber()).toBe(5);
   });
 
   it('discards an unrelated response even when the operation lacks a pubkey', async () => {
@@ -132,7 +136,7 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
 
     expect(result.terminalFailure?.code).toBe('invalid_quote');
     expect(result.quoteSnapshot).toBeUndefined();
-    expect((await h.coco.quotes.mint.get(ref))?.amountPaid.toNumber()).toBe(0);
+    expect((await h.coco.quotes.mint.get(ref))?.amountPaid.toNumber()).toBe(5);
   });
 
   it('records a matching response before failing an operation without a pubkey', async () => {

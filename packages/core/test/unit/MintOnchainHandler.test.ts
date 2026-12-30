@@ -130,7 +130,6 @@ describe('MintOnchainHandler', () => {
   const buildRecoverContext = (
     localClaimabilityFacts = {
       finalizedAmount: Amount.zero(),
-      reservedAmount: Amount.zero(),
     },
   ): RecoverExecutingContext<'onchain'> => ({
     ...buildOperationContext(),
@@ -297,7 +296,7 @@ describe('MintOnchainHandler', () => {
     expect(wallet.mintProofsOnchain).not.toHaveBeenCalled();
   });
 
-  it('does not let a stale valid fresh balance veto service-authorized execution', async () => {
+  it('does not submit a draw with insufficient remote balance', async () => {
     const pending = {
       ...remoteQuote,
       ...buildOperationContext().operation,
@@ -310,13 +309,13 @@ describe('MintOnchainHandler', () => {
       amount_issued: Amount.zero(),
     });
 
-    const result = await handler.execute({
-      ...buildOperationContext(),
-      operation: { ...pending, state: 'executing' },
-    });
-
-    expect(result.status).toBe('ISSUED');
-    expect(wallet.mintProofsOnchain).toHaveBeenCalledTimes(1);
+    await expect(
+      handler.execute({
+        ...buildOperationContext(),
+        operation: { ...pending, state: 'executing' },
+      }),
+    ).rejects.toThrow('not claimable');
+    expect(wallet.mintProofsOnchain).not.toHaveBeenCalled();
   });
 
   it('recovers signed onchain outputs before retrying the mint', async () => {
@@ -363,11 +362,10 @@ describe('MintOnchainHandler', () => {
     expect(wallet.mintProofsOnchain).not.toHaveBeenCalled();
   });
 
-  it('subtracts other in-flight reservations before retrying onchain recovery', async () => {
+  it('accounts for finalized local issuance before retrying onchain recovery', async () => {
     const result = await handler.recoverExecuting(
       buildRecoverContext({
-        finalizedAmount: Amount.zero(),
-        reservedAmount: Amount.from(10),
+        finalizedAmount: Amount.from(12),
       }),
     );
 

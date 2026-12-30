@@ -9,14 +9,14 @@ import { assertOutputProofs } from '../../proofs/OutputProofs.ts';
 import { assertUniformMintOutputKeysets, mintOutputPolicy } from '../../proofs/KeysetSelection.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
-import { assessMintQuoteClaim } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
+import { assessMintQuoteClaimability } from '../../models/MintQuoteClaimability.ts';
 import type { CoreProof } from '../../types.ts';
 import {
   getSecretsFromSerializedOutputData,
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '../../utils.ts';
-import { isTerminalOperation } from '../mint/MintOperation.ts';
+import { hasCurrentMintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type {
   BatchMintMember,
@@ -83,22 +83,38 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
           `Mint quote ${quoteId} uses unit ${quote.unit}, not ${unit}`,
           quoteId,
         );
-      const facts = await tx.mintQuoteClaims.getFacts({ mintUrl, method, quoteId });
-      const standalone = facts.standaloneOperations.find((op) => !isTerminalOperation(op));
+      const facts = await tx.mintQuoteClaims.getFacts(quote);
+      const { reservation } = facts;
+      const standalone =
+        reservation.kind === 'reserved'
+          ? reservation.standalone
+          : reservation.kind === 'legacy'
+            ? reservation.standalone[0]
+            : undefined;
       if (standalone)
         throw new BatchMintAdmissionError(
           'standalone_operation',
           `Mint quote ${quoteId} is claimed by Mint Operation ${standalone.id} in state ${standalone.state}`,
           quoteId,
         );
-      const assessment = assessMintQuoteClaim(quote, facts, member.amount);
+      const assessment = assessMintQuoteClaimability(quote, {
+        finalizedAmount: facts.finalizedAmount,
+        requestedAmount: member.amount,
+      });
       if (assessment.status === 'invalid' && method === 'bolt11' && member.amount)
         throw new BatchMintAdmissionError(
           'amount_mismatch',
           `Mint quote ${quoteId} amount does not match requested amount ${member.amount}`,
           quoteId,
         );
-      if (assessment.status !== 'claimable' || !assessment.claimAmount)
+      if (
+        assessment.status !== 'claimable' ||
+        !assessment.claimAmount ||
+        reservation.kind !== 'free' ||
+        facts.fixedClaimId ||
+        !hasCurrentMintQuoteCheck(quote, facts, input.checks?.get(quoteId)) ||
+        !(await tx.mintQuoteClaims.reserve(quote, input.operationId))
+      )
         throw new BatchMintAdmissionError(
           'unclaimable',
           `Mint quote ${quoteId} is not claimable${member.amount ? ` for ${member.amount}` : ''}`,
@@ -139,6 +155,42 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
     return { operation, counter: allocation.counter };
   },
 );
+
+/**
+ * Verify every member before replay. A legacy batch can acquire the whole group only when it is
+ * the first outstanding execution on each member. Do all reads before writing any reservation.
+ */
+export const authorizeBatchMintRecovery = defineTransition<
+  { operation: ExecutingBatchMintOperation; saved: boolean },
+  boolean
+>(async (tx, { operation, saved }) => {
+  const current = await requireOperation(tx, operation.id);
+  if (current.state !== 'executing' || !sameRequest(current, operation)) return false;
+  if (!saved) await tx.mintMetadata.assertTrusted(current.mintUrl);
+  const missing = [];
+  for (const { quoteId } of current.members) {
+    const ref = { mintUrl: current.mintUrl, method: current.method, quoteId };
+    await tx.perform(assertOrdinaryChildWork, { kind: 'mint', target: ref, authority: 'resolve' });
+    const { reservation } = await tx.mintQuoteClaims.getFacts(ref);
+    if (reservation.kind === 'reserved' && reservation.id === current.id) continue;
+    if (reservation.kind !== 'legacy' || reservation.firstExecutingId !== current.id) return false;
+    if (!(await tx.mintQuotes.getMintQuote(ref.mintUrl, ref.method, quoteId))) return false;
+    missing.push(ref);
+  }
+  for (const ref of missing) {
+    if (!(await tx.mintQuoteClaims.reserve(ref, current.id)))
+      throw new Error(`Could not reserve mint quote ${ref.quoteId} for recovery`);
+  }
+  return true;
+});
+
+async function releaseMembers(tx: CoreTransaction, operation: ExecutingBatchMintOperation) {
+  for (const { quoteId } of operation.members)
+    await tx.mintQuoteClaims.release(
+      { mintUrl: operation.mintUrl, method: operation.method, quoteId },
+      operation.id,
+    );
+}
 
 /**
  * Save the complete validated proof set, attributed only to the batch, and finalize atomically.
@@ -190,6 +242,7 @@ export const applyBatchMintResult = defineTransition<
     error: undefined,
   };
   await tx.batchMintOperations.update(operation);
+  await releaseMembers(tx, current);
   return { operation, proofs: candidates, changed: true };
 });
 
@@ -213,6 +266,7 @@ export const failBatchMint = defineTransition<FailBatchMintInput, FailBatchMintR
       terminalFailure: input.failure,
     };
     await tx.batchMintOperations.update(operation);
+    await releaseMembers(tx, current);
     return { operation, changed: true };
   },
 );
@@ -224,6 +278,11 @@ export const deferBatchMintRecovery = defineTransition<DeferBatchMintRecoveryInp
     if (current.state !== 'executing') return;
     if (!sameRequest(current, input.operation))
       throw new Error('Batch Mint recovery does not match persisted request');
+    for (const { quoteId } of current.members)
+      await tx.mintQuoteClaims.assertReserved(
+        { mintUrl: current.mintUrl, method: current.method, quoteId },
+        current.id,
+      );
     await tx.batchMintOperations.update({ ...current, updatedAt: input.now, error: input.error });
   },
 );

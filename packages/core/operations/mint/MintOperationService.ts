@@ -12,13 +12,11 @@ import type {
   PendingOrLaterOperation,
 } from './MintOperation';
 import {
-  canReplaceMint,
   isDefinitiveKeysetRejection,
   getOutputProofSecrets,
-  hasPendingData,
   isTerminalOperation,
 } from './MintOperation';
-import type { MintExecutionResult, MintMethod, PendingMintCheckResult } from './MintMethodHandler';
+import type { MintExecutionResult, PendingMintCheckResult } from './MintMethodHandler';
 import type { MintService } from '../../services/MintService';
 import type { WalletService } from '../../services/WalletService';
 import type { EventBus } from '../../events/EventBus';
@@ -28,19 +26,16 @@ import { generateSubId, normalizeMintUrl } from '../../utils';
 import { MintOperationError, OperationInProgressError, UnknownMintError } from '../../models/Error';
 import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
-import { MintScopedLock, mintQuoteLockKey } from '../MintScopedLock';
+import { MintScopedLock } from '../MintScopedLock';
 import { OperationIdLock } from '../OperationIdLock';
 import type { MintQuote } from '../../models/MintQuote';
-import type { MintQuoteClaimabilityAssessment } from '../../models/MintQuoteClaimability.ts';
+import { assessMintQuoteClaimability } from '../../models/MintQuoteClaimability.ts';
 import type { MintQuoteRef } from '../../models/QuoteIdentity';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle';
-import {
-  assessMintQuoteClaim,
-  claimabilityFacts,
-  type MintQuoteClaimFacts,
-} from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
+import type { MintQuoteClaimFacts } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import type { CoreTransaction, CoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import {
+  adoptLegacyMint,
   prepareMint,
   beginMintExecution,
   applyMintResult,
@@ -48,7 +43,8 @@ import {
   cleanupMintInit,
   deferMintRecovery,
 } from './MintTransitions.ts';
-import type { PrepareMintResult } from './MintTransitionTypes.ts';
+import { checkMintQuoteRemainder, type MintQuoteCheck } from './MintQuoteAdmission.ts';
+import type { ApplyMintResult, PrepareMintResult } from './MintTransitionTypes.ts';
 import {
   assertUniformMintOutputKeysets,
   mintOutputPolicy,
@@ -56,9 +52,18 @@ import {
 } from '../../proofs/KeysetSelection.ts';
 import { restoreOutputProofs } from '../../infra/ProofRestore.ts';
 
-export interface ClaimMintQuoteOptions {
-  autoClaimRemaining?: boolean;
+export interface AvailableMintClaim extends MintQuoteRef {
+  kind: 'available';
+  unit: string;
+  amount: Amount;
+  check: MintQuoteCheck;
+  evidence: string;
 }
+
+export type MintQuoteClaim =
+  | AvailableMintClaim
+  | { kind: 'pending'; id: string }
+  | { kind: 'legacy'; ref: MintQuoteRef };
 
 /**
  * MintOperationService orchestrates mint quote redemption as a crash-safe saga.
@@ -73,16 +78,17 @@ export class MintOperationService {
       handlerProvider: MintHandlerProvider;
       mintOperationQueries: Pick<
         MintOperationRepository,
-        'getById' | 'getByQuoteId' | 'getByMintUrl' | 'getByState' | 'getPending'
+        'getById' | 'getByMintUrl' | 'getByState' | 'getPending'
       >;
-      proofQueries: Pick<ProofRepository, 'getProofBySecret'>;
+      proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
       transactionRunner: CoreTransactionRunner;
       loadSeed: () => Promise<Uint8Array>;
       quoteLifecycle: Pick<
         QuoteLifecycle,
         | 'requireMintQuoteRefForPrepare'
         | 'getMintQuote'
-        | 'getPendingMintQuotes'
+        | 'ensureMintQuoteRecordForOperation'
+        | 'refreshMintQuoteForClaim'
         | 'recordMintQuoteSnapshot'
       >;
       mintService: Pick<
@@ -106,15 +112,13 @@ export class MintOperationService {
   }
 
   private async acquireOperationLockAfterWait(operationId: string): Promise<() => void> {
-    try {
-      return await this.acquireOperationLock(operationId);
-    } catch (error) {
-      if (!(error instanceof OperationInProgressError)) {
-        throw error;
+    while (true) {
+      try {
+        return await this.acquireOperationLock(operationId);
+      } catch (error) {
+        if (!(error instanceof OperationInProgressError)) throw error;
+        await this.operationIdLock.waitForUnlock(operationId);
       }
-
-      await this.operationIdLock.waitForUnlock(operationId);
-      return this.acquireOperationLock(operationId);
     }
   }
 
@@ -159,9 +163,21 @@ export class MintOperationService {
     return this.recoveryLock !== null;
   }
 
-  async prepare(quoteRef: MintQuoteRef, requestedAmount: Amount): Promise<PendingMintOperation> {
+  async prepare(
+    quoteRef: MintQuoteRef,
+    requestedAmount: Amount,
+    checked?: MintQuoteCheck,
+  ): Promise<PendingMintOperation> {
     await this.assertCanResolve(quoteRef);
     const quote = await this.dependencies.quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
+    let check = checked;
+    if (quote.reusable && !check) {
+      const facts = await this.runChecked(quote, async (tx) => {
+        await tx.mintMetadata.assertTrusted(quote.mintUrl);
+        return tx.mintQuoteClaims.getFacts(quote);
+      });
+      check = await checkMintQuoteRemainder(this.dependencies.quoteLifecycle, quote, facts);
+    }
     // Serializes same-mint preparation, including the metadata refresh. Not required for correctness.
     const releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
     let result: PrepareMintResult;
@@ -194,6 +210,7 @@ export class MintOperationService {
           amount,
           unit: quote.unit,
           activeKeys,
+          check,
           seed,
           now,
         }),
@@ -253,15 +270,12 @@ export class MintOperationService {
         );
       }
 
-      const quote = await this.dependencies.quoteLifecycle.getMintQuote(
-        operation.mintUrl,
-        operation.method,
-        operation.quoteId,
-      );
-      if (quote) {
-        return this.claimPendingQuoteOperation(operation as PendingMintOperation, quote);
+      const { reservation } = await this.readClaimFacts(operation);
+      if (reservation.kind === 'legacy') {
+        await this.recoverLegacyQuote(operation, operationId);
+        return (await this.getOperation(operationId)) ?? operation;
       }
-
+      if (reservation.kind === 'reserved' && reservation.id !== operationId) return operation;
       return this.executeReadyOperation(operationId);
     }
   }
@@ -285,6 +299,16 @@ export class MintOperationService {
       }
 
       await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
+      let observedQuote: MintQuote | undefined;
+      if (operation.method !== 'bolt11') {
+        const quote = await this.runChecked(operationId, async (tx) => {
+          await tx.mintMetadata.assertTrusted(operation.mintUrl);
+          await tx.mintQuoteClaims.assertReserved(operation, operationId);
+          return tx.mintQuotes.getMintQuote(operation.mintUrl, operation.method, operation.quoteId);
+        });
+        if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
+        observedQuote = await this.dependencies.quoteLifecycle.refreshMintQuoteForClaim(quote);
+      }
       const now = Date.now();
       const authorization = await this.runChecked(operationId, (tx) =>
         tx.perform(beginMintExecution, { operationId, now }),
@@ -325,6 +349,7 @@ export class MintOperationService {
             mintAdapter: this.dependencies.mintAdapter,
             logger: this.dependencies.logger,
             operation: executing as any,
+            observedQuote,
             wallet,
           });
         } catch (e) {
@@ -345,7 +370,9 @@ export class MintOperationService {
           case 'ALREADY_ISSUED':
             return await this.finalizeIssuedOperation(
               executing,
-              (await this.hasSavedOutputs(executing)) ? [] : await this.restoreOutputs(executing),
+              (await this.savedOutputs(executing)) === 'complete'
+                ? []
+                : await this.restoreOutputs(executing),
             );
           case 'FAILED':
             throw new Error(result.error ?? 'Mint execution failed');
@@ -408,86 +435,127 @@ export class MintOperationService {
     });
 
     try {
-      let initCount = 0;
-      let pendingCount = 0;
-      let executingCount = 0;
-
       const initOps = await this.dependencies.mintOperationQueries.getByState('init');
-      for (const op of initOps) {
-        if (!(await this.canResolve(op.id))) continue;
+      const pending = await this.dependencies.mintOperationQueries.getPending();
+      // A reserved executing owner may still have unreserved legacy plans waiting behind it.
+      pending.sort((a, b) => Number(b.state === 'executing') - Number(a.state === 'executing'));
+      const visited = new Set<string>();
+      for (const op of [...initOps, ...pending]) {
+        if (visited.has(op.id) || !(await this.canResolve(op.id))) continue;
         try {
-          await this.recoverInitOperation(op as InitMintOperation);
-          initCount++;
-        } catch (e) {
-          if (e instanceof OperationInProgressError) {
-            this.dependencies.logger?.debug('Mint init operation in progress, skipping recovery', {
-              operationId: op.id,
-            });
+          if (op.state === 'init') {
+            await this.recoverInitOperation(op);
             continue;
           }
-          this.dependencies.logger?.warn('Failed to recover mint init operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      const pendingOps = await this.dependencies.mintOperationQueries.getByState('pending');
-      for (const op of pendingOps) {
-        if (!(await this.canResolve(op.id))) continue;
-        try {
-          if (await this.dependencies.mintService.isTrustedMint(op.mintUrl)) {
-            await this.checkPendingOperation(op.id);
-            pendingCount++;
-          } else {
-            this.dependencies.logger?.warn(
-              'Skipping recovery of pending operation for untrusted mint',
-              {
-                operationId: op.id,
-                mintUrl: op.mintUrl,
-              },
-            );
+          if (isTerminalOperation(op)) continue;
+          const { reservation } = await this.readClaimFacts(op);
+          if (reservation.kind === 'legacy') {
+            for (const original of reservation.standalone) visited.add(original.id);
+            await this.recoverLegacyQuote(op);
+          } else if (reservation.kind === 'reserved' && reservation.id === op.id) {
+            if (op.state === 'executing') await this.recoverExecutingOperation(op);
+            else if (await this.dependencies.mintService.isTrustedMint(op.mintUrl))
+              await this.checkPendingOperation(op.id);
           }
-        } catch (e) {
-          this.dependencies.logger?.warn('Failed to reconcile stale pending mint operation', {
+        } catch (error) {
+          if (error instanceof OperationInProgressError) continue;
+          this.dependencies.logger?.warn('Could not recover mint operation', {
             operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
+            error: error instanceof Error ? error.message : String(error),
           });
         }
       }
-
-      const executingOps = await this.dependencies.mintOperationQueries.getByState('executing');
-      for (const op of executingOps) {
-        if (!(await this.canResolve(op.id))) continue;
-        try {
-          await this.recoverExecutingOperation(op as ExecutingMintOperation);
-          executingCount++;
-        } catch (e) {
-          if (e instanceof OperationInProgressError) {
-            this.dependencies.logger?.debug(
-              'Mint executing operation in progress, skipping recovery',
-              {
-                operationId: op.id,
-              },
-            );
-            continue;
-          }
-
-          this.dependencies.logger?.error('Error recovering executing mint operation', {
-            operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      this.dependencies.logger?.info('Mint operation recovery completed', {
-        initOperations: initCount,
-        pendingOperations: pendingCount,
-        executingOperations: executingCount,
-      });
     } finally {
       this.recoveryLock = null;
       releaseRecoveryLock!();
+    }
+  }
+
+  /**
+   * Old pending requests may have been signed before a crash. Inspect every original output set
+   * before replaying anything. An underfunded earlier plan must not hide a later signed one.
+   */
+  private async recoverLegacyQuote(ref: MintQuoteRef, targetId?: string): Promise<void> {
+    const { reservation } = await this.runChecked(ref, (tx) => tx.mintQuoteClaims.getFacts(ref));
+    if (reservation.kind !== 'legacy' || !reservation.standalone.length) return;
+    await this.dependencies.quoteLifecycle.ensureMintQuoteRecordForOperation(
+      reservation.standalone[0]!,
+    );
+    let unresolved = false;
+    for (const operation of reservation.standalone) {
+      if (!(await this.canResolve(operation.id))) return;
+      try {
+        const saved = await this.savedOutputs(operation);
+        if (
+          saved !== 'complete' &&
+          !(await this.dependencies.mintService.isTrustedMint(ref.mintUrl))
+        ) {
+          unresolved = true;
+          continue;
+        }
+        const proofs = saved === 'complete' ? [] : await this.restoreOutputs(operation);
+        if (saved !== 'complete' && !proofs.length) {
+          if (saved === 'partial') unresolved = true;
+          continue;
+        }
+        if (targetId && targetId !== operation.id) {
+          unresolved = true;
+          continue;
+        }
+        // Adopt and settle in one transaction. No new submission is authorized by this branch.
+        const now = Date.now();
+        const result = await this.runChecked(operation.id, async (tx) => {
+          const executing = await tx.perform(adoptLegacyMint, { operation, signed: true, now });
+          if (!executing) return;
+          return tx.perform(applyMintResult, { operation: executing, proofs, now });
+        });
+        if (result?.changed) this.publishFinalized(result);
+        else unresolved = true;
+      } catch (error) {
+        unresolved = true;
+        this.dependencies.logger?.warn('Could not establish the outcome of an old mint request', {
+          operationId: operation.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (unresolved) return;
+    // Each successful replay removes one old request. Re-read after every settlement so a crash
+    // or a competing recovery can never turn an outstanding plan into available balance.
+    for (let remaining = reservation.standalone.length; remaining > 0; remaining--) {
+      const current = (await this.readClaimFacts(ref)).reservation;
+      if (current.kind !== 'legacy') return;
+      const operation = current.firstExecutingId
+        ? current.standalone.find((op) => op.id === current.firstExecutingId)
+        : current.standalone[0];
+      if (!operation || (targetId && operation.id !== targetId)) return;
+      const release = await this.acquireOperationLock(operation.id);
+      try {
+        if (operation.state === 'pending') {
+          if (!(await this.dependencies.mintService.isTrustedMint(ref.mintUrl))) return;
+          const quote = await this.dependencies.quoteLifecycle.getMintQuote(
+            ref.mintUrl,
+            ref.method,
+            ref.quoteId,
+          );
+          if (!quote) return;
+          await this.dependencies.quoteLifecycle.refreshMintQuoteForClaim(quote);
+        }
+        const now = Date.now();
+        const executing = await this.runChecked(operation.id, (tx) =>
+          tx.perform(adoptLegacyMint, { operation, signed: false, now }),
+        );
+        if (!executing) return;
+        if (operation.state === 'pending')
+          this.dependencies.eventBus.emit('mint-op:executing', {
+            mintUrl: executing.mintUrl,
+            operationId: executing.id,
+            operation: executing,
+          });
+        await this.recoverExecutingOperation(executing, { skipLock: true });
+      } finally {
+        release();
+      }
     }
   }
 
@@ -496,6 +564,9 @@ export class MintOperationService {
     options?: { skipLock?: boolean },
   ): Promise<void> {
     await this.assertCanResolve(op.id);
+    const { reservation } = await this.readClaimFacts(op);
+    if (reservation.kind === 'legacy') return this.recoverLegacyQuote(op, op.id);
+    if (reservation.kind !== 'reserved' || reservation.id !== op.id) return;
     const releaseLock = options?.skipLock ? undefined : await this.acquireOperationLock(op.id);
     try {
       const current = await this.dependencies.mintOperationQueries.getById(op.id);
@@ -520,7 +591,8 @@ export class MintOperationService {
 
       const executing = current as ExecutingMintOperation;
 
-      if (await this.hasSavedOutputs(executing)) {
+      const saved = await this.savedOutputs(executing);
+      if (saved === 'complete') {
         await this.finalizeIssuedOperation(executing);
         return;
       }
@@ -538,12 +610,22 @@ export class MintOperationService {
       }
 
       assertUniformMintOutputKeysets(executing.outputData, mintOutputPolicy([executing]));
+      if (saved === 'partial') {
+        // Partial local proof evidence rules out a safe replay, even after an empty Restore.
+        const proofs = await this.restoreOutputs(executing);
+        if (proofs.length) await this.finalizeIssuedOperation(executing, proofs);
+        return;
+      }
       const handler = this.dependencies.handlerProvider.get(executing.method);
       const wallet = await this.dependencies.walletService.getWallet(
         executing.mintUrl,
         executing.unit,
       );
-      const facts = await this.readClaimFacts(executing, executing.id);
+      const facts = await this.runChecked(executing.id, async (tx) => {
+        await tx.mintMetadata.assertTrusted(executing.mintUrl);
+        await tx.mintQuoteClaims.assertReserved(executing, executing.id);
+        return tx.mintQuoteClaims.getFacts(executing);
+      });
       // A retry after an interrupted Restore must not resubmit against a stale remote response.
       const quote =
         executing.method === 'bolt11'
@@ -560,7 +642,7 @@ export class MintOperationService {
         logger: this.dependencies.logger,
         operation: executing as any,
         wallet,
-        localClaimabilityFacts: claimabilityFacts(facts),
+        localClaimabilityFacts: { finalizedAmount: facts.finalizedAmount },
         restoreOutputs: () => this.restoreOutputs(executing),
         recordQuoteSnapshot: async (snapshot) => {
           await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
@@ -577,10 +659,9 @@ export class MintOperationService {
           break;
         }
         case 'UNRESOLVED':
-          await this.deferRecovery(executing, result.error);
-          break;
         case 'REJECTED':
-          await this.failOperation(executing, result.error);
+          // A rejection on replay cannot establish what happened to the original request.
+          await this.deferRecovery(executing, result.error);
           break;
       }
     } finally {
@@ -594,47 +675,6 @@ export class MintOperationService {
     return this.dependencies.mintOperationQueries.getById(operationId);
   }
 
-  async getOperationByQuote(
-    mintUrl: string,
-    method: MintMethod,
-    quoteId: string,
-  ): Promise<MintOperation | null> {
-    const operations = await this.getOperationsForQuote(mintUrl, method, quoteId);
-    if (operations.length === 0) {
-      return null;
-    }
-
-    const sorted = operations.sort((a, b) => {
-      if (a.updatedAt !== b.updatedAt) {
-        return b.updatedAt - a.updatedAt;
-      }
-      if (a.createdAt !== b.createdAt) {
-        return b.createdAt - a.createdAt;
-      }
-      return b.id.localeCompare(a.id);
-    });
-
-    const finalized = sorted.find((op) => op.state === 'finalized');
-    if (finalized) {
-      return finalized;
-    }
-
-    const terminal = sorted.find((op) => isTerminalOperation(op));
-    if (terminal) {
-      return terminal;
-    }
-
-    return sorted[0] ?? null;
-  }
-
-  async getOperationsForQuote(
-    mintUrl: string,
-    method: MintMethod,
-    quoteId: string,
-  ): Promise<MintOperation[]> {
-    return this.dependencies.mintOperationQueries.getByQuoteId(mintUrl, method, quoteId);
-  }
-
   async listOperationsByQuote(mintUrl: string, quoteId: string): Promise<MintOperation[]> {
     const operations = await this.dependencies.mintOperationQueries.getByMintUrl(
       normalizeMintUrl(mintUrl),
@@ -644,219 +684,77 @@ export class MintOperationService {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  async claimMintQuote(
-    mintUrl: string,
-    method: MintMethod,
-    quoteId: string,
-    options: ClaimMintQuoteOptions = {},
-  ): Promise<MintOperation[]> {
-    await this.assertCanResolve({ mintUrl, method, quoteId });
-    const releaseQuoteLock = await this.mintScopedLock.acquire(
-      mintQuoteLockKey({ mintUrl, method, quoteId }),
+  /** Classify once from one local snapshot. Admission and authorization recheck in their own scope. */
+  async getMintQuoteClaim(
+    identity: MintQuoteRef,
+    retry = false,
+  ): Promise<MintQuoteClaim | undefined> {
+    const ref = { ...identity, mintUrl: normalizeMintUrl(identity.mintUrl) };
+    const local = await this.runChecked(ref, async (tx) => {
+      await tx.mintMetadata.assertTrusted(ref.mintUrl);
+      const quote = await tx.mintQuotes.getMintQuote(ref.mintUrl, ref.method, ref.quoteId);
+      if (!quote) return;
+      const facts = await tx.mintQuoteClaims.getFacts(quote);
+      const keysetId =
+        retry && facts.reservation.kind === 'free'
+          ? await tx.mintMetadata.activeOutputKeysetId(
+              quote.mintUrl,
+              quote.unit,
+              mintOutputPolicy([quote]),
+            )
+          : undefined;
+      return { quote, facts, keysetId };
+    });
+    if (!local) return;
+    const { facts } = local;
+    const { reservation, finalizedAmount } = facts;
+    if (reservation.kind === 'legacy')
+      return reservation.standalone.length ? { kind: 'legacy', ref } : undefined;
+    const owner = reservation.kind === 'reserved' ? reservation.standalone : undefined;
+    if (reservation.kind === 'reserved' && owner?.state !== 'pending') return;
+    if (!owner && facts.fixedClaimId) return;
+    const check = await checkMintQuoteRemainder(
+      this.dependencies.quoteLifecycle,
+      local.quote,
+      facts,
     );
-    try {
-      const quote = await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
-      if (!quote) {
-        throw new Error(
-          `Cannot claim mint quote ${quoteId}: quote for ${method} at ${mintUrl} was not found`,
-        );
-      }
-      const facts = await this.readClaimFacts({ mintUrl, method, quoteId });
-      const siblings = facts.standaloneOperations;
-      const assessment = assessMintQuoteClaim(quote, facts);
-      const claimable = assessment.claimAmount ?? Amount.zero();
-      if (assessment.status === 'complete') {
-        const completed: MintOperation[] = [];
-        for (const operation of siblings) {
-          if (operation.state === 'pending') {
-            completed.push(await this.executeReadyOperation(operation.id));
-          }
-        }
-        return completed;
-      }
-      if (assessment.status !== 'claimable' || claimable.isZero()) {
-        return [];
-      }
-      if (
-        quote.method === 'bolt11' &&
-        siblings.some((op) => op.state === 'failed' && !canReplaceMint(op))
-      )
-        return [];
-      let selectedAmount = Amount.zero();
-      const selected: PendingMintOperation[] = [];
-      const autoClaimRemaining = options.autoClaimRemaining ?? true;
-
-      for (const operation of siblings) {
-        if (operation.state !== 'pending') {
-          continue;
-        }
-
-        const nextAmount = selectedAmount.add(operation.amount);
-        if (nextAmount.greaterThan(claimable)) {
-          break;
-        }
-
-        selected.push(operation as PendingMintOperation);
-        selectedAmount = nextAmount;
-      }
-
-      const claimed: MintOperation[] = [];
-      let committedAmount = Amount.zero();
-      for (const operation of selected) {
-        const executed = await this.executeReadyOperation(operation.id);
-        claimed.push(executed);
-        // Only a definitive initial keyset failure permits immediate replacement.
-        if (!canReplaceMint(executed)) {
-          committedAmount = committedAmount.add(operation.amount);
-        }
-      }
-
-      const remaining = claimable.subtract(committedAmount);
-      if (autoClaimRemaining && !remaining.isZero()) {
-        const refreshedQuote =
-          (await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId)) ?? quote;
-        const currentAssessment = assessMintQuoteClaim(
-          refreshedQuote,
-          await this.readClaimFacts({ mintUrl, method, quoteId }),
-        );
-        if (currentAssessment.status === 'claimable' && currentAssessment.claimAmount) {
-          const autoClaimAmount = remaining.lessThan(currentAssessment.claimAmount)
-            ? remaining
-            : currentAssessment.claimAmount;
-
-          if (!autoClaimAmount.isZero()) {
-            const autoClaim = await this.createAutoClaimOperation(refreshedQuote, autoClaimAmount);
-            claimed.push(await this.executeReadyOperation(autoClaim.id));
-          }
-        }
-      }
-
-      return claimed;
-    } finally {
-      releaseQuoteLock();
-    }
-  }
-
-  /**
-   * `onCoordinatedQuote` receives quotes skipped because an active Mint Swap coordinates them, so a
-   * background scheduler can resume them once the parent stops.
-   */
-  async claimPendingMintQuotes(
-    options: ClaimMintQuoteOptions = {},
-    onCoordinatedQuote?: (quote: MintQuoteRef) => void,
-  ): Promise<MintOperation[]> {
-    const quotes = await this.dependencies.quoteLifecycle.getPendingMintQuotes();
-    const claimed: MintOperation[] = [];
-
-    for (const quote of quotes) {
-      if (!(await this.canResolve(quote))) {
-        onCoordinatedQuote?.({
-          mintUrl: quote.mintUrl,
-          method: quote.method,
-          quoteId: quote.quoteId,
-        });
-        continue;
-      }
-      if (!(await this.dependencies.mintService.isTrustedMint(quote.mintUrl))) {
-        this.dependencies.logger?.debug('Skipping pending mint quote for untrusted mint', {
-          mintUrl: quote.mintUrl,
-          method: quote.method,
-        });
-        continue;
-      }
-      claimed.push(
-        ...(await this.claimMintQuote(quote.mintUrl, quote.method, quote.quoteId, options)),
-      );
-    }
-
-    return claimed;
-  }
-
-  /** @internal Used by background schedulers to assess a canonical quote with local operation facts. */
-  async getMintQuoteClaimability(
-    mintUrl: string,
-    method: MintMethod,
-    quoteId: string,
-    options: { requestedAmount?: Amount; targetOperationId?: string } = {},
-  ): Promise<MintQuoteClaimabilityAssessment | undefined> {
-    const quote = await this.dependencies.quoteLifecycle.getMintQuote(mintUrl, method, quoteId);
-    if (!quote) {
-      return undefined;
-    }
-
-    const facts = await this.readClaimFacts(
-      { mintUrl, method, quoteId },
-      options.targetOperationId,
+    const quote = check?.quote ?? local.quote;
+    const assessment = assessMintQuoteClaimability(quote, {
+      finalizedAmount,
+      requestedAmount: owner?.amount,
+    });
+    const evidence = [quote.amountPaid, quote.amountIssued, finalizedAmount, local.keysetId].join(
+      '/',
     );
-    return assessMintQuoteClaim(quote, facts, options.requestedAmount);
-  }
-
-  private async claimPendingQuoteOperation(
-    operation: PendingMintOperation,
-    initialQuote: MintQuote,
-  ): Promise<MintOperation> {
-    const releaseQuoteLock = await this.mintScopedLock.acquire(mintQuoteLockKey(operation));
-    try {
-      const current = await this.dependencies.mintOperationQueries.getById(operation.id);
-      if (!current || current.state !== 'pending') {
-        if (current) return current;
-        throw new Error(`Operation ${operation.id} not found`);
-      }
-
-      const pending = current as PendingMintOperation;
-      const quote =
-        (await this.dependencies.quoteLifecycle.getMintQuote(
-          pending.mintUrl,
-          pending.method,
-          pending.quoteId,
-        )) ?? initialQuote;
-
-      const assessment = assessMintQuoteClaim(
-        quote,
-        await this.readClaimFacts(pending, pending.id),
-        pending.amount,
-      );
-      if (assessment.status === 'invalid') {
-        throw new Error(`Mint quote ${pending.quoteId} has invalid claimability accounting`);
-      }
-      if (assessment.status === 'waiting') {
-        this.dependencies.logger?.info('Mint quote is not sufficiently funded for operation', {
-          operationId: pending.id,
-          mintUrl: pending.mintUrl,
-          quoteId: pending.quoteId,
-          requestedAmount: pending.amount.toString(),
-          claimableAmount: assessment.claimAmount?.toString() ?? '0',
-        });
-        return pending;
-      }
-
-      return await this.executeReadyOperation(pending.id);
-    } finally {
-      releaseQuoteLock();
+    if (owner) {
+      if (assessment.status === 'claimable' || assessment.status === 'complete')
+        return { kind: 'pending', id: owner.id };
+      return;
     }
+    if (assessment.status !== 'claimable' || !assessment.claimAmount) return;
+    return {
+      kind: 'available',
+      mintUrl: quote.mintUrl,
+      method: quote.method,
+      quoteId: quote.quoteId,
+      unit: quote.unit,
+      amount: assessment.claimAmount,
+      check: check ?? { quote, finalizedAmount },
+      evidence,
+    };
   }
 
-  private async createAutoClaimOperation(
-    quote: MintQuote,
-    amount: Amount,
-  ): Promise<PendingMintOperation> {
-    return this.prepare(
-      { mintUrl: quote.mintUrl, method: quote.method, quoteId: quote.quoteId },
-      amount,
-    );
+  async claimMintQuote(claim: MintQuoteClaim): Promise<void> {
+    if (claim.kind === 'legacy') return this.recoverLegacyQuote(claim.ref);
+    const id =
+      claim.kind === 'pending'
+        ? claim.id
+        : (await this.prepare(claim, claim.amount, claim.check)).id;
+    await this.execute(id);
   }
 
-  /** Informational read of the shared claim facts; authorizing transitions reread them in scope. */
-  private readClaimFacts(
-    quote: MintQuoteRef,
-    excludeOperationId?: string,
-  ): Promise<MintQuoteClaimFacts> {
-    return this.dependencies.transactionRunner.run((tx) =>
-      tx.mintQuoteClaims.getFacts(
-        { mintUrl: quote.mintUrl, method: quote.method, quoteId: quote.quoteId },
-        { excludeOperationId },
-      ),
-    );
+  private readClaimFacts(quote: MintQuoteRef): Promise<MintQuoteClaimFacts> {
+    return this.dependencies.transactionRunner.run((tx) => tx.mintQuoteClaims.getFacts(quote));
   }
 
   async getInFlightOperations(): Promise<MintOperation[]> {
@@ -900,10 +798,14 @@ export class MintOperationService {
     throw error;
   }
 
-  private async restoreOutputs(op: ExecutingMintOperation): Promise<Proof[]> {
+  private async restoreOutputs(
+    op: PendingMintOperation | ExecutingMintOperation,
+  ): Promise<Proof[]> {
     const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(op.mintUrl);
     const wallet = await this.dependencies.walletService.getWallet(op.mintUrl, op.unit);
-    return restoreOutputProofs(wallet, metadata.keysets, op.unit, op.outputData);
+    return restoreOutputProofs(wallet, metadata.keysets, op.unit, op.outputData, {
+      requireComplete: true,
+    });
   }
 
   private async finalizeIssuedOperation(
@@ -914,21 +816,24 @@ export class MintOperationService {
     const result = await this.runChecked(op.id, (tx) =>
       tx.perform(applyMintResult, { operation: op, proofs, now }),
     );
-    if (result.changed) {
-      for (const keysetId of new Set(result.proofs.map((proof) => proof.id))) {
-        this.dependencies.eventBus.emit('proofs:saved', {
-          mintUrl: op.mintUrl,
-          keysetId,
-          proofs: result.proofs.filter((proof) => proof.id === keysetId),
-        });
-      }
-      this.dependencies.eventBus.emit('mint-op:finalized', {
+    if (result.changed) this.publishFinalized(result);
+    return result.operation;
+  }
+
+  private publishFinalized(result: ApplyMintResult): void {
+    const op = result.operation;
+    for (const keysetId of new Set(result.proofs.map((proof) => proof.id))) {
+      this.dependencies.eventBus.emit('proofs:saved', {
         mintUrl: op.mintUrl,
-        operationId: op.id,
-        operation: result.operation,
+        keysetId,
+        proofs: result.proofs.filter((proof) => proof.id === keysetId),
       });
     }
-    return result.operation;
+    this.dependencies.eventBus.emit('mint-op:finalized', {
+      mintUrl: op.mintUrl,
+      operationId: op.id,
+      operation: result.operation,
+    });
   }
 
   private async failOperation(
@@ -976,6 +881,18 @@ export class MintOperationService {
         }'`,
       );
     }
+    const { reservation } = await this.readClaimFacts(op);
+    if (
+      reservation.kind === 'legacy' ||
+      (reservation.kind === 'reserved' && reservation.id !== op.id)
+    ) {
+      if (reservation.kind === 'legacy') await this.recoverLegacyQuote(op, operationId);
+      const current = await this.getOperation(operationId);
+      return {
+        observedRemoteStateAt: Date.now(),
+        category: current?.state === 'finalized' ? 'completed' : 'waiting',
+      };
+    }
     const handler = this.dependencies.handlerProvider.get(op.method);
 
     const observation = await handler.checkPending({
@@ -1005,11 +922,11 @@ export class MintOperationService {
       if (!canonicalQuote) {
         throw new Error(`Pending mint observation for operation ${op.id} has no quote snapshot`);
       }
-      const assessment = assessMintQuoteClaim(
-        canonicalQuote,
-        await this.readClaimFacts(op, op.id),
-        op.amount,
-      );
+      const { finalizedAmount } = await this.readClaimFacts(op);
+      const assessment = assessMintQuoteClaimability(canonicalQuote, {
+        finalizedAmount,
+        requestedAmount: op.amount,
+      });
       result = {
         observedRemoteStateAt: observation.observedAt,
         quoteSnapshot: observation.quoteSnapshot,
@@ -1076,23 +993,11 @@ export class MintOperationService {
     return result.operation;
   }
 
-  private async hasSavedOutputs(op: PendingOrLaterOperation): Promise<boolean> {
-    if (!hasPendingData(op)) {
-      return false;
-    }
-
-    const outputSecrets = getOutputProofSecrets(op);
-    if (outputSecrets.length === 0) {
-      return false;
-    }
-
-    for (const secret of outputSecrets) {
-      const proof = await this.dependencies.proofQueries.getProofBySecret(op.mintUrl, secret);
-      if (!proof) {
-        return false;
-      }
-    }
-
-    return true;
+  private async savedOutputs(
+    op: PendingOrLaterOperation,
+  ): Promise<'empty' | 'partial' | 'complete'> {
+    const secrets = getOutputProofSecrets(op);
+    const saved = await this.dependencies.proofQueries.getProofsBySecrets(op.mintUrl, secrets);
+    return saved.length === 0 ? 'empty' : saved.length === secrets.length ? 'complete' : 'partial';
   }
 }

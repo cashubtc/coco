@@ -734,6 +734,9 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           const paidQuote = await awaitMintQuoteReadyFromEvents(mgr!, pendingMint);
           expect(paidQuote?.quoteId).toBe(pendingMint.quoteId);
           expect(paidQuote?.state).toBe('PAID');
+          expect(await repositories.mintQuoteRepository.getMintQuoteReservation(pendingMint)).toBe(
+            pendingMint.id,
+          );
 
           const finalizedEventPromise = waitForEvent<{
             mintUrl: string;
@@ -746,6 +749,9 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           const finalizedEvent = await finalizedEventPromise;
           expect(finalizedEvent.mintUrl).toBe(mintUrl);
           expect(finalizedEvent.operation.quoteId).toBe(pendingMint.quoteId);
+          expect(await repositories.mintQuoteRepository.getMintQuoteReservation(pendingMint)).toBe(
+            null,
+          );
 
           expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBeGreaterThanOrEqual(100);
         } finally {
@@ -1011,6 +1017,16 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
             quote,
             amount: 7,
           });
+          // A funded second withdrawal still has to wait for the first to settle.
+          const conflict = await mgr.ops.mint
+            .prepare({ quote, amount: 5 })
+            .catch((error: unknown) => error);
+          expect(conflict instanceof Error && 'reason' in conflict && conflict.reason).toBe(
+            'quote_busy',
+          );
+          expect(await mgr.ops.mint.listByQuote(quote)).toHaveLength(1);
+          const finalizedFirst = await mgr.ops.mint.execute(first.id);
+          expect(finalizedFirst.state).toBe('finalized');
           const second = await mgr.ops.mint.prepare({
             quote,
             amount: 5,
@@ -1025,11 +1041,13 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           );
           expect(siblings).toHaveLength(2);
 
-          const finalizedFirst = await mgr.ops.mint.execute(first.id);
           const finalizedSecond = await mgr.ops.mint.execute(second.id);
 
-          expect(finalizedFirst.state).toBe('finalized');
           expect(finalizedSecond.state).toBe('finalized');
+          const history = await mgr.ops.mint.listByQuote(quote);
+          expect(history).toHaveLength(2);
+          for (const id of [first.id, second.id])
+            expect(history.find((op) => op.id === id)?.state).toBe('finalized');
           expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBeGreaterThanOrEqual(12);
 
           const storedQuote = await repositories.mintQuoteRepository.getMintQuote(

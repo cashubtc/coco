@@ -13,6 +13,7 @@ import {
   stringifyJson,
   type MintMethodRemoteState,
   type MintQuote,
+  type MintQuoteRef,
   type QuoteIdentity,
 } from '@cashu/coco-core/adapter';
 import type { IdbDb, MintQuoteRow } from '../lib/db.ts';
@@ -135,6 +136,37 @@ export class IdbMintQuoteRepository implements MintQuoteRepository {
     return row ? rowToMintQuote(row) : null;
   }
 
+  async getMintQuoteReservation(quote: MintQuoteRef): Promise<string | null> {
+    const row = await this.db
+      .table<MintQuoteRow, [string, string, string]>('coco_cashu_canonical_mint_quotes')
+      .get([normalizeMintUrl(quote.mintUrl), quote.method, quote.quoteId]);
+    return row?.usedByOperationId ?? null;
+  }
+
+  reserveMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    return this.setReservation(quote, null, operationId);
+  }
+
+  releaseMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    return this.setReservation(quote, operationId, null);
+  }
+
+  private setReservation(
+    quote: MintQuoteRef,
+    expected: string | null,
+    next: string | null,
+  ): Promise<boolean> {
+    return this.db.runTransaction('rw', ['coco_cashu_canonical_mint_quotes'], async (tx) => {
+      const table = tx.table<MintQuoteRow, [string, string, string]>(
+        'coco_cashu_canonical_mint_quotes',
+      );
+      const row = await table.get([normalizeMintUrl(quote.mintUrl), quote.method, quote.quoteId]);
+      if (!row || (row.usedByOperationId ?? null) !== expected) return false;
+      await table.put({ ...row, usedByOperationId: next });
+      return true;
+    });
+  }
+
   async upsertMintQuote(quote: MintQuote): Promise<void> {
     const now = Date.now();
     const normalizedMintUrl = normalizeMintUrl(quote.mintUrl);
@@ -171,7 +203,13 @@ export class IdbMintQuoteRepository implements MintQuoteRepository {
       createdAt: quote.createdAt,
       updatedAt: quote.updatedAt || now,
     };
-    await (this.db as any).table('coco_cashu_canonical_mint_quotes').put(row);
+    await this.db.runTransaction('rw', ['coco_cashu_canonical_mint_quotes'], async (tx) => {
+      const table = tx.table<MintQuoteRow, [string, string, string]>(
+        'coco_cashu_canonical_mint_quotes',
+      );
+      const current = await table.get([normalizedMintUrl, quote.method, quote.quoteId]);
+      await table.put({ ...row, usedByOperationId: current?.usedByOperationId ?? null });
+    });
   }
 
   async setMintQuoteState(

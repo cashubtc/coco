@@ -137,9 +137,10 @@ Claimability because reusable mint quotes can already be claimable before anothe
 _Avoid_: Mint quote paid state, payment status
 
 **Mint Quote Reservation**:
-Paid value from a Mint Quote that Coco has committed to an active issuance but the mint has not yet
-reported as issued. A pending Mint Operation does not reserve value; several reservations may
-coexist for a reusable Mint Quote within its claimable balance.
+The exclusive right of one Mint Operation or Batch Mint Operation to use a Mint Quote in a Wallet.
+A standalone operation holds it from preparation through execution and recovery. A batch holds
+all its members together. Settlement releases the reservation. The quote can still receive
+payments while reserved.
 _Avoid_: Remote issued amount, proof reservation, quote ownership
 
 **Quote Expiry**:

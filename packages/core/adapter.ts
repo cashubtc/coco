@@ -144,3 +144,4 @@ export {
   MintSwapIdentityConflictError,
   type MintSwapIdentityKind,
 } from './operations/mintSwap/MintSwapErrors.ts';
+export { backfillMintQuoteReservations } from './repositories/mintQuoteReservationMigration.ts';

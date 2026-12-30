@@ -234,6 +234,20 @@ export class QuoteIdentityConflictError extends Error {
   }
 }
 
+export type MintAdmissionReason = 'quote_busy' | 'insufficient_balance';
+
+/** A new Mint Operation could not reserve the canonical quote. No outputs were allocated. */
+export class MintAdmissionError extends Error {
+  constructor(
+    readonly reason: MintAdmissionReason,
+    readonly quoteId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MintAdmissionError';
+  }
+}
+
 /**
  * Why `ops.mint.batch.execute` rejected a group before persisting anything. Untrusted mints reject
  * with `UnknownMintError`, missing or non-owned quote keys with `MintQuoteKeyError`, and quotes

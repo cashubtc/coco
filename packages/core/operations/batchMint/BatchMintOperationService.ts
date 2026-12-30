@@ -32,6 +32,7 @@ import {
 } from '../../utils.ts';
 import { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
+import { checkMintQuoteRemainder, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import type { MintMethod } from '../mint/MintMethodHandler.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { BatchMintOperation, ExecutingBatchMintOperation } from './BatchMintOperation.ts';
@@ -40,6 +41,7 @@ import type { AdmitBatchMintResult } from './BatchMintTransitionTypes.ts';
 import {
   admitBatchMint,
   applyBatchMintResult,
+  authorizeBatchMintRecovery,
   deferBatchMintRecovery,
   failBatchMint,
 } from './BatchMintTransitions.ts';
@@ -91,8 +93,8 @@ export interface ExecuteBatchMintInput {
 export interface BatchMintOperationServiceDependencies {
   transactionRunner: CoreTransactionRunner;
   batchMintQueries: Pick<BatchMintOperationRepository, 'getById' | 'listByQuote' | 'listInFlight'>;
-  proofQueries: Pick<ProofRepository, 'getProofBySecret'>;
-  quoteLifecycle: Pick<QuoteLifecycle, 'getMintQuoteById'>;
+  proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
+  quoteLifecycle: Pick<QuoteLifecycle, 'refreshMintQuoteForClaim'>;
   mintService: Pick<
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
@@ -128,7 +130,10 @@ export class BatchMintOperationService {
    * Admit, prepare and submit one exact NUT-29 request. Admission failures reject before anything
    * is persisted. An ambiguous outcome returns the operation still `executing`.
    */
-  async execute(input: ExecuteBatchMintInput): Promise<BatchMintOperation> {
+  async execute(
+    input: ExecuteBatchMintInput,
+    checked?: ReadonlyMap<string, MintQuoteCheck>,
+  ): Promise<BatchMintOperation> {
     const mintUrl = normalizeMintUrl(input.mintUrl);
     const { method, members } = input;
     if (members.length < 2)
@@ -160,20 +165,10 @@ export class BatchMintOperationService {
         `Batch of ${members.length} exceeds the NUT-29 limit of ${limit} for ${method}`,
       );
 
-    // Reject quotes an active Mint Swap coordinates before waiting on locks; admission rechecks.
-    await this.dependencies.transactionRunner.run(async (tx) => {
-      for (const member of members)
-        await tx.perform(assertOrdinaryChildWork, {
-          kind: 'mint',
-          target: { mintUrl, method, quoteId: member.quoteId },
-          authority: 'resolve',
-        });
-    });
-
     const operationId = generateSubId();
     const releaseOperation = await this.operationIdLock.acquire(operationId);
     try {
-      const admitted = await this.admit(operationId, mintUrl, input);
+      const admitted = await this.admit(operationId, mintUrl, input, checked);
       // Listeners can start another claim as soon as they see this admission.
       if (admitted.counter) this.dependencies.eventBus.emit('counter:updated', admitted.counter);
       this.dependencies.eventBus.emit('batch-mint-op:executing', {
@@ -260,8 +255,8 @@ export class BatchMintOperationService {
       if (!current) throw new Error(`Batch Mint Operation ${operationId} not found`);
       if (current.state !== 'executing') return current;
 
-      if (await this.hasSavedOutputs(current)) return await this.settle(current, []);
-      if (!(await this.dependencies.mintService.isTrustedMint(current.mintUrl))) {
+      const saved = await this.hasSavedOutputs(current);
+      if (!saved && !(await this.dependencies.mintService.isTrustedMint(current.mintUrl))) {
         this.dependencies.logger?.warn('Mint is not trusted, skipping Batch Mint recovery', {
           operationId,
           mintUrl: current.mintUrl,
@@ -269,6 +264,11 @@ export class BatchMintOperationService {
         return current;
       }
 
+      const authorized = await this.dependencies.transactionRunner.run((tx) =>
+        tx.perform(authorizeBatchMintRecovery, { operation: current, saved }),
+      );
+      if (!authorized) return current;
+      if (saved) return await this.settle(current, []);
       return await this.submit(current, 'recovery');
     } finally {
       release();
@@ -279,20 +279,41 @@ export class BatchMintOperationService {
     operationId: string,
     mintUrl: string,
     input: ExecuteBatchMintInput,
+    checked?: ReadonlyMap<string, MintQuoteCheck>,
   ): Promise<AdmitBatchMintResult> {
     const { method } = input;
-    const quotes = await Promise.all(
-      input.members.map(async ({ quoteId }) => {
-        const quote = await this.dependencies.quoteLifecycle.getMintQuoteById({ mintUrl, quoteId });
+    // Read one snapshot before any quote poll or wait on a mint lock. Admission rechecks it.
+    const snapshot = await this.dependencies.transactionRunner.run(async (tx) => {
+      await tx.mintMetadata.assertTrusted(mintUrl);
+      const members = [];
+      for (const { quoteId } of input.members) {
+        await tx.perform(assertOrdinaryChildWork, {
+          kind: 'mint',
+          target: { mintUrl, method, quoteId },
+          authority: 'resolve',
+        });
+        const quote = await tx.mintQuotes.getMintQuoteById({ mintUrl, quoteId });
         if (!quote)
           throw new BatchMintAdmissionError(
             'quote_missing',
             `Mint quote ${quoteId} was not found for ${method}`,
             quoteId,
           );
-        return quote;
-      }),
-    );
+        const facts =
+          quote.reusable && quote.method === method && !checked?.has(quoteId)
+            ? await tx.mintQuoteClaims.getFacts(quote)
+            : undefined;
+        members.push({ quote, facts });
+      }
+      return members;
+    });
+    const checks = new Map(checked);
+    for (const { quote, facts } of snapshot) {
+      if (!facts) continue;
+      const check = await checkMintQuoteRemainder(this.dependencies.quoteLifecycle, quote, facts);
+      if (check) checks.set(quote.quoteId, check);
+    }
+    const quotes = snapshot.map((member) => member.quote);
     const unit = quotes[0]!.unit;
     // Serializes same-mint preparation, as Mint preparation does. Not required for correctness.
     const release = await this.mintScopedLock.acquire(mintUrl);
@@ -313,6 +334,7 @@ export class BatchMintOperationService {
           method,
           unit,
           members: input.members,
+          checks,
           activeKeys,
           seed,
           now,
@@ -370,6 +392,8 @@ export class BatchMintOperationService {
       submitted = true;
       proofs = await wallet.completeBatchMint(preview);
     } catch (error) {
+      // Before the initial dispatch we know this request never reached the mint.
+      if (!submitted && context === 'initial') return this.fail(operation, message(error));
       if (submitted && isBatchMintIncompatibility(error))
         this.markBatchMintUnavailable(operation.mintUrl, operation.method, error);
       if (submitted && error instanceof MintOperationError) {
@@ -495,11 +519,11 @@ export class BatchMintOperationService {
   private async hasSavedOutputs(operation: BatchMintOperation): Promise<boolean> {
     const secrets = getSecretsFromSerializedOutputData(operation.outputData).keepSecrets;
     if (secrets.length === 0) return false;
-    for (const secret of secrets) {
-      if (!(await this.dependencies.proofQueries.getProofBySecret(operation.mintUrl, secret)))
-        return false;
-    }
-    return true;
+    const saved = await this.dependencies.proofQueries.getProofsBySecrets(
+      operation.mintUrl,
+      secrets,
+    );
+    return saved.length === secrets.length;
   }
 }
 

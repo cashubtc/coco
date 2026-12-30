@@ -148,7 +148,6 @@ describe('MintBolt11Handler', () => {
     wallet,
     localClaimabilityFacts: {
       finalizedAmount: Amount.zero(),
-      reservedAmount: Amount.zero(),
     },
     mintAdapter,
     logger,

@@ -1,3 +1,6 @@
+import { Amount, type AmountLike } from '@cashu/cashu-ts';
+import { normalizeUnit } from '../amounts.ts';
+import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 import {
   deriveBolt11MintQuoteState,
   isStatefulMintQuote,
@@ -16,6 +19,34 @@ export type MintQuoteObservationDisposition =
 export interface MintQuoteObservationResolution {
   resolvedQuote: MintQuote;
   disposition: MintQuoteObservationDisposition;
+}
+
+function equalOptionalAmount(
+  left: AmountLike | null | undefined,
+  right: AmountLike | null | undefined,
+) {
+  if (left == null || right == null) return left == null && right == null;
+  return Amount.from(left).equals(Amount.from(right));
+}
+
+/** Remote observations must describe the immutable payment request and its lock. */
+export function matchesMintQuoteIdentity(
+  existing: MintQuote,
+  snapshot: MintMethodQuoteSnapshot,
+): boolean {
+  if (
+    snapshot.quote !== existing.quoteId ||
+    snapshot.request !== existing.request ||
+    normalizeUnit(snapshot.unit) !== existing.unit ||
+    !hasSameMintQuoteOwnership(existing.method, existing.pubkey, snapshot.pubkey)
+  ) {
+    return false;
+  }
+  if (existing.method === 'onchain') return true;
+  return equalOptionalAmount(
+    existing.method === 'bolt11' ? existing.amount : existing.quoteData.amount,
+    (snapshot as MintMethodQuoteSnapshot<'bolt11' | 'bolt12'>).amount,
+  );
 }
 
 function withCanonicalCompatibilityProjection(quote: MintQuote): MintQuote {

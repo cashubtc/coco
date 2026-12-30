@@ -1,6 +1,9 @@
 import Dexie from 'dexie';
 import { expect, it } from 'vitest';
-import { v2MintWallet } from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
+import {
+  overlappingMintRequests,
+  v2MintWallet,
+} from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
 import { IndexedDbRepositories } from '../index.ts';
 
 // Freeze the complete set of stores shipped in v2.0.1.
@@ -58,6 +61,55 @@ it('reopens the v2.0.1 Mint Operation fixture at Dexie version 32', async () => 
     await wallet.check(rows, repositories, expect);
   } finally {
     repositories.db.close();
+    await Dexie.delete(name);
+  }
+});
+
+it('upgrades Dexie 32 and preserves all v2 requests across a second open', async () => {
+  const name = `mint-operation-upgrade-${crypto.randomUUID()}`;
+  try {
+    const wallet = await seedV2MintWallet(name);
+    for (let i = 0; i < 2; i++) {
+      const repositories = new IndexedDbRepositories({ name });
+      try {
+        await repositories.init();
+        const rows = await repositories.db.table('coco_cashu_mint_operations').toArray();
+        await wallet.check(rows, repositories, expect);
+        await wallet.checkUpgrade(repositories, expect);
+      } finally {
+        repositories.db.close();
+      }
+    }
+  } finally {
+    await Dexie.delete(name);
+  }
+});
+
+it('upgrades Dexie 37 without partially reserving overlapping batches', async () => {
+  const name = `mint-operation-overlap-${crypto.randomUUID()}`;
+  const legacy = new Dexie(name);
+  legacy.version(37).stores({
+    ...version32Stores,
+    coco_cashu_keypairs: '&publicKey, createdAt, derivationIndex, [purpose+derivationIndex]',
+    coco_cashu_keypair_derivation_allocations: '&purpose',
+    coco_cashu_mint_swap_operations:
+      '&id, state, revision, nextAttemptAt, createdAt, &[sourceQuoteMintUrl+sourceQuoteMethod+sourceQuoteId], &[destinationQuoteMintUrl+destinationQuoteMethod+destinationQuoteId], &sourceOperationId, &destinationOperationId, [state+revision], [state+nextAttemptAt+createdAt+id]',
+    coco_cashu_batch_mint_operations: '&id, state, createdAt',
+    coco_cashu_batch_mint_members:
+      '&[operationId+ordinal], &[operationId+mintUrl+quoteId], operationId, [mintUrl+quoteId]',
+  });
+  const repo = new IndexedDbRepositories({ name });
+  try {
+    const wallet = overlappingMintRequests();
+    await legacy.open();
+    for (const [table, rows] of Object.entries(wallet.tables))
+      await legacy.table(table).bulkAdd(rows);
+    legacy.close();
+    await repo.init();
+    await wallet.check(repo, expect);
+  } finally {
+    legacy.close();
+    repo.db.close();
     await Dexie.delete(name);
   }
 });

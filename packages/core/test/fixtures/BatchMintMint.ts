@@ -103,6 +103,9 @@ export class FakeBatchMint {
   /** The Ys of swap inputs, which `/v1/checkstate` reports as spent. */
   private readonly spentYs = new Set<string>();
   onBatchReceived?: () => void;
+  onMintReceived?: () => Promise<void> | void;
+  onMintIssued?: () => Promise<void> | void;
+  onQuoteChecked?: () => Promise<void> | void;
   private pendingIssuance?: Promise<unknown>;
   /** `legacy` verifies NUT-20 signatures as mints that predate the amended message do. */
   quoteSignatureFormat: 'amended' | 'legacy' = 'amended';
@@ -287,12 +290,15 @@ export class FakeBatchMint {
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
-      return json(this.quoteResponse(quoteMatch[2]!));
+      const response = this.quoteResponse(quoteMatch[2]!);
+      await this.onQuoteChecked?.();
+      return json(response);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
     const mintMatch = path.match(/^\/v1\/mint\/(\w+)$/);
     if (mintMatch) {
+      await this.onMintReceived?.();
       const rejection = this.mintRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       if (this.hasInactiveOutput(body.outputs as WireOutput[]))
@@ -303,13 +309,14 @@ export class FakeBatchMint {
         quote_amounts: [
           Number(
             body.amount ??
-              this.quotes.get(body.quote)?.amount ??
+              (mintMatch[1] === 'bolt11' ? this.quotes.get(body.quote)?.amount : undefined) ??
               (body.outputs as WireOutput[]).reduce((sum, o) => sum + Number(o.amount), 0),
           ),
         ],
         outputs: body.outputs,
         signatures: [body.signature ?? null],
       });
+      if (!('code' in result)) await this.onMintIssued?.();
       if (!('code' in result) && this.droppedMintResponses > 0) {
         this.droppedMintResponses--;
         throw new TypeError('connection reset after issuing proofs');

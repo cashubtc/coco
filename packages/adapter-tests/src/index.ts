@@ -1325,6 +1325,78 @@ export async function runMintQuoteRepositoryContract(
   const { describe, it, expect } = runner;
 
   describe('MintQuoteRepository contract', () => {
+    it('reserves an existing normalized quote privately and releases only a matching owner', async () => {
+      const { repositories, dispose } = await options.createRepositories();
+      const quote = createDummyMintQuote();
+      const ref = { ...quote, mintUrl: quote.mintUrl + '/' };
+      const repo = repositories.mintQuoteRepository;
+      try {
+        expect(await repo.reserveMintQuote(quote, 'a')).toBe(false);
+        await repo.upsertMintQuote(quote);
+        expect(await repo.reserveMintQuote({ ...ref, method: 'bolt12' }, 'a')).toBe(false);
+        expect(await repo.reserveMintQuote(ref, 'a')).toBe(true);
+        expect(await repo.reserveMintQuote(quote, 'a')).toBe(false);
+        const observation = { ...quote, usedByOperationId: 'forged' };
+        await repo.upsertMintQuote(observation);
+        await repo.setMintQuoteState(quote.mintUrl, quote.method, quote.quoteId, 'PAID');
+        expect(await repo.getMintQuoteReservation(quote)).toBe('a');
+        for (const result of [
+          await repo.getMintQuoteById(ref),
+          await repo.getMintQuote(ref.mintUrl, ref.method, ref.quoteId),
+          ...(await repo.getPendingMintQuotes()),
+        ]) {
+          expect(
+            result != null &&
+              !('usedByOperationId' in result) &&
+              !('usedByOperationId' in result.quoteData),
+          ).toBe(true);
+        }
+        const rollback = await settle(
+          repositories.withTransaction(async (tx) => {
+            if (!(await tx.mintQuoteRepository.releaseMintQuote(ref, 'a')))
+              throw new Error('release failed');
+            await tx.mintQuoteRepository.reserveMintQuote(ref, 'b');
+            throw new Error('rollback');
+          }),
+        );
+        expect(rollback.status).toBe('rejected');
+        expect(await repo.getMintQuoteReservation(ref)).toBe('a');
+        expect(await repo.releaseMintQuote(ref, 'a')).toBe(true);
+        expect(await repo.reserveMintQuote(quote, 'b')).toBe(true);
+        expect(await repo.releaseMintQuote(ref, 'a')).toBe(false);
+        expect(await repo.getMintQuoteReservation(quote)).toBe('b');
+        expect(await repo.releaseMintQuote(quote, 'b')).toBe(true);
+        expect(await repo.getMintQuoteReservation(ref)).toBe(null);
+      } finally {
+        await dispose();
+      }
+    });
+
+    if (options.createSharedRepositories) {
+      it('allows one reservation across roots and preserves it across a concurrent observation', async () => {
+        const { first, second, dispose } = await options.createSharedRepositories!();
+        try {
+          const quote = createDummyMintQuote();
+          const a = first.mintQuoteRepository;
+          const b = second.mintQuoteRepository;
+          await a.upsertMintQuote(quote);
+          const results = await Promise.all([
+            a.reserveMintQuote(quote, 'a'),
+            b.reserveMintQuote(quote, 'b'),
+          ]);
+          expect(results.filter(Boolean).length).toBe(1);
+          const owner = results[0] ? 'a' : 'b';
+          expect(await a.getMintQuoteReservation(quote)).toBe(owner);
+          await Promise.all([a.upsertMintQuote(quote), b.releaseMintQuote(quote, owner)]);
+          expect(await b.getMintQuoteReservation(quote)).toBe(null);
+          await Promise.all([a.upsertMintQuote(quote), b.reserveMintQuote(quote, 'c')]);
+          expect(await a.getMintQuoteReservation(quote)).toBe('c');
+        } finally {
+          await dispose();
+        }
+      });
+    }
+
     it('applies legacy BOLT11 state updates monotonically', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

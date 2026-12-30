@@ -114,7 +114,9 @@ describe('Standalone claims with persisted Batch Mint records', () => {
   for (const state of ['executing', 'finalized'] as const) {
     it(`rejects a standalone claim of a quote held by a ${state} batch`, async () => {
       await persistBatch(state);
-      await expect(prepare()).rejects.toThrow('already claimed by Batch Mint Operation');
+      await expect(prepare()).rejects.toThrow(
+        state === 'executing' ? 'active operation' : 'already tracked',
+      );
       expect(await repo.mintOperationRepository.getByMintUrl(mintUrl)).toHaveLength(0);
       expect(await coco.wallet.balances.byMint()).toEqual({});
     });
@@ -125,14 +127,7 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     expect((await prepare()).state).toBe('pending');
   });
 
-  it('keeps a pending standalone claim from executing into a batch reservation', async () => {
-    const pending = await prepare();
-    await persistBatch('executing');
-    expect((await coco.ops.mint.execute(pending.id)).state).toBe('pending');
-    expect(await coco.wallet.balances.byMint()).toEqual({});
-  });
-
-  it('counts reusable member amounts by state and excludes only the recovering reservation', async () => {
+  it('excludes terminal batch requests from legacy recovery and counts only finalized value', async () => {
     for (const [state, amount] of [
       ['finalized', 5],
       ['executing', 10],
@@ -144,16 +139,15 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     const quote = { mintUrl, method: 'onchain' as const, quoteId: 'paid' };
     const facts = await runner.run((tx) => tx.mintQuoteClaims.getFacts(quote));
     expect(facts.finalizedAmount.toString()).toBe('5');
-    expect(facts.reservedAmount.toString()).toBe('10');
-    const recovery = await runner.run((tx) =>
-      tx.mintQuoteClaims.getFacts(quote, { excludeOperationId: 'executing' }),
-    );
-    expect(recovery.finalizedAmount.toString()).toBe('5');
-    expect(recovery.reservedAmount.toString()).toBe('0');
+    expect(facts.reservation).toEqual({
+      kind: 'legacy',
+      standalone: [],
+      firstExecutingId: 'executing',
+    });
     const differentMethod = await runner.run((tx) =>
       tx.mintQuoteClaims.getFacts({ ...quote, method: 'bolt11' }),
     );
     expect(differentMethod.finalizedAmount.toString()).toBe('0');
-    expect(differentMethod.reservedAmount.toString()).toBe('0');
+    expect(differentMethod.reservation.kind).toBe('free');
   });
 });

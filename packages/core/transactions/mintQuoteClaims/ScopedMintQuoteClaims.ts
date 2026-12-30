@@ -1,119 +1,107 @@
 import { Amount } from '@cashu/cashu-ts';
-import type { MintOperationRepository } from '@core/repositories';
-import type { MintQuote } from '../../models/MintQuote.ts';
-import {
-  assessMintQuoteClaimability,
-  type MintQuoteClaimabilityAssessment,
-} from '../../models/MintQuoteClaimability.ts';
+import type { MintOperationRepository, MintQuoteRepository } from '@core/repositories';
 import type { MintQuoteRef } from '../../models/QuoteIdentity.ts';
-import type { BatchMintOperation } from '../../operations/batchMint/BatchMintOperation.ts';
 import type { BatchMintOperationRepository } from '../../operations/batchMint/BatchMintOperationRepository.ts';
-import type { MintOperation } from '../../operations/mint/MintOperation.ts';
+import {
+  canReplaceMint,
+  type ExecutingMintOperation,
+  type PendingMintOperation,
+} from '../../operations/mint/MintOperation.ts';
 import { normalizeMintUrl } from '../../utils.ts';
 
-/** Local facts about one Mint Quote's claims across Mint Operations and Batch Mint Operations. */
+type ActiveMint = PendingMintOperation | ExecutingMintOperation;
+
+export type MintQuoteReservation =
+  | { kind: 'free' }
+  | { kind: 'reserved'; id: string; standalone?: ActiveMint }
+  // Old pending rows could already have been submitted. Only recovery can select an original ID.
+  | { kind: 'legacy'; standalone: ActiveMint[]; firstExecutingId?: string };
+
 export interface MintQuoteClaimFacts {
-  /** Local issuance: finalized Mint Operations plus finalized Batch Mint Members. */
   finalizedAmount: Amount;
-  /**
-   * Active Mint Quote Reservations: executing Mint Operations plus executing Batch Mint Members,
-   * excluding the operation being assessed.
-   */
-  reservedAmount: Amount;
-  /**
-   * Every standalone Mint Operation for the quote, ordered by createdAt then ID. Nonterminal ones
-   * keep claiming the quote; fixed-amount quotes admit no second standalone operation at all.
-   */
-  standaloneOperations: MintOperation[];
-  /** Every Batch Mint Operation with a member for the quote, ordered by createdAt then ID. */
-  batchMintOperations: BatchMintOperation[];
+  reservation: MintQuoteReservation;
+  hasStandaloneHistory: boolean;
+  /** A non-replaceable standalone or a finalized batch precludes a new fixed-quote plan. */
+  fixedClaimId?: string;
 }
 
-/** The amounts of the shared claim facts that Mint Quote claimability consumes. */
-export function claimabilityFacts(
-  facts: Pick<MintQuoteClaimFacts, 'finalizedAmount' | 'reservedAmount'>,
-  requestedAmount?: Amount,
-): { finalizedAmount: Amount; reservedAmount: Amount; requestedAmount?: Amount } {
-  return {
-    finalizedAmount: facts.finalizedAmount,
-    reservedAmount: facts.reservedAmount,
-    ...(requestedAmount ? { requestedAmount } : {}),
-  };
-}
-
-/**
- * Whether another active Mint Quote Reservation holds an atomic BOLT11 quote. An atomic quote
- * admits one claim at a time, so any reservation holds all of it; balance arithmetic, which
- * claimability deliberately does not apply to atomic quotes, cannot say so.
- */
-export function holdsAtomicQuote(
-  quote: Pick<MintQuoteRef, 'method'>,
-  facts: Pick<MintQuoteClaimFacts, 'reservedAmount'>,
-): boolean {
-  return quote.method === 'bolt11' && !facts.reservedAmount.isZero();
-}
-
-/**
- * Assess a new local claim of a quote against its shared claim facts: claimability, except that an
- * atomic quote another reservation holds is `waiting`.
- */
-export function assessMintQuoteClaim(
-  quote: MintQuote,
-  facts: Pick<MintQuoteClaimFacts, 'finalizedAmount' | 'reservedAmount'>,
-  requestedAmount?: Amount,
-): MintQuoteClaimabilityAssessment {
-  const assessment = assessMintQuoteClaimability(quote, claimabilityFacts(facts, requestedAmount));
-  if (assessment.status === 'claimable' && holdsAtomicQuote(quote, facts))
-    return { status: 'waiting', remoteAvailable: assessment.remoteAvailable };
-  return assessment;
-}
-
-export interface MintQuoteClaimFactsOptions {
-  /** Mint or Batch Mint Operation whose own reservation must not count against itself. */
-  excludeOperationId?: string;
-}
-
-/**
- * The single source of local Mint Quote claim facts. Every claimability decision reads them here,
- * inside the transaction that authorizes it or a read transaction for informational checks.
- */
 export interface ScopedMintQuoteClaims {
-  getFacts(quote: MintQuoteRef, options?: MintQuoteClaimFactsOptions): Promise<MintQuoteClaimFacts>;
+  getFacts(quote: MintQuoteRef): Promise<MintQuoteClaimFacts>;
+  reserve(quote: MintQuoteRef, operationId: string): Promise<boolean>;
+  assertReserved(quote: MintQuoteRef, operationId: string): Promise<void>;
+  release(quote: MintQuoteRef, operationId: string): Promise<void>;
 }
 
 export class RepositoryScopedMintQuoteClaims implements ScopedMintQuoteClaims {
   constructor(
     private readonly mintOperations: Pick<MintOperationRepository, 'getByQuoteId'>,
     private readonly batchMintOperations: Pick<BatchMintOperationRepository, 'listByQuote'>,
+    private readonly quotes: Pick<
+      MintQuoteRepository,
+      'getMintQuoteReservation' | 'reserveMintQuote' | 'releaseMintQuote'
+    >,
   ) {}
 
-  async getFacts(
-    quote: MintQuoteRef,
-    options: MintQuoteClaimFactsOptions = {},
-  ): Promise<MintQuoteClaimFacts> {
+  async getFacts(quote: MintQuoteRef): Promise<MintQuoteClaimFacts> {
     const mintUrl = normalizeMintUrl(quote.mintUrl);
-    const standaloneOperations = await this.mintOperations.getByQuoteId(
-      mintUrl,
-      quote.method,
-      quote.quoteId,
-    );
-    const batchMintOperations = (
+    const id = await this.quotes.getMintQuoteReservation(quote);
+    const singles = await this.mintOperations.getByQuoteId(mintUrl, quote.method, quote.quoteId);
+    const batches = (
       await this.batchMintOperations.listByQuote({ mintUrl, quoteId: quote.quoteId })
     ).filter((operation) => operation.method === quote.method);
 
     let finalizedAmount = Amount.zero();
-    let reservedAmount = Amount.zero();
-    const count = (operation: MintOperation | BatchMintOperation, amount: Amount) => {
-      if (operation.state === 'finalized') finalizedAmount = finalizedAmount.add(amount);
-      else if (operation.state === 'executing' && operation.id !== options.excludeOperationId)
-        reservedAmount = reservedAmount.add(amount);
-    };
-    for (const operation of standaloneOperations) count(operation, operation.amount);
-    for (const operation of batchMintOperations) {
-      for (const member of operation.members) {
-        if (member.quoteId === quote.quoteId) count(operation, member.amount);
-      }
+    for (const operation of singles) {
+      if (operation.state === 'finalized') finalizedAmount = finalizedAmount.add(operation.amount);
     }
-    return { finalizedAmount, reservedAmount, standaloneOperations, batchMintOperations };
+    for (const batch of batches) {
+      if (batch.state !== 'finalized') continue;
+      const member = batch.members.find((member) => member.quoteId === quote.quoteId);
+      if (member) finalizedAmount = finalizedAmount.add(member.amount);
+    }
+
+    const standalone = singles.filter(
+      (op): op is ActiveMint => op.state === 'pending' || op.state === 'executing',
+    );
+    let reservation: MintQuoteReservation;
+    if (id !== null) {
+      reservation = { kind: 'reserved', id, standalone: standalone.find((op) => op.id === id) };
+    } else {
+      const byAge = (a: { createdAt: number; id: string }, b: { createdAt: number; id: string }) =>
+        a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+      // Old adapter versions need not return the requests in execution order.
+      standalone.sort(byAge);
+      const firstExecuting = [...standalone, ...batches]
+        .filter((op) => op.state === 'executing')
+        .sort(byAge)[0];
+      reservation =
+        standalone.length || firstExecuting
+          ? { kind: 'legacy', standalone, firstExecutingId: firstExecuting?.id }
+          : { kind: 'free' };
+    }
+    return {
+      finalizedAmount,
+      reservation,
+      hasStandaloneHistory: singles.length > 0,
+      fixedClaimId:
+        quote.method === 'bolt11'
+          ? (singles.find((op) => !canReplaceMint(op))?.id ??
+            batches.find((op) => op.state === 'finalized')?.id)
+          : undefined,
+    };
+  }
+
+  reserve(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    return this.quotes.reserveMintQuote(quote, operationId);
+  }
+
+  async assertReserved(quote: MintQuoteRef, operationId: string): Promise<void> {
+    if ((await this.quotes.getMintQuoteReservation(quote)) !== operationId)
+      throw new Error(`Mint quote ${quote.quoteId} is not reserved by operation ${operationId}`);
+  }
+
+  async release(quote: MintQuoteRef, operationId: string): Promise<void> {
+    if (!(await this.quotes.releaseMintQuote(quote, operationId)))
+      throw new Error(`Mint quote ${quote.quoteId} is not reserved by operation ${operationId}`);
   }
 }

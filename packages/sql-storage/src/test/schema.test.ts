@@ -3,7 +3,11 @@
 import { describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { initializeCoco } from '@cashu/coco-core';
-import { v2MintWallet, type V2MintRow } from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
+import {
+  overlappingMintRequests,
+  v2MintWallet,
+  type V2MintRow,
+} from '../../../adapter-tests/src/fixtures/v2MintWallet.ts';
 import { legacyMintPlan, v3Proofs } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { SqlStorageRepositories } from '../repositories.ts';
 import {
@@ -64,6 +68,7 @@ const EXPECTED_MIGRATION_IDS = [
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
   '047_proof_spend_info',
+  '048_mint_quote_reservations',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {
@@ -1400,7 +1405,12 @@ async function seedV2MintWallet(db: SqlDatabase) {
   // The stop ID is exclusive. v2.0.1 shipped through 037_mint_quote_accounting.
   await ensureSchemaUpTo(db, '038_keypair_derivation_allocations');
   const wallet = v2MintWallet();
-  for (const [table, rows] of Object.entries(wallet.tables)) {
+  await insertMintRows(db, wallet.tables);
+  return wallet;
+}
+
+async function insertMintRows(db: SqlDatabase, tables: Record<string, object[]>) {
+  for (const [table, rows] of Object.entries(tables)) {
     for (const row of rows) {
       const columns = Object.keys(row);
       await db.run(
@@ -1409,7 +1419,6 @@ async function seedV2MintWallet(db: SqlDatabase) {
       );
     }
   }
-  return wallet;
 }
 
 it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () => {
@@ -1429,6 +1438,37 @@ it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () =>
     reopened?.close();
     legacy.close();
   }
+});
+
+it('upgrades SQL 037 and preserves all v2 requests across a second open', async () => {
+  const database = new Database(':memory:');
+  let reopened: Database | undefined;
+  try {
+    const db = createBunSqlDatabase(database);
+    const wallet = await seedV2MintWallet(db);
+    const upgrade = async (storage: SqlDatabase) => {
+      const repo = new SqlStorageRepositories({ database: storage });
+      await repo.init();
+      const rows = await storage.all<V2MintRow>('SELECT * FROM coco_cashu_mint_operations');
+      await wallet.check(rows, repo, expect);
+      await wallet.checkUpgrade(repo, expect);
+    };
+    await upgrade(db);
+    reopened = Database.deserialize(database.serialize());
+    await upgrade(createBunSqlDatabase(reopened));
+  } finally {
+    reopened?.close();
+    database.close();
+  }
+});
+
+itWithDatabase('upgrades SQL 047 without partially reserving overlapping batches', async (db) => {
+  await ensureSchemaUpTo(db, '048_mint_quote_reservations');
+  const wallet = overlappingMintRequests();
+  await insertMintRows(db, wallet.tables);
+  const repo = new SqlStorageRepositories({ database: db });
+  await repo.init();
+  await wallet.check(repo, expect);
 });
 
 describe('Batch Mint migration', () => {

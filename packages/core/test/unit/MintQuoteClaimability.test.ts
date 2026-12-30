@@ -162,7 +162,7 @@ describe('assessMintQuoteClaimability', () => {
   );
 
   it.each(['bolt12', 'onchain'] as const)(
-    'subtracts in-flight %s Mint Quote Reservations from the claim amount',
+    'uses remote %s issuance when it is greater than local issuance',
     (method) => {
       const quote = {
         ...makeBalanceQuote(method),
@@ -171,12 +171,12 @@ describe('assessMintQuoteClaimability', () => {
       } as MintQuote<'bolt12' | 'onchain'>;
 
       const assessment = assessMintQuoteClaimability(quote, {
-        reservedAmount: Amount.from(6),
+        finalizedAmount: Amount.from(3),
       });
 
       expect(assessment.status).toBe('claimable');
       expect(assessment.remoteAvailable.equals(Amount.from(15))).toBe(true);
-      expect(assessment.claimAmount?.equals(Amount.from(9))).toBe(true);
+      expect(assessment.claimAmount?.equals(Amount.from(15))).toBe(true);
     },
   );
 
@@ -206,7 +206,7 @@ describe('assessMintQuoteClaimability', () => {
       } as MintQuote<'bolt12' | 'onchain'>;
 
       const assessment = assessMintQuoteClaimability(quote, {
-        reservedAmount: Amount.from(2),
+        finalizedAmount: Amount.from(6),
         requestedAmount: Amount.from(5),
       });
 
@@ -239,7 +239,6 @@ describe('assessMintQuoteClaimability', () => {
     const assessment = assessMintQuoteClaimability(quote, {
       requestedAmount: Amount.from(9),
       finalizedAmount: Amount.from(10),
-      reservedAmount: Amount.from(10),
     });
 
     expect(assessment.status).toBe('invalid');
@@ -247,13 +246,12 @@ describe('assessMintQuoteClaimability', () => {
     expect(assessment.claimAmount).toBeUndefined();
   });
 
-  it('does not apply balance reservation arithmetic to an atomic BOLT11 claim', () => {
+  it('requires the exact requested amount for an atomic BOLT11 claim', () => {
     const amount = Amount.from(10);
     const quote = { ...makeBolt11Quote(), amountPaid: amount };
 
     const assessment = assessMintQuoteClaimability(quote, {
       requestedAmount: amount,
-      reservedAmount: amount,
     });
 
     expect(assessment.status).toBe('claimable');
@@ -267,7 +265,6 @@ describe('assessMintQuoteClaimability', () => {
 
     const assessment = assessMintQuoteClaimability(quote, {
       finalizedAmount: amount,
-      reservedAmount: amount,
     });
 
     expect(assessment.status).toBe('complete');

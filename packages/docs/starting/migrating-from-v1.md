@@ -208,7 +208,18 @@ more than one local mint operation:
 const operations = await manager.ops.mint.listByQuote({ mintUrl, quoteId });
 ```
 
-Decide how your app wants to handle multiple tracked operations.
+A quote can have many completed withdrawals and one active claim. Check
+`manager.ops.mint.batch.listByQuote({ mintUrl, quoteId })` for batch claims too.
+For BOLT12 and on-chain quotes, wait for a funded balance before preparing the
+next withdrawal. Handle `MintAdmissionError` by resuming an existing operation
+(`quote_busy`) or waiting for more funds (`insufficient_balance`). BOLT11 still
+supports preparation before payment.
+
+When upgrading an existing wallet, close older writers and open it with matching
+versions of core and storage. Existing pending requests may have reached the mint.
+Coco preserves their IDs and outputs, checks for saved or restorable proofs and
+recovers them one at a time. Multiple old requests can remain visible until resolved.
+See [Mint recovery](../pages/mint-operations.md#recovery).
 
 Mint operation prepare derives the quote method, unit, request details, and
 method data from the canonical quote. Do not pass sibling `method`, `unit`, or
@@ -349,8 +360,8 @@ available as soft-migration aliases for `SqliteRepositories` and
 
 Custom repository implementations must provide the current repository contract:
 
-- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
-  method-aware exact lookup
+- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers, method-aware
+  lookup, `getMintQuoteReservation`, `reserveMintQuote` and `releaseMintQuote`
 - `MeltQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
   method-aware exact lookup
 - `LegacyMintQuoteRepository` for startup reconciliation of old mint quote rows
@@ -362,6 +373,13 @@ Custom repository implementations must provide the current repository contract:
 - `PaymentRequestReceiveAttemptRepository`
 - `HistoryProjectionRepository` read methods only; history is projected from
   operation repositories instead of mutated through an activity table
+
+Keep the reservation ID private, preserve it across observations and make acquisition
+and matching release atomic in the caller's transaction. Follow SQL migration 048 or
+IndexedDB version 38. The helper `backfillMintQuoteReservations` from
+`@cashu/coco-core/adapter` assigns only uncontested executing requests with every
+member present. Validate upgrades with `runMintQuoteRepositoryContract` from
+`@cashu/coco-adapter-tests`, including two repositories over the same store.
 
 Incoming payment-request receive state is now persisted under
 `manager.paymentRequests.incoming`. If your app constructs APIs directly or

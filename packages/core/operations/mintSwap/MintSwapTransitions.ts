@@ -26,11 +26,7 @@ import {
   releaseMeltAfterNonPayment,
   cancelPreparedMelt,
 } from '../melt/MeltTransitions.ts';
-import {
-  prepareMint,
-  reserveMintQuoteForExecution,
-  applyMintResult,
-} from '../mint/MintTransitions.ts';
+import { prepareMint, authorizeMintExecution, applyMintResult } from '../mint/MintTransitions.ts';
 import type { PreparedOrLaterOperation, FinalizedMeltOperation } from '../melt/MeltOperation.ts';
 import type { MeltQuote } from '../../models/MeltQuote.ts';
 import type { ExecutingMintOperation, PendingOrLaterOperation } from '../mint/MintOperation.ts';
@@ -151,6 +147,23 @@ async function children(tx: CoreTransaction, parent: MintSwapOperation) {
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'source');
   if (!destination.outputData?.keep.length || destination.outputData.send.length)
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'destination');
+  if (destination.state === 'pending' || destination.state === 'executing') {
+    // Older Mint Swaps pinned their exact child IDs before the reservation column existed.
+    // Only the active parent may adopt its sole matching child while validating both legs.
+    const { reservation } = await tx.mintQuoteClaims.getFacts(destination);
+    if (
+      reservation.kind === 'legacy' &&
+      !isMintSwapQuiescentState(parent.state) &&
+      reservation.standalone.length === 1 &&
+      reservation.standalone[0]?.id === destination.id &&
+      (!reservation.firstExecutingId || reservation.firstExecutingId === destination.id)
+    ) {
+      if (!(await tx.mintQuoteClaims.reserve(destination, destination.id)))
+        throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
+    } else if (reservation.kind !== 'reserved' || reservation.id !== destination.id) {
+      throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
+    }
+  }
   return { source, destination, canonical };
 }
 
@@ -218,28 +231,9 @@ export const createMintSwap = defineTransition<PreparingMintSwapOperation, MintS
     ) {
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'source');
     }
-    if (
-      (
-        await tx.mintOperations.getByQuoteId(
-          input.destinationQuote.mintUrl,
-          input.destinationQuote.method,
-          input.destinationQuote.quoteId,
-        )
-      ).length
-    ) {
+    const destination = await tx.mintQuoteClaims.getFacts(input.destinationQuote);
+    if (destination.hasStandaloneHistory || destination.reservation.kind !== 'free')
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    }
-    // An executing Batch Mint Operation holds the quote's reservation; failed batches released it.
-    if (
-      (
-        await tx.batchMintOperations.listByQuote({
-          mintUrl: input.destinationQuote.mintUrl,
-          quoteId: input.destinationQuote.quoteId,
-        })
-      ).some((operation) => operation.state === 'executing')
-    ) {
-      throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    }
     await tx.mintSwapOperations.create(input);
     return input;
   },
@@ -432,7 +426,7 @@ export const beginMintSwapDestination = defineTransition<
   if (destination.state !== 'pending')
     return { operation: await reconcile(tx, parent, input.now), changed: false };
   const now = Math.max(input.now, parent.updatedAt);
-  const started = await tx.perform(reserveMintQuoteForExecution, {
+  const started = await tx.perform(authorizeMintExecution, {
     operationId: destination.id,
     now,
   });

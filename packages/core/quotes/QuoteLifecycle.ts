@@ -52,33 +52,8 @@ import type {
 } from '../operations/mint/MintMethodHandler';
 import type { MeltQuoteRef, MintQuoteRef, QuoteIdentity } from '../models/QuoteIdentity';
 import { normalizeBolt11MintQuoteAccounting } from './Bolt11MintQuoteAccounting.ts';
-import { resolveMintQuoteObservation } from './MintQuoteObservation.ts';
-import { hasSameMintQuoteOwnership } from './MintQuoteOwnership.ts';
+import { matchesMintQuoteIdentity, resolveMintQuoteObservation } from './MintQuoteObservation.ts';
 import { assessMintQuoteClaimability } from '../models/MintQuoteClaimability.ts';
-
-function equalOptionalAmount(
-  left: AmountLike | null | undefined,
-  right: AmountLike | null | undefined,
-) {
-  if (left == null || right == null) return left == null && right == null;
-  return Amount.from(left).equals(Amount.from(right));
-}
-
-function matchesMintQuoteIdentity(existing: MintQuote, snapshot: MintMethodQuoteSnapshot): boolean {
-  if (
-    snapshot.quote !== existing.quoteId ||
-    snapshot.request !== existing.request ||
-    normalizeUnit(snapshot.unit) !== existing.unit ||
-    !hasSameMintQuoteOwnership(existing.method, existing.pubkey, snapshot.pubkey)
-  ) {
-    return false;
-  }
-  if (existing.method === 'onchain') return true;
-  return equalOptionalAmount(
-    existing.method === 'bolt11' ? existing.amount : existing.quoteData.amount,
-    (snapshot as MintMethodQuoteSnapshot<'bolt11' | 'bolt12'>).amount,
-  );
-}
 
 function serializeMeltChange(change: MeltQuote['change']): NonNullable<MeltQuote['change']> {
   return change ?? [];
@@ -234,6 +209,42 @@ export class QuoteLifecycle {
     const { quote, remoteStateChanged } =
       await this.resolveAndPersistMintQuoteObservation(refreshed);
     this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+    return quote;
+  }
+
+  /** Fresh evidence for issuance must be attributable and at least as recent as the canonical row. */
+  async refreshMintQuoteForClaim(existing: MintQuote): Promise<MintQuote> {
+    const remote = await this.mintHandlerProvider.get(existing.method).fetchRemoteQuote({
+      ...this.buildDeps(),
+      quote: existing,
+    });
+    const snapshot = mintQuoteToMethodSnapshot(remote);
+    if (remote.method !== existing.method || !matchesMintQuoteIdentity(existing, snapshot))
+      throw new MintQuoteValidationError(
+        `Mint quote ${existing.quoteId} changed identity during issuance`,
+      );
+    const { quote, remoteStateChanged, disposition } =
+      await this.resolveAndPersistMintQuoteObservationUnderLock(existing, (current) => {
+        if (!current || !matchesMintQuoteIdentity(current, snapshot))
+          throw new MintQuoteValidationError(
+            `Mint quote ${existing.quoteId} changed during issuance`,
+          );
+        return remote;
+      });
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+    // An identical unversioned poll is classified as stale by normal observation ordering.
+    const identical =
+      (remote.remoteUpdatedAt === null || quote.remoteUpdatedAt === null) &&
+      remote.amountPaid.equals(quote.amountPaid) &&
+      remote.amountIssued.equals(quote.amountIssued);
+    if (
+      (disposition === 'ignored-stale' && !identical) ||
+      disposition === 'ignored-invalid-background' ||
+      disposition === 'ignored-conflicting-accounting'
+    )
+      throw new MintQuoteValidationError(
+        `Mint quote ${existing.quoteId} has stale or conflicting accounting`,
+      );
     return quote;
   }
 
@@ -584,6 +595,7 @@ export class QuoteLifecycle {
     quote: MintQuote;
     remoteStateChanged: boolean;
     existingQuote: MintQuote | null;
+    disposition: ReturnType<typeof resolveMintQuoteObservation>['disposition'];
   }> {
     const observationKey = [ref.mintUrl, ref.method, ref.quoteId].join('::');
     const release = await this.mintQuoteObservationLock.acquire(observationKey);
@@ -604,6 +616,7 @@ export class QuoteLifecycle {
             quote: resolution.resolvedQuote,
             remoteStateChanged: false,
             existingQuote: existing,
+            disposition: resolution.disposition,
           };
         }
 
@@ -615,6 +628,7 @@ export class QuoteLifecycle {
           quote: persisted,
           remoteStateChanged: resolution.disposition === 'accepted-meaningful-change',
           existingQuote: existing,
+          disposition: resolution.disposition,
         };
       });
     } finally {
@@ -1030,41 +1044,42 @@ export class QuoteLifecycle {
     }
   }
 
-  private async ensureMintQuoteRecordForOperation(
-    operation: PendingOrLaterOperation,
-  ): Promise<void> {
-    const existing = await this.mintQuoteRepository.getMintQuote(
-      operation.mintUrl,
-      operation.method,
-      operation.quoteId,
-    );
-    if (existing) return;
-    if (operation.method !== 'bolt11') {
-      throw new Error(
-        `Cannot create canonical quote record from ${operation.method} operation observation`,
+  /** Only a BOLT11 operation has enough information to reconstruct a missing invoice offline. */
+  async ensureMintQuoteRecordForOperation(operation: PendingOrLaterOperation): Promise<void> {
+    await this.withMintQuoteTransaction(async (repository) => {
+      const existing = await repository.getMintQuote(
+        operation.mintUrl,
+        operation.method,
+        operation.quoteId,
       );
-    }
+      if (existing) return;
+      if (operation.method !== 'bolt11') {
+        throw new Error(
+          `Cannot create canonical quote record from ${operation.method} operation observation`,
+        );
+      }
 
-    await this.mintQuoteRepository.upsertMintQuote({
-      mintUrl: operation.mintUrl,
-      method: operation.method,
-      quoteId: operation.quoteId,
-      quote: operation.quoteId,
-      request: operation.request,
-      unit: operation.unit,
-      amount: operation.amount,
-      expiry: operation.expiry,
-      pubkey: operation.pubkey,
-      state: 'UNPAID',
-      reusable: false,
-      amountPaid: Amount.zero(),
-      amountIssued: Amount.zero(),
-      remoteUpdatedAt: null,
-      quoteData: {
+      await repository.upsertMintQuote({
+        mintUrl: operation.mintUrl,
+        method: operation.method,
+        quoteId: operation.quoteId,
+        quote: operation.quoteId,
+        request: operation.request,
+        unit: operation.unit,
         amount: operation.amount,
-      },
-      createdAt: operation.createdAt,
-      updatedAt: operation.updatedAt,
+        expiry: operation.expiry,
+        pubkey: operation.pubkey,
+        state: 'UNPAID',
+        reusable: false,
+        amountPaid: Amount.zero(),
+        amountIssued: Amount.zero(),
+        remoteUpdatedAt: null,
+        quoteData: {
+          amount: operation.amount,
+        },
+        createdAt: operation.createdAt,
+        updatedAt: operation.updatedAt,
+      });
     });
   }
 }

@@ -74,14 +74,20 @@ the parent, so disabling this processor also pauses them; see
 [ADR-0020](https://github.com/cashubtc/coco/blob/master/packages/core/docs/adr/0020-mint-swap-exclusively-coordinates-its-children.md). Scan defaults are `processIntervalMs: 1000`,
 `sweepIntervalMs: 30000`, and `batchSize: 25`; durable retry deadlines remain authoritative.
 
+`processors.mintOperationProcessor.autoClaimMintQuotes` defaults to `true`. The processor
+checks for remaining value after a reservation is released, including after recovery.
+Set it to `false` to choose each draw yourself. Startup recovery still runs and watchers
+can continue recording payments.
+
 `processors.mintOperationProcessor.batchMintQuotes` defaults to `true`. Automatic claiming then
 groups claimable quotes by mint, method and unit, both in the startup sweep and over one processing
 turn (`processIntervalMs`, default `3000`) of quote updates, and claims each group of two or more
 within the mint's NUT-29 batch limit as one
 [Batch Mint Operation](./mint-operations.md#batch-mint-operations-coco-ops-mint-batch). A lone
-quote, a method the mint does not advertise for NUT-29, a quote with a nonterminal mint operation
-and a quote coordinated by an active Mint Swap keep a standalone mint operation. When admission or
-the mint rejects a batch, its still-claimable quotes are claimed as standalone mint operations. If the
+quote or a method without NUT-29 support uses a standalone operation. A pending operation keeps
+its saved plan, an executing operation retains the quote for recovery, and active Mint Swaps
+coordinate their own children. On admission failure or definitive rejection, automatic claiming
+rechecks each released quote for a standalone attempt. If the
 batch endpoint is unsupported, answers with a malformed response or rejects with `11017` (batch too
 large), automatic claiming uses standalone mint operations for that mint and method for the rest of
 the Coco Session; network, authentication, rate-limit and server failures do not change this.

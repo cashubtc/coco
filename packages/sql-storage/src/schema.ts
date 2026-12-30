@@ -1,4 +1,4 @@
-import { normalizeMintUrl } from '@cashu/coco-core/adapter';
+import { backfillMintQuoteReservations, normalizeMintUrl } from '@cashu/coco-core/adapter';
 import type { SqlDatabase } from './index.ts';
 
 export interface Migration {
@@ -1657,6 +1657,50 @@ const MIGRATIONS: readonly Migration[] = [
   {
     id: '047_proof_spend_info',
     sql: `ALTER TABLE coco_cashu_proofs ADD COLUMN spendInfoJson TEXT`,
+  },
+  {
+    id: '048_mint_quote_reservations',
+    sql: 'ALTER TABLE coco_cashu_canonical_mint_quotes ADD COLUMN usedByOperationId TEXT',
+    async run(db) {
+      const singles = await db.all<{
+        id: string;
+        state: string;
+        mintUrl: string;
+        method: string;
+        quoteId: string;
+      }>(
+        `SELECT id, state, mintUrl, method, quoteId FROM coco_cashu_mint_operations
+         WHERE state IN ('pending','executing') AND quoteId IS NOT NULL`,
+      );
+      const batches = await db.all<{ id: string; state: string; mintUrl: string; method: string }>(
+        "SELECT id, state, mintUrl, method FROM coco_cashu_batch_mint_operations WHERE state = 'executing'",
+      );
+      const requests = singles.map(({ quoteId, ...request }) => ({
+        ...request,
+        quoteIds: [quoteId],
+      }));
+      for (const batch of batches) {
+        const members = await db.all<{ quoteId: string }>(
+          'SELECT quoteId FROM coco_cashu_batch_mint_members WHERE operationId = ?',
+          [batch.id],
+        );
+        requests.push({ ...batch, quoteIds: members.map((member) => member.quoteId) });
+      }
+      await backfillMintQuoteReservations(
+        requests,
+        async ({ mintUrl, method, quoteId }) =>
+          !!(await db.get(
+            'SELECT 1 FROM coco_cashu_canonical_mint_quotes WHERE mintUrl = ? AND method = ? AND quoteId = ?',
+            [mintUrl, method, quoteId],
+          )),
+        async ({ mintUrl, method, quoteId }, id) => {
+          await db.run(
+            'UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId = ? WHERE mintUrl = ? AND method = ? AND quoteId = ?',
+            [id, mintUrl, method, quoteId],
+          );
+        },
+      );
+    },
   },
 ];
 

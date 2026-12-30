@@ -12,6 +12,7 @@ import {
   type MintMethodRemoteState,
   type MintQuote,
   type MintQuoteRepository,
+  type MintQuoteRef,
   type QuoteIdentity,
 } from '@cashu/coco-core/adapter';
 import type { SqlDatabase } from '../index.ts';
@@ -159,6 +160,33 @@ export class SqliteMintQuoteRepository implements MintQuoteRepository {
       [normalizeMintUrl(mintUrl), method, quoteId],
     );
     return row ? rowToMintQuote(row) : null;
+  }
+
+  async getMintQuoteReservation(quote: MintQuoteRef): Promise<string | null> {
+    const row = await this.db.get<{ usedByOperationId: string | null }>(
+      `SELECT usedByOperationId FROM coco_cashu_canonical_mint_quotes
+       WHERE mintUrl = ? AND method = ? AND quoteId = ?`,
+      [normalizeMintUrl(quote.mintUrl), quote.method, quote.quoteId],
+    );
+    return row?.usedByOperationId ?? null;
+  }
+
+  async reserveMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    const result = await this.db.run(
+      `UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId = ?
+       WHERE mintUrl = ? AND method = ? AND quoteId = ? AND usedByOperationId IS NULL`,
+      [operationId, normalizeMintUrl(quote.mintUrl), quote.method, quote.quoteId],
+    );
+    return result.changes === 1;
+  }
+
+  async releaseMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
+    const result = await this.db.run(
+      `UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId = NULL
+       WHERE mintUrl = ? AND method = ? AND quoteId = ? AND usedByOperationId = ?`,
+      [normalizeMintUrl(quote.mintUrl), quote.method, quote.quoteId, operationId],
+    );
+    return result.changes === 1;
   }
 
   async upsertMintQuote(quote: MintQuote): Promise<void> {

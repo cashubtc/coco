@@ -1003,9 +1003,7 @@ export class Manager {
     const batchMintQuoteClaims = new BatchMintQuoteClaims({
       mintOperations: mintOperationService,
       batchMintOperations: batchMintOperationService,
-      quoteLifecycle,
       mintService,
-      transactionRunner,
       logger: this.getChildLogger('BatchMintQuoteClaims'),
     });
     const mintOperationRepository = repositories.mintOperationRepository;

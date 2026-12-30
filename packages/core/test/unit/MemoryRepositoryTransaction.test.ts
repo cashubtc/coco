@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { Amount } from '@cashu/cashu-ts';
 import {
   runKeysetRepositoryContract,
+  runMintQuoteRepositoryContract,
   runProofRepositoryContract,
   runRepositoryTransactionContract,
 } from '@cashu/coco-adapter-tests';
@@ -34,6 +35,10 @@ runRepositoryTransactionContract(
   { describe, it, expect },
 );
 
+runMintQuoteRepositoryContract(
+  { createRepositories, createSharedRepositories },
+  { describe, it, expect },
+);
 runProofRepositoryContract({ createRepositories }, { describe, it, expect });
 runKeysetRepositoryContract({ createRepositories }, { describe, it, expect });
 

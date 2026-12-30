@@ -10,8 +10,10 @@ import type {
   FinalizedMintOperation,
   TerminalMintOperation,
 } from '@core/operations/mint/MintOperation.ts';
+import type { MintQuoteCheck } from './MintQuoteAdmission.ts';
 
 export interface PrepareMintInput {
+  check?: MintQuoteCheck;
   operationId: string;
   mintUrl: string;
   method: MintMethod;

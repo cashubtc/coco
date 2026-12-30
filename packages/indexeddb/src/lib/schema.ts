@@ -1,5 +1,16 @@
-import { normalizeMintUrl, stringifyJson } from '@cashu/coco-core/adapter';
-import type { IdbDb, MeltQuoteRow } from './db.ts';
+import {
+  backfillMintQuoteReservations,
+  normalizeMintUrl,
+  stringifyJson,
+} from '@cashu/coco-core/adapter';
+import type {
+  IdbDb,
+  MeltQuoteRow,
+  MintOperationRow,
+  MintQuoteRow,
+  BatchMintMemberRow,
+  BatchMintOperationRow,
+} from './db.ts';
 
 function normalizeStoredAmount(value: unknown): string | null | undefined {
   if (value === null || value === undefined) return value;
@@ -1311,4 +1322,46 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
 
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
+
+  db.version(38)
+    .stores({})
+    .upgrade(async (tx) => {
+      const singles = await tx
+        .table<MintOperationRow>('coco_cashu_mint_operations')
+        .where('state')
+        .anyOf('pending', 'executing')
+        .toArray();
+      const batches = await tx
+        .table<BatchMintOperationRow>('coco_cashu_batch_mint_operations')
+        .where('state')
+        .equals('executing')
+        .toArray();
+      const quotes = tx.table<MintQuoteRow, [string, string, string]>(
+        'coco_cashu_canonical_mint_quotes',
+      );
+      const requests = singles.flatMap(({ id, state, mintUrl, method, quoteId }) =>
+        quoteId == null ? [] : [{ id, state, mintUrl, method, quoteIds: [quoteId] }],
+      );
+      for (const { id, state, mintUrl, method } of batches) {
+        const members = await tx
+          .table<BatchMintMemberRow>('coco_cashu_batch_mint_members')
+          .where('operationId')
+          .equals(id)
+          .toArray();
+        requests.push({
+          id,
+          state,
+          mintUrl,
+          method,
+          quoteIds: members.map((member) => member.quoteId),
+        });
+      }
+      await backfillMintQuoteReservations(
+        requests,
+        async ({ mintUrl, method, quoteId }) => !!(await quotes.get([mintUrl, method, quoteId])),
+        async ({ mintUrl, method, quoteId }, id) => {
+          await quotes.update([mintUrl, method, quoteId], { usedByOperationId: id });
+        },
+      );
+    });
 }

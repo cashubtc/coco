@@ -554,11 +554,11 @@ describe('Mint Swap real runtime boundaries', () => {
       () => manager.ops.mint.checkPayment('destination-child'),
       () => manager.ops.mint.prepare({ quote: fixture.parent.destinationQuote, amount: 8 }),
       () =>
-        runtime.mintOperationService.claimMintQuote(
-          'https://destination.test/',
-          'bolt11',
-          'destination-quote',
-        ),
+        runtime.mintOperationService.getMintQuoteClaim({
+          mintUrl: 'https://destination.test/',
+          method: 'bolt11',
+          quoteId: 'destination-quote',
+        }),
     ];
     for (const command of commands) {
       await expect(command()).rejects.toMatchObject({
@@ -584,12 +584,12 @@ describe('Mint Swap real runtime boundaries', () => {
     expect((await manager.ops.melt.refresh('source-child')).state).toBe('finalized');
     expect((await manager.ops.mint.refresh('destination-child')).state).toBe('finalized');
     expect(
-      await runtime.mintOperationService.claimMintQuote(
-        'https://destination.test/',
-        'bolt11',
-        'destination-quote',
-      ),
-    ).toEqual([]);
+      await runtime.mintOperationService.getMintQuoteClaim({
+        mintUrl: 'https://destination.test/',
+        method: 'bolt11',
+        quoteId: 'destination-quote',
+      }),
+    ).toBeUndefined();
     expect(issuance).toHaveBeenCalledTimes(1);
   });
 
@@ -628,7 +628,7 @@ describe('Mint Swap real runtime boundaries', () => {
 
   it('settles in-flight children of a stopped parent through ordinary recovery and claiming', async () => {
     const { manager, runtime, fixture, setSourceState, issuance, destinationResponse } =
-      await setup();
+      await setup({ processors: { mintOperationProcessor: { processIntervalMs: 5 } } });
     setSourceState('PENDING');
     await manager.ops.mintSwap.execute('swap');
     expect((await manager.ops.melt.get('source-child'))?.state).toBe('pending');
@@ -649,9 +649,7 @@ describe('Mint Swap real runtime boundaries', () => {
       'bolt11',
       destinationResponse(),
     );
-    expect(
-      (await runtime.mintOperationService.claimPendingMintQuotes()).map((op) => op.id),
-    ).toEqual(['destination-child']);
+    await manager.waitForMintOperationProcessor();
     expect((await manager.ops.mint.get('destination-child'))?.state).toBe('finalized');
     expect(issuance).toHaveBeenCalledTimes(1);
     // The parent record keeps its diagnosis; it never resumes.
@@ -692,7 +690,7 @@ describe('Mint Swap real runtime boundaries', () => {
     );
     await manager.ops.mint.recovery.run();
     await manager.ops.melt.recovery.run();
-    expect(await runtime.mintOperationService.claimPendingMintQuotes()).toEqual([]);
+    await manager.waitForMintOperationProcessor();
     expect(await manager.ops.mintSwap.get('swap')).toEqual(parent);
     expect(await manager.ops.melt.get('source-child')).toEqual(source);
     expect(await manager.ops.mint.get('destination-child')).toEqual(destination);

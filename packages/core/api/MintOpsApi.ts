@@ -66,7 +66,10 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   ) {}
 
   /**
-   * Prepares a mint operation against an existing canonical quote without executing it.
+   * Reserves a canonical quote and persists its output plan as a pending Mint Operation.
+   * BOLT11 allows exact-amount preparation before payment. Reusable quotes require enough
+   * confirmed value for this draw. A MintAdmissionError with reason `quote_busy` or
+   * `insufficient_balance` leaves the operation history and allocation counter unchanged.
    */
   async prepare(input: PrepareMintInput<TSupported>): Promise<PendingMintOperation> {
     return this.mintOperationService.prepare(input.quote, Amount.from(input.amount));
@@ -75,6 +78,7 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Executes or resumes a mint operation and returns its latest persisted state.
    *
+   * A reusable draw that loses funding stays pending with its reservation and saved outputs.
    * A complete BOLT11 quote uses Restore with the saved outputs. For a claimable standalone
    * quote, an inactive output keyset before submission or an initial NUT-00 12001–12003
    * rejection lets a new Mint Operation replace the failed one. Omitted keysets become
