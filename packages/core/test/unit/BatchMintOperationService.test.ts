@@ -360,9 +360,11 @@ describe('Batch Mint Operations', () => {
       await h.coco.ops.mint.batch.recovery.run();
       expect(h.mint.batchRequests).toHaveLength(1);
       expect((await h.coco.ops.mint.batch.get(original.id))?.state).toBe('executing');
-      for (const { quoteId } of original.members) {
-        const ref = { mintUrl: original.mintUrl, method: original.method, quoteId };
-        expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(ref)).toBe(original.id);
+      for (const { quoteId, amount } of original.members) {
+        const quote = { mintUrl: original.mintUrl, method: original.method, quoteId };
+        await expect(h.coco.ops.mint.prepare({ quote, amount })).rejects.toMatchObject({
+          reason: 'quote_busy',
+        });
       }
       await h.coco.ops.mint.batch.recovery.run();
       expect((await h.coco.ops.mint.batch.get(original.id))?.state).toBe('finalized');
@@ -426,13 +428,6 @@ describe('Batch Mint Operations', () => {
             amount: 10,
           }),
         ).rejects.toMatchObject({ reason: 'quote_busy' });
-        expect(
-          await h.repo.mintQuoteRepository.getMintQuoteReservation({
-            mintUrl: h.mint.mintUrl,
-            method: 'bolt11',
-            quoteId: 'a',
-          }),
-        ).toBe(operation.id);
       });
     }
 
@@ -466,13 +461,6 @@ describe('Batch Mint Operations', () => {
           amount: 20,
         }),
       ).rejects.toMatchObject({ reason: 'quote_busy' });
-      expect(
-        await h.repo.mintQuoteRepository.getMintQuoteReservation({
-          mintUrl: h.mint.mintUrl,
-          method: 'bolt11',
-          quoteId: 'b',
-        }),
-      ).toBe(id);
     };
 
     for (const code of [10002, 11003, 20002, 20006]) {

@@ -259,16 +259,8 @@ export function v2MintWallet() {
     for (const quote of tables.coco_cashu_canonical_mint_quotes) {
       const stored = await repo.mintQuoteRepository.getMintQuoteById(quote);
       if (!stored) throw new Error('Missing canonical quote after upgrade');
-      expect('usedByOperationId' in stored).toEqual(false);
-      expect(await repo.mintQuoteRepository.getMintQuoteReservation(stored)).toEqual(
-        quote.reusable
-          ? null
-          : (operations.find(
-              (row) =>
-                row.quoteId === quote.quoteId &&
-                (row.state === 'pending' || row.state === 'executing'),
-            )?.id ?? null),
-      );
+      expect(stored.amountPaid.toString()).toEqual(quote.amountPaid);
+      expect(stored.amountIssued.toString()).toEqual(quote.amountIssued);
     }
     for (const row of operations) {
       if (!row.outputDataJson) continue;
@@ -374,7 +366,7 @@ export function v2MintWallet() {
   }
 }
 
-/** Raw rows at SQL 047 / Dexie 37. Only the complete, disjoint batch can be backfilled. */
+/** Raw rows at SQL 047 / Dexie 37. Disjoint requests survive even if a quote is missing. */
 export function overlappingMintRequests() {
   const groups = [
     ['alone', ['a', 'b']],
@@ -383,7 +375,7 @@ export function overlappingMintRequests() {
     ['mixed', ['f', 'g']],
     ['missing', ['h', 'absent']],
   ] as const;
-  const quotes = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((id) => ({
+  const quotes = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'].map((id) => ({
     ...fixedQuote(id, 'PAID'),
     method: 'onchain',
     reusable: 1,
@@ -399,17 +391,12 @@ export function overlappingMintRequests() {
     updatedAt: seconds,
     outputDataJson: JSON.stringify({ keep: [], send: [] }),
   };
+  const single = { ...mint, amount: '8', methodDataJson: '{}', request: 'request' };
   const tables = {
     coco_cashu_canonical_mint_quotes: quotes,
     coco_cashu_mint_operations: [
-      {
-        ...mint,
-        id: 'single',
-        quoteId: 'g',
-        amount: '8',
-        methodDataJson: '{}',
-        request: 'request',
-      },
+      { ...single, id: 'single', quoteId: 'g' },
+      { ...single, id: 'lone', quoteId: 'i', state: 'pending' },
     ],
     coco_cashu_batch_mint_operations: groups.map(([id]) => ({ ...mint, id })),
     coco_cashu_batch_mint_members: groups.flatMap(([operationId, ids]) =>
@@ -435,15 +422,12 @@ export function overlappingMintRequests() {
       ['single', 'g'],
     ]);
     expect(await repo.mintOperationRepository.getById('single')).toEqual(null);
+    expect((await repo.mintOperationRepository.getById('lone'))?.state).toEqual('executing');
     const active = await repo.batchMint.operationRepository.listInFlight();
     expect(active.map((op) => op.id).sort()).toEqual(['alone', 'missing']);
-    for (const { quoteId } of quotes) {
-      const owner = await repo.mintQuoteRepository.getMintQuoteReservation({
-        mintUrl,
-        method: 'onchain',
-        quoteId,
-      });
-      expect(owner).toEqual(quoteId === 'a' || quoteId === 'b' ? 'alone' : null);
+    for (const [id, quoteIds] of groups) {
+      const batch = active.find((op) => op.id === id);
+      if (batch) expect(batch.members.map((member) => member.quoteId)).toEqual(quoteIds);
     }
   }
   return { tables, check };

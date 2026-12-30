@@ -160,7 +160,6 @@ export interface ProofRow {
 }
 
 export interface MintQuoteRow {
-  usedByOperationId?: string | null;
   mintUrl: string;
   method: string;
   quoteId: string;

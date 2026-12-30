@@ -1,5 +1,5 @@
 import {
-  migrateMintQuoteReservations,
+  migrateLegacyMintRequests,
   normalizeMintUrl,
   type LegacyMintRequest,
 } from '@cashu/coco-core/adapter';
@@ -1662,10 +1662,7 @@ const MIGRATIONS: readonly Migration[] = [
     id: '047_proof_spend_info',
     sql: `ALTER TABLE coco_cashu_proofs ADD COLUMN spendInfoJson TEXT`,
   },
-  {
-    id: '048_mint_quote_reservations',
-    sql: 'ALTER TABLE coco_cashu_canonical_mint_quotes ADD COLUMN usedByOperationId TEXT',
-  },
+  // Keep the archive migration ID stable for wallets opened by preview builds.
   {
     id: '049_archive_mint_outputs',
     sql: 'CREATE TABLE coco_cashu_mint_restore (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
@@ -1677,7 +1674,7 @@ const MIGRATIONS: readonly Migration[] = [
       const batches = await db.all<LegacyMintRequest>(
         "SELECT id, state, mintUrl, method, unit, outputDataJson FROM coco_cashu_batch_mint_operations WHERE state = 'executing'",
       );
-      await migrateMintQuoteReservations(singles, batches, {
+      await migrateLegacyMintRequests(singles, batches, {
         async members(id) {
           const members = await db.all<{ quoteId: string }>(
             'SELECT quoteId FROM coco_cashu_batch_mint_members WHERE operationId = ? ORDER BY ordinal',
@@ -1690,19 +1687,6 @@ const MIGRATIONS: readonly Migration[] = [
             'SELECT 1 FROM coco_cashu_mint_swap_operations WHERE destinationOperationId = ?',
             [id],
           ));
-        },
-        async owner(key) {
-          const row = await db.get<{ usedByOperationId: string | null }>(
-            'SELECT usedByOperationId FROM coco_cashu_canonical_mint_quotes WHERE mintUrl = ? AND method = ? AND quoteId = ?',
-            key,
-          );
-          return row?.usedByOperationId;
-        },
-        async setOwner(key, id) {
-          await db.run(
-            'UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId = ? WHERE mintUrl = ? AND method = ? AND quoteId = ?',
-            [id, ...key],
-          );
         },
         async markExecuting(id) {
           await db.run("UPDATE coco_cashu_mint_operations SET state = 'executing' WHERE id = ?", [

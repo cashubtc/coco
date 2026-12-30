@@ -22,7 +22,7 @@ export async function checkMintQuoteRemainder(
 ): Promise<MintQuoteCheck | undefined> {
   if (
     !quote.reusable ||
-    facts.reservation.kind !== 'free' ||
+    facts.active ||
     facts.finalizedAmount.isZero() ||
     assessMintQuoteClaimability(quote, facts).status !== 'claimable'
   )

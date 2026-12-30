@@ -9,17 +9,23 @@ Previously, several prepared plans could compete for the same balance. Choosing 
 ordering those requests and subtracting other claims at several points. A payment observed while
 the quote was occupied could also be missed when the current request finished.
 
-Give each Mint Quote one private, durable reservation in the Wallet. The owner is the ID of
-the Mint Operation or Batch Mint Operation. A standalone preparation commits its reservation,
-output allocation and pending plan together. A batch commits every reservation together with
-its executing request. Mint Swap reserves the destination for its exact child and retains
+Derive the reservation from persisted operations. A pending or executing Mint Operation
+holds its whole quote. An executing Batch Mint Operation holds every member, including
+partial draws. The Mint Quote row stores only quote data. Mint Swap prepares the destination
+for its exact child and retains
 [authority over that child](0020-mint-swap-exclusively-coordinates-its-children.md) while active.
+
+Read both operation repositories, check each quote, allocate outputs and save the request
+in one Wallet transaction. The transaction must serialize conflicting admissions or reject
+one with `RepositoryTransactionConflictError`. Two writers can both observe a free quote and
+insert different rows, even in different tables. An adapter that provides only snapshot
+isolation must also serialize access to the affected quotes.
 
 A BOLT12 or on-chain draw must fit the canonical balance at preparation. BOLT11 still allows
 preparation for the invoice amount before payment. Recheck a reusable draw before authorizing
 execution. If the balance fell below the prepared amount, wait with the original plan intact.
-An ambiguous submission also keeps its reservation. Finalization and confirmed failure release
-only the matching ID in the settlement transaction, following
+An ambiguous submission also keeps its reservation. The transition to finalized or failed
+releases the quote in the settlement transaction, following
 [the evidence rule](0018-release-operation-owned-value-only-on-positive-evidence.md).
 
 ## Observations and automatic claiming
@@ -41,15 +47,14 @@ covers a crash between settlement and publication.
 
 ## Upgrade and consequences
 
-Classify pending and executing requests offline, before assigning any reservations. Preserve
-each uncontested request and reserve all its quotes together. If a canonical row is missing,
-only recovery can acquire the reservation once the quote exists. Older releases could return
-a submitted draw to pending. Move an unreserved pending reusable draw to executing so ordinary
-recovery checks its saved and restorable outputs even at zero balance. Keep a pending request
-that already owns its reservation as pending.
+Classify pending and executing requests offline, before changing any of them. Preserve each
+uncontested request with its ID and outputs, even if a canonical row is missing. Older releases
+could return a submitted draw to pending. Move a lone legacy pending reusable draw to executing
+so ordinary recovery checks its saved and restorable outputs even at zero balance. Pending
+BOLT11 requests can continue waiting for payment.
 
-When several requests share a quote, archive their output sets and remove their operations,
-batch members and matching reservations in the same upgrade transaction. Keep a batch whole
+When several requests share a quote, archive their output sets and remove their operations
+and batch members in the same upgrade transaction. Keep a batch whole
 even if only one member overlaps. Preserve the exact destination child referenced by a Mint
 Swap. Keep terminal history, canonical quotes, proofs, keys and
 [allocated positions](0019-never-lower-or-reclaim-allocated-positions.md). Retired IDs disappear

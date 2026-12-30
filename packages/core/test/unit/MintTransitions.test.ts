@@ -237,7 +237,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     );
     expect(await repositories.counterRepository.getCounter(mintUrl, keysetId)).toBeNull();
     expect(await repositories.mintOperationRepository.getById('mint-1')).toBeNull();
-    expect(await repositories.mintQuoteRepository.getMintQuoteReservation(input())).toBeNull();
+    expect((await runner.run((tx) => tx.perform(prepareMint, input()))).changed).toBe(true);
   });
 
   it('rolls back proofs with finalization and retains the executing reservation', async () => {
@@ -253,9 +253,6 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     ).toEqual([]);
     expect((await repositories.mintOperationRepository.getById(operation.id))?.state).toBe(
       'executing',
-    );
-    expect(await repositories.mintQuoteRepository.getMintQuoteReservation(operation)).toBe(
-      operation.id,
     );
     await expect(
       runner.run((tx) => tx.perform(prepareMint, input('sibling', 'bolt12'))),
@@ -347,7 +344,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       reason: 'quote_busy',
     });
     const winner = results.find((r) => r.status === 'fulfilled')!.value.operation;
-    expect(await repositories.mintQuoteRepository.getMintQuoteReservation(first)).toBe(winner.id);
+    expect(await repositories.mintOperationRepository.getPending()).toEqual([winner]);
     expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(1);
     expect(
       (
@@ -358,28 +355,29 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     ).toBe(false);
   });
 
-  it('rolls back settlement under a different owner and ignores late duplicate results', async () => {
+  it('ignores late duplicate settlement after a new operation takes the quote', async () => {
     const operation = await executing('onchain');
     const quotes = repositories.mintQuoteRepository;
     const finalize = () =>
       runner.run((tx) =>
         tx.perform(applyMintResult, { operation, proofs: proofs(operation), now: 3000 }),
       );
-    await quotes.releaseMintQuote(operation, operation.id);
-    await quotes.reserveMintQuote(operation, 'other');
-    await expect(finalize()).rejects.toThrow('not reserved');
-    expect((await repositories.mintOperationRepository.getById(operation.id))?.state).toBe(
-      'executing',
-    );
-    expect(
-      await repositories.proofRepository.getProofsByOperationId(mintUrl, operation.id),
-    ).toEqual([]);
-    await quotes.releaseMintQuote(operation, 'other');
-    await quotes.reserveMintQuote(operation, operation.id);
     expect((await finalize()).changed).toBe(true);
-    await quotes.reserveMintQuote(operation, 'next');
+    const quote = (await quotes.getMintQuoteById(operation))!;
+    const funded = { ...quote, amountPaid: Amount.from(16), amountIssued: operation.amount };
+    await quotes.upsertMintQuote(funded);
+    const next = {
+      ...input('next', 'onchain'),
+      check: { quote: funded, finalizedAmount: operation.amount },
+    };
+    await runner.run((tx) => tx.perform(prepareMint, next));
     expect((await finalize()).changed).toBe(false);
-    expect(await quotes.getMintQuoteReservation(operation)).toBe('next');
+    await expect(
+      runner.run((tx) => tx.perform(prepareMint, { ...next, operationId: 'third' })),
+    ).rejects.toMatchObject({ reason: 'quote_busy' });
+    expect((await repositories.mintOperationRepository.getPending()).map((op) => op.id)).toEqual([
+      'next',
+    ]);
   });
 
   it('revalidates trust and quote-key ownership inside preparation', async () => {

@@ -1,5 +1,5 @@
 import {
-  migrateMintQuoteReservations,
+  migrateLegacyMintRequests,
   normalizeMintUrl,
   stringifyJson,
 } from '@cashu/coco-core/adapter';
@@ -7,7 +7,6 @@ import type {
   IdbDb,
   MeltQuoteRow,
   MintOperationRow,
-  MintQuoteRow,
   BatchMintMemberRow,
   BatchMintOperationRow,
 } from './db.ts';
@@ -1323,18 +1322,14 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
 
-  // Version 38 adds the unindexed reservation field. Version 39 also upgrades early v38 stores.
-  db.version(38).stores({});
+  // Keep the archive version stable for wallets opened by preview builds.
   db.version(39)
     .stores({ coco_cashu_mint_restore: '&id' })
     .upgrade(async (tx) => {
       const singles = tx.table<MintOperationRow>('coco_cashu_mint_operations');
       const batches = tx.table<BatchMintOperationRow>('coco_cashu_batch_mint_operations');
       const members = tx.table<BatchMintMemberRow>('coco_cashu_batch_mint_members');
-      const quotes = tx.table<MintQuoteRow, [string, string, string]>(
-        'coco_cashu_canonical_mint_quotes',
-      );
-      await migrateMintQuoteReservations(
+      await migrateLegacyMintRequests(
         await singles.where('state').anyOf('pending', 'executing').toArray(),
         await batches.where('state').equals('executing').toArray(),
         {
@@ -1347,13 +1342,6 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
             return !!(await tx
               .table('coco_cashu_mint_swap_operations')
               .get({ destinationOperationId: id }));
-          },
-          async owner(key) {
-            const quote = await quotes.get(key);
-            return quote ? (quote.usedByOperationId ?? null) : undefined;
-          },
-          async setOwner(key, id) {
-            await quotes.update(key, { usedByOperationId: id });
           },
           async markExecuting(id) {
             await singles.update(id, { state: 'executing' });

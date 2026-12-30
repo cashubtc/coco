@@ -147,20 +147,6 @@ async function children(tx: CoreTransaction, parent: MintSwapOperation) {
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'source');
   if (!destination.outputData?.keep.length || destination.outputData.send.length)
     throw new MintSwapInvariantError('recovery_material', 'outputs_missing', 'destination');
-  if (
-    (destination.state === 'pending' || destination.state === 'executing') &&
-    !(await tx.mintQuoteClaims.isReservedBy(destination, destination.id))
-  ) {
-    // Only the active parent may adopt its exact child if the quote was missing during upgrade.
-    const { reservation } = await tx.mintQuoteClaims.getFacts(destination);
-    if (
-      isMintSwapQuiescentState(parent.state) ||
-      reservation.kind !== 'unassigned' ||
-      reservation.standalone?.id !== destination.id ||
-      !(await tx.mintQuoteClaims.reserve(destination, destination.id))
-    )
-      throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-  }
   return { source, destination, canonical };
 }
 
@@ -229,7 +215,7 @@ export const createMintSwap = defineTransition<PreparingMintSwapOperation, MintS
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'source');
     }
     const destination = await tx.mintQuoteClaims.getFacts(input.destinationQuote);
-    if (destination.hasStandaloneHistory || destination.reservation.kind !== 'free')
+    if (destination.hasStandaloneHistory || destination.active)
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
     await tx.mintSwapOperations.create(input);
     return input;

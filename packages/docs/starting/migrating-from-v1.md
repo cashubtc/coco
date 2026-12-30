@@ -361,8 +361,8 @@ available as soft-migration aliases for `SqliteRepositories` and
 
 Custom repository implementations must provide the current repository contract:
 
-- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers, method-aware
-  lookup, `getMintQuoteReservation`, `reserveMintQuote` and `releaseMintQuote`
+- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and method-aware
+  lookup
 - `MeltQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
   method-aware exact lookup
 - `LegacyMintQuoteRepository` for startup reconciliation of old mint quote rows
@@ -376,13 +376,16 @@ Custom repository implementations must provide the current repository contract:
 - `HistoryProjectionRepository` read methods only; history is projected from
   operation repositories instead of mutated through an activity table
 
-Keep the reservation ID private, preserve it across observations and make acquisition
-and matching release atomic in the caller's transaction. Follow SQL migrations 048
-and 049 or IndexedDB versions 38 and 39. Run `migrateMintQuoteReservations` from
-`@cashu/coco-core/adapter` in the upgrade transaction to reserve uncontested requests
-and archive overlapping output sets. Delete each immutable archive row in the same
-transaction as proof import, returning false if already removed. Validate upgrades with `runMintQuoteRepositoryContract` from
-`@cashu/coco-adapter-tests`, including two repositories over the same store.
+Active Mint Operations and Batch Mint Operations reserve their quotes. Make sure
+`withTransaction` serializes two writers checking the same free quote or raises
+`RepositoryTransactionConflictError`, even when they insert into different tables.
+Run `runRepositoryTransactionContract` from `@cashu/coco-adapter-tests` with
+`createSharedRepositories` to exercise this across two repositories over one store.
+
+Follow SQL migration 049 or IndexedDB version 39. Run `migrateLegacyMintRequests`
+from `@cashu/coco-core/adapter` in the upgrade transaction to preserve uncontested
+requests and archive overlapping output sets. Delete each immutable archive row in
+the same transaction as proof import, returning false if already removed.
 
 Incoming payment-request receive state is now persisted under
 `manager.paymentRequests.incoming`. If your app constructs APIs directly or

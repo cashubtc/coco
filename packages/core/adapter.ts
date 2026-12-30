@@ -146,6 +146,6 @@ export {
   type MintSwapIdentityKind,
 } from './operations/mintSwap/MintSwapErrors.ts';
 export {
-  migrateMintQuoteReservations,
+  migrateLegacyMintRequests,
   type LegacyMintRequest,
-} from './repositories/mintQuoteReservationMigration.ts';
+} from './repositories/mintOperationMigration.ts';

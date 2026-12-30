@@ -734,8 +734,11 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           const paidQuote = await awaitMintQuoteReadyFromEvents(mgr!, pendingMint);
           expect(paidQuote?.quoteId).toBe(pendingMint.quoteId);
           expect(paidQuote?.state).toBe('PAID');
-          expect(await repositories.mintQuoteRepository.getMintQuoteReservation(pendingMint)).toBe(
-            pendingMint.id,
+          const duplicate = await mgr.ops.mint
+            .prepare({ quote: pendingMint, amount: 100 })
+            .catch((error: unknown) => error);
+          expect(duplicate instanceof Error && 'reason' in duplicate && duplicate.reason).toBe(
+            'quote_busy',
           );
 
           const finalizedEventPromise = waitForEvent<{
@@ -749,9 +752,7 @@ export async function runIntegrationTests<TRepositories extends Repositories = R
           const finalizedEvent = await finalizedEventPromise;
           expect(finalizedEvent.mintUrl).toBe(mintUrl);
           expect(finalizedEvent.operation.quoteId).toBe(pendingMint.quoteId);
-          expect(await repositories.mintQuoteRepository.getMintQuoteReservation(pendingMint)).toBe(
-            null,
-          );
+          expect((await mgr.ops.mint.get(pendingMint.id))?.state).toBe('finalized');
 
           expect(await getMintTotalBalance(mgr, mintUrl, testUnit)).toBeGreaterThanOrEqual(100);
         } finally {

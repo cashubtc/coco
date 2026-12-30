@@ -274,7 +274,6 @@ describe('MintOperationService', () => {
       if (op.method === 'onchain') await persistOnchainQuote(op.quoteId);
       else await quoteLifecycle.ensureMintQuoteRecordForOperation(op);
     }
-    expect(await quoteRepo.reserveMintQuote(op, op.id)).toBe(true);
     await operationRepo.create(op);
   }
 
@@ -1473,10 +1472,8 @@ describe('MintOperationService', () => {
     await expect(service.prepare(quote, Amount.from(10))).rejects.toMatchObject({
       reason: 'quote_busy',
     });
-    expect(await quoteRepo.getMintQuoteReservation(quote)).toBe(first.id);
-
     const operations = await operationRepo.getByQuoteId(mintUrl, 'bolt11', quote.quoteId);
-    expect(operations).toHaveLength(1);
+    expect(operations).toEqual([first]);
   });
 
   it('prepare can redeem a quote imported through QuoteLifecycle', async () => {
@@ -2111,7 +2108,7 @@ describe('MintOperationService', () => {
     expect(finalizedEvents).toHaveLength(0);
     expect(pendingEvents).toHaveLength(0);
     expect(failedEvents).toHaveLength(0);
-    expect(await quoteRepo.getMintQuoteReservation(op)).toBe(op.id);
+    await expect(service.prepare(op, op.amount)).rejects.toMatchObject({ reason: 'quote_busy' });
   });
 
   it('retains an ambiguous executing operation when recovery finds invalid quote data', async () => {

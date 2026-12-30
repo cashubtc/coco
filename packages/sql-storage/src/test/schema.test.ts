@@ -68,7 +68,6 @@ const EXPECTED_MIGRATION_IDS = [
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
   '047_proof_spend_info',
-  '048_mint_quote_reservations',
   '049_archive_mint_outputs',
 ] as const;
 
@@ -1470,7 +1469,7 @@ itWithDatabase(
     WHEN OLD.id = 'sibling-b' BEGIN SELECT RAISE(ABORT, 'interrupted archive'); END;`);
     const repo = new SqlStorageRepositories({ database: db });
     await expect(repo.init()).rejects.toThrow('interrupted archive');
-    expect((await getMigrationIds(db)).at(-1)).toBe('048_mint_quote_reservations');
+    expect((await getMigrationIds(db)).at(-1)).toBe('047_proof_spend_info');
     expect(await getColumnNames(db, 'coco_cashu_mint_restore')).toEqual([]);
     for (const id of ['sibling-a', 'sibling-b'])
       expect((await repo.mintOperationRepository.getById(id))?.state).toBe('pending');
@@ -1481,7 +1480,7 @@ itWithDatabase(
 );
 
 itWithDatabase('upgrades SQL 047 by archiving whole conflicting batches', async (db) => {
-  await ensureSchemaUpTo(db, '048_mint_quote_reservations');
+  await ensureSchemaUpTo(db, '049_archive_mint_outputs');
   const wallet = overlappingMintRequests();
   await insertMintRows(db, wallet.tables);
   const repo = new SqlStorageRepositories({ database: db });
@@ -1490,14 +1489,12 @@ itWithDatabase('upgrades SQL 047 by archiving whole conflicting batches', async 
 });
 
 itWithDatabase(
-  'upgrades SQL 048 without retiring a pinned swap child or changing a reserved pending draw',
+  'preserves a pinned swap child and sends a lone pending reusable draw through recovery',
   async (db) => {
     await seedV2MintWallet(db);
     await ensureSchemaUpTo(db, '049_archive_mint_outputs');
     await db.exec(`
     UPDATE coco_cashu_mint_operations SET quoteId='paid', method='bolt11' WHERE id='sibling-a';
-    UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='sibling-a' WHERE quoteId='paid';
-    UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='sibling-b' WHERE quoteId='reusable';
     INSERT INTO coco_cashu_mint_swap_operations(
       id, state, revision, createdAt, updatedAt, sourceQuoteMintUrl, sourceQuoteMethod, sourceQuoteId,
       destinationQuoteMintUrl, destinationQuoteMethod, destinationQuoteId, sourceOperationId, destinationOperationId, recordJson
@@ -1509,20 +1506,8 @@ itWithDatabase(
     expect((await repo.mintOperationRepository.listArchivedOutputs()).map(({ id }) => id)).toEqual([
       'sibling-a',
     ]);
-    for (const [quoteId, id] of [
-      ['paid', 'pending-paid'],
-      ['reusable', 'sibling-b'],
-    ] as const) {
-      const op = await repo.mintOperationRepository.getById(id);
-      expect(op?.state).toBe('pending');
-      expect(
-        await repo.mintQuoteRepository.getMintQuoteReservation({
-          mintUrl: 'https://mint.test',
-          method: quoteId === 'paid' ? 'bolt11' : 'bolt12',
-          quoteId,
-        }),
-      ).toBe(id);
-    }
+    expect((await repo.mintOperationRepository.getById('pending-paid'))?.state).toBe('pending');
+    expect((await repo.mintOperationRepository.getById('sibling-b'))?.state).toBe('executing');
   },
 );
 

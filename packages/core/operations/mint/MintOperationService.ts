@@ -267,7 +267,6 @@ export class MintOperationService {
         );
       }
 
-      if (!(await this.ownsReservation(operation))) return operation;
       return this.executeReadyOperation(operationId);
     }
   }
@@ -295,7 +294,6 @@ export class MintOperationService {
       if (operation.method !== 'bolt11') {
         const quote = await this.runChecked(operationId, async (tx) => {
           await tx.mintMetadata.assertTrusted(operation.mintUrl);
-          await tx.mintQuoteClaims.assertReserved(operation, operationId);
           return tx.mintQuotes.getMintQuote(operation.mintUrl, operation.method, operation.quoteId);
         });
         if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
@@ -437,15 +435,8 @@ export class MintOperationService {
             continue;
           }
           if (isTerminalOperation(op)) continue;
-          if (!(await this.ownsReservation(op))) {
-            // An invoice can be reconstructed after the offline upgrade has already run.
+          if (op.method === 'bolt11')
             await this.dependencies.quoteLifecycle.ensureMintQuoteRecordForOperation(op);
-            await this.runChecked(op.id, async (tx) => {
-              const { reservation } = await tx.mintQuoteClaims.getFacts(op);
-              if (reservation.kind === 'unassigned' && reservation.id === op.id)
-                await tx.mintQuoteClaims.reserve(op, op.id);
-            });
-          }
           if (op.state === 'executing') await this.recoverExecutingOperation(op);
           else if (await this.dependencies.mintService.isTrustedMint(op.mintUrl))
             await this.checkPendingOperation(op.id);
@@ -522,7 +513,7 @@ export class MintOperationService {
     op: ExecutingMintOperation,
     options?: { skipLock?: boolean },
   ): Promise<void> {
-    if (!(await this.ownsReservation(op))) return;
+    await this.assertCanResolve(op.id);
     const releaseLock = options?.skipLock ? undefined : await this.acquireOperationLock(op.id);
     try {
       const current = await this.dependencies.mintOperationQueries.getById(op.id);
@@ -579,7 +570,6 @@ export class MintOperationService {
       );
       const facts = await this.runChecked(executing.id, async (tx) => {
         await tx.mintMetadata.assertTrusted(executing.mintUrl);
-        await tx.mintQuoteClaims.assertReserved(executing, executing.id);
         return tx.mintQuoteClaims.getFacts(executing);
       });
       // A retry after an interrupted Restore must not resubmit against a stale remote response.
@@ -652,7 +642,7 @@ export class MintOperationService {
       if (!quote) return;
       const facts = await tx.mintQuoteClaims.getFacts(quote);
       const keysetId =
-        retry && facts.reservation.kind === 'free'
+        retry && !facts.active
           ? await tx.mintMetadata.activeOutputKeysetId(
               quote.mintUrl,
               quote.unit,
@@ -663,10 +653,8 @@ export class MintOperationService {
     });
     if (!local) return;
     const { facts } = local;
-    const { reservation, finalizedAmount } = facts;
-    if (reservation.kind === 'unassigned') return;
-    const owner = reservation.kind === 'reserved' ? reservation.standalone : undefined;
-    if (reservation.kind === 'reserved' && owner?.state !== 'pending') return;
+    const { active: owner, finalizedAmount } = facts;
+    if (owner?.state === 'executing') return;
     if (!owner && facts.fixedClaimId) return;
     const check = await checkMintQuoteRemainder(
       this.dependencies.quoteLifecycle,
@@ -705,10 +693,6 @@ export class MintOperationService {
         ? claim.id
         : (await this.prepare(claim, claim.amount, claim.check)).id;
     await this.execute(id);
-  }
-
-  private ownsReservation(op: PendingMintOperation | ExecutingMintOperation): Promise<boolean> {
-    return this.runChecked(op.id, (tx) => tx.mintQuoteClaims.isReservedBy(op, op.id));
   }
 
   async getInFlightOperations(): Promise<MintOperation[]> {
@@ -838,8 +822,7 @@ export class MintOperationService {
         }'`,
       );
     }
-    if (!(await this.ownsReservation(op)))
-      return { observedRemoteStateAt: Date.now(), category: 'waiting' };
+    await this.assertCanResolve(op.id);
     const handler = this.dependencies.handlerProvider.get(op.method);
 
     const observation = await handler.checkPending({

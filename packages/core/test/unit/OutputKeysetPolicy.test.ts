@@ -203,8 +203,7 @@ describe.each(['memory', 'sqlite'] as const)('Output keyset policy (%s)', (adapt
     // The production Wallet blocks the first dispatch. There is no remote result to recover.
     expect(operation.state).toBe('failed');
     expect(h.mint.batchRequests).toHaveLength(1);
-    for (const { quoteId } of operation.members)
-      expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(ref(quoteId))).toBeNull();
+    expect(await batch.listInFlight()).toEqual([]);
   });
 
   it('rolls back Mint and Batch Mint if the output creator switches keysets mid-plan', async () => {

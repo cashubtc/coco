@@ -138,9 +138,9 @@ _Avoid_: Mint quote paid state, payment status
 
 **Mint Quote Reservation**:
 The exclusive right of one Mint Operation or Batch Mint Operation to use a Mint Quote in a Wallet.
-A standalone operation holds it from preparation through execution and recovery. A batch holds
-all its members together. Settlement releases the reservation. The quote can still receive
-payments while reserved.
+A pending or executing Mint Operation reserves its quote. An executing Batch Mint Operation
+reserves all its members together. The operation's persisted state determines the reservation.
+Settlement releases it. The quote can still receive payments while reserved.
 _Avoid_: Remote issued amount, proof reservation, quote ownership
 
 **Quote Expiry**:

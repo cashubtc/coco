@@ -64,18 +64,12 @@ export const prepareMint = defineTransition<PrepareMintInput, PrepareMintResult>
       ) {
         throw new Error(`Mint operation ${input.operationId} has a different intent`);
       }
-      if (existing.state === 'pending') {
-        await tx.mintQuoteClaims.assertReserved(quote, existing.id);
-        return { operation: existing, changed: false };
-      }
+      if (existing.state === 'pending') return { operation: existing, changed: false };
       if (existing.state !== 'init')
         throw new Error(`Cannot prepare operation ${existing.id} in state ${existing.state}`);
     }
     const facts = await tx.mintQuoteClaims.getFacts(quote);
-    if (
-      facts.reservation.kind !== 'free' ||
-      !(await tx.mintQuoteClaims.reserve(quote, input.operationId))
-    )
+    if (facts.active)
       throw new MintAdmissionError(
         'quote_busy',
         quote.quoteId,
@@ -155,13 +149,13 @@ export const beginMintExecution = defineTransition<
   const operation = await requireOperation(tx, input.operationId);
   if (operation.state !== 'pending') return { operation, changed: false };
   await tx.mintMetadata.assertTrusted(operation.mintUrl);
-  const reservation = await tx.perform(authorizeMintExecution, input);
-  if (!reservation.inactiveKeysetIds) return reservation;
+  const authorization = await tx.perform(authorizeMintExecution, input);
+  if (!authorization.inactiveKeysetIds) return authorization;
   return tx.perform(failMint, {
     operationId: operation.id,
     expectedState: 'pending',
     failure: {
-      reason: `Output keyset ${reservation.inactiveKeysetIds.join(', ')} is inactive`,
+      reason: `Output keyset ${authorization.inactiveKeysetIds.join(', ')} is inactive`,
       code: 'output_keyset_inactive',
       retryable: true,
       observedAt: input.now,
@@ -171,7 +165,7 @@ export const beginMintExecution = defineTransition<
 });
 
 /**
- * Verify the reservation and authorize the exact persisted output plan in the caller's scope.
+ * Authorize the exact persisted output plan in the caller's scope.
  * The caller must authorize issuance in that scope: ordinary execution requires trust;
  * a funded Mint Swap validates its paid source and exact destination child instead.
  */
@@ -187,7 +181,7 @@ export const authorizeMintExecution = defineTransition<
     operation.quoteId,
   );
   if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
-  const status = await getMintQuoteReservationStatus(tx, operation, quote);
+  const status = await getMintClaimability(tx, operation, quote);
   if (status === 'waiting') return { operation, changed: false };
   assertMintOutputPlan(operation);
   // Complete accounting is positive evidence of issuance, even with a still-active local keyset.
@@ -215,12 +209,11 @@ export const authorizeMintExecution = defineTransition<
   return { operation: executing, changed: true, restoreOnly: status === 'complete' };
 });
 
-async function getMintQuoteReservationStatus(
+async function getMintClaimability(
   tx: CoreTransaction,
   operation: PendingMintOperation,
   quote: MintQuote,
 ): Promise<'waiting' | 'claimable' | 'complete'> {
-  await tx.mintQuoteClaims.assertReserved(operation, operation.id);
   if (quote.request !== operation.request || normalizeUnit(quote.unit) !== operation.unit)
     throw new ProofValidationError('Mint quote differs from the prepared request');
   const { finalizedAmount } = await tx.mintQuoteClaims.getFacts(operation);
@@ -287,7 +280,6 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
       error: undefined,
     };
     await tx.mintOperations.update(operation);
-    await tx.mintQuoteClaims.release(current, current.id);
     return { operation, proofs: candidates, changed: true };
   },
 );
@@ -306,7 +298,6 @@ export const failMint = defineTransition<FailMintInput, FailMintResult>(async (t
     terminalFailure: input.failure,
   };
   await tx.mintOperations.update(operation);
-  await tx.mintQuoteClaims.release(current, current.id);
   return { operation, changed: true };
 });
 
@@ -324,7 +315,6 @@ export const deferMintRecovery = defineTransition<DeferMintRecoveryInput, void>(
     if (current.state !== 'executing') return;
     if (!sameRequest(current, input.operation))
       throw new Error('Mint recovery does not match persisted request');
-    await tx.mintQuoteClaims.assertReserved(current, current.id);
     await tx.mintOperations.update({ ...current, updatedAt: input.now, error: input.error });
   },
 );

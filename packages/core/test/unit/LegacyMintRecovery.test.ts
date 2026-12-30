@@ -109,7 +109,6 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect((await h.coco.ops.mint.listByQuote(reusable)).map((op) => op.id)).toEqual(['finalized']);
     expect(await archived(h)).toEqual([]);
     expect(submissions()).toEqual([]);
-    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
     // A signature that appears after the empty result no longer has a targeted Restore.
     wallet.sign('sibling-b');
     mint.quotes.get('reusable')!.amountIssued += 8;
@@ -165,10 +164,10 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     const h = await open();
     expect(mint.quotes.get('reusable')!.amountIssued).toBe(20);
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
-    expect(await h.repo.mintQuoteRepository.getMintQuoteReservation(reusable)).toBeNull();
+    expect(await h.coco.ops.mint.listInFlight()).toHaveLength(0);
   });
 
-  it('imports an overlapping batch once as a single output set and never replays either request', async () => {
+  async function seedIssuedBatch() {
     onlyReusableQuote();
     const db = new SqliteDb({ database });
     await ensureSchemaUpTo(db, '049_archive_mint_outputs');
@@ -200,10 +199,27 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
       INSERT INTO coco_cashu_batch_mint_members(operationId,ordinal,mintUrl,quoteId,amount,request,pubkey)
         SELECT 'batch',CASE quoteId WHEN 'reusable' THEN 0 ELSE 1 END,mintUrl,quoteId,'4',request,pubkey
         FROM coco_cashu_canonical_mint_quotes;
-      UPDATE coco_cashu_canonical_mint_quotes SET usedByOperationId='batch';
     `);
     wallet.sign('sibling-b');
     mint.quotes.get('reusable')!.amountIssued += 4;
+  }
+
+  it('recovers the exact uncontested batch even if a member quote is missing', async () => {
+    await seedIssuedBatch();
+    database.run("DELETE FROM coco_cashu_mint_operations WHERE id='sibling-a'");
+    database.run("DELETE FROM coco_cashu_canonical_mint_quotes WHERE quoteId='other'");
+    mint.batchBehaviors.push({ code: 11003 });
+    const h = await open(false);
+    expect(await archived(h)).toEqual([]);
+    expect((await h.coco.ops.mint.batch.get('batch'))?.state).toBe('finalized');
+    expect(mint.batchRequests).toHaveLength(1);
+    expect(mint.batchRequests[0]?.quotes).toEqual(['reusable', 'other']);
+    expect(checked('sibling-b')).toHaveLength(1);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(16);
+  });
+
+  it('imports an overlapping batch once as a single output set and never replays either request', async () => {
+    await seedIssuedBatch();
     const h = await open(false);
     expect(await h.coco.ops.mint.batch.get('batch')).toBeNull();
     expect(await h.coco.ops.mint.get('sibling-a')).toBeNull();
@@ -212,10 +228,7 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect(submissions()).toEqual([]);
     expect(checked('sibling-b')).toHaveLength(1);
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(16);
-    for (const quoteId of ['reusable', 'other'])
-      expect(
-        await h.repo.mintQuoteRepository.getMintQuoteReservation({ ...reusable, quoteId }),
-      ).toBeNull();
+    expect(await h.coco.ops.mint.batch.listInFlight()).toHaveLength(0);
     expect(await archived(h)).toEqual([]);
   });
 

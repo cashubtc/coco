@@ -127,7 +127,7 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     expect((await prepare()).state).toBe('pending');
   });
 
-  it('protects an unassigned batch and counts only finalized value', async () => {
+  it('identifies the executing batch from its members and counts only finalized value', async () => {
     for (const [state, amount] of [
       ['finalized', 5],
       ['executing', 10],
@@ -139,14 +139,11 @@ describe('Standalone claims with persisted Batch Mint records', () => {
     const quote = { mintUrl, method: 'onchain' as const, quoteId: 'paid' };
     const facts = await runner.run((tx) => tx.mintQuoteClaims.getFacts(quote));
     expect(facts.finalizedAmount.toString()).toBe('5');
-    expect(facts.reservation).toEqual({
-      kind: 'unassigned',
-      id: 'executing',
-    });
+    expect(facts.active?.id).toBe('executing');
     const differentMethod = await runner.run((tx) =>
       tx.mintQuoteClaims.getFacts({ ...quote, method: 'bolt11' }),
     );
     expect(differentMethod.finalizedAmount.toString()).toBe('0');
-    expect(differentMethod.reservation.kind).toBe('free');
+    expect(differentMethod.active).toBeUndefined();
   });
 });

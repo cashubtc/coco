@@ -52,24 +52,6 @@ describe('Batch Mint and Mint Swap exclusivity', () => {
     expect(await repositories.mintSwap.operationRepository.getById(fixture.parent.id)).toBeNull();
   });
 
-  it('keeps an upgraded Mint Swap destination reserved by its exact child', async () => {
-    const repo = new MemoryRepositories();
-    const fixture = await mintSwapFixture(repo);
-    await fixture.create();
-    await fixture.prepare();
-    const { destinationQuote, destinationOperationId } = fixture.parent;
-    expect(await repo.mintQuoteRepository.getMintQuoteReservation(destinationQuote)).toBe(
-      destinationOperationId,
-    );
-    // Simulate an existing prepared child opened by the reservation migration.
-    await repo.mintQuoteRepository.releaseMintQuote(destinationQuote, destinationOperationId);
-    fixture.setSourceState('PENDING');
-    await fixture.service().execute(fixture.parent.id);
-    expect(await repo.mintQuoteRepository.getMintQuoteReservation(destinationQuote)).toBe(
-      destinationOperationId,
-    );
-  });
-
   it('lets Mint Swap creation use a quote whose Batch Mint Operation failed', async () => {
     const repositories = new MemoryRepositories();
     const fixture = await mintSwapFixture(repositories);

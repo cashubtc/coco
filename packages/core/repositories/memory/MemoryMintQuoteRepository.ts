@@ -6,18 +6,16 @@ import {
   isStatefulMintQuote,
   type MintQuote,
 } from '@core/models/MintQuote';
-import type { MintQuoteRef, QuoteIdentity } from '@core/models/QuoteIdentity';
+import type { QuoteIdentity } from '@core/models/QuoteIdentity';
 import type { MintMethodRemoteState } from '@core/operations/mint/MintMethodHandler';
 import type { MintQuoteRepository } from '..';
 import { normalizeMintUrl } from '../../utils';
 import { cloneMemoryValue, COPY_MEMORY_REPOSITORY_STATE } from './MemoryRepositoryTransaction.ts';
 
 export class MemoryMintQuoteRepository implements MintQuoteRepository {
-  private reservations = new Map<string, string>();
   private quotes = new Map<string, MintQuote>();
 
   [COPY_MEMORY_REPOSITORY_STATE](source: MemoryMintQuoteRepository): void {
-    this.reservations = cloneMemoryValue(source.reservations);
     this.quotes = cloneMemoryValue(source.quotes);
   }
 
@@ -47,22 +45,6 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
     return quote ? { ...quote } : null;
   }
 
-  async getMintQuoteReservation(quote: MintQuoteRef): Promise<string | null> {
-    return this.reservations.get(this.makeKey(quote.mintUrl, quote.method, quote.quoteId)) ?? null;
-  }
-
-  async reserveMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
-    const key = this.makeKey(quote.mintUrl, quote.method, quote.quoteId);
-    if (!this.quotes.has(key) || this.reservations.has(key)) return false;
-    this.reservations.set(key, operationId);
-    return true;
-  }
-
-  async releaseMintQuote(quote: MintQuoteRef, operationId: string): Promise<boolean> {
-    const key = this.makeKey(quote.mintUrl, quote.method, quote.quoteId);
-    return this.reservations.get(key) === operationId && this.reservations.delete(key);
-  }
-
   async upsertMintQuote(quote: MintQuote): Promise<void> {
     const normalizedMintUrl = normalizeMintUrl(quote.mintUrl);
     const now = Date.now();
@@ -87,16 +69,12 @@ export class MemoryMintQuoteRepository implements MintQuoteRepository {
           state: deriveBolt11MintQuoteState(quote.amountPaid, quote.amountIssued),
         }
       : quote;
-    // A caller may pass an object with additional runtime properties. Ignore storage-only fields.
-    const { usedByOperationId: _owner, ...observation } = canonicalQuote as MintQuote & {
-      usedByOperationId?: unknown;
-    };
     this.quotes.set(key, {
-      ...observation,
+      ...canonicalQuote,
       mintUrl: normalizedMintUrl,
       quote: quote.quoteId,
       createdAt: existing?.createdAt ?? quote.createdAt,
-      updatedAt: quote.updatedAt || now,
+      updatedAt: now,
     });
   }
 
