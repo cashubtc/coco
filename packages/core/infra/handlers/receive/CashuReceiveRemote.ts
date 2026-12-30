@@ -1,7 +1,7 @@
 import {
   Amount,
   Mint,
-  sumProofs,
+  isBlsKeyset,
   type Keys,
   type OutputDataLike,
   type SerializedBlindedSignature,
@@ -15,6 +15,7 @@ import type {
   ReceiveRemote,
   ReceiveRemoteSession,
 } from '@core/operations/receive/ReceiveRemote.ts';
+import { receiveSwapPreview, swapInput } from '@core/operations/receive/ReceiveSwap.ts';
 import { deserializeOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
@@ -56,21 +57,13 @@ export class CashuReceiveRemote implements ReceiveRemote {
         if (request.mintUrl !== mintUrl || normalizeUnit(request.unit) !== normalizeUnit(unit)) {
           throw new ProofValidationError('Receive request has a different mint or unit');
         }
-        const outputs = deserializeOutputData(request.outputData).keep;
-        const keysetId = outputs[0]?.blindedMessage.id;
-        if (!keysetId || outputs.some((output) => output.blindedMessage.id !== keysetId)) {
-          throw new ProofValidationError('Receive outputs must use a single non-empty keyset');
-        }
-        const amount = Amount.sum(outputs.map((output) => output.blindedMessage.amount));
-        // Complete an already prepared swap. This preserves cashu-ts's established wire sorting
-        // and witness normalization for legacy requests without redoing selection or allocation.
-        const result = await wallet.completeSwap({
-          inputs: request.inputProofs,
-          keepOutputs: outputs,
-          sendTotal: Amount.zero(),
-          amount,
-          fees: sumProofs(request.inputProofs).subtract(amount),
-        });
+        // completeSwap can sign missing witnesses. Supply only committed wire fields so
+        // neither an initial submission nor a replay can manufacture new authorization.
+        const preview = receiveSwapPreview(request);
+        preview.inputs = request.inputProofs.map(swapInput);
+        if (preview.inputs.some(({ id, witness }) => isBlsKeyset(id) && !witness))
+          throw new ProofValidationError('Missing persisted Receive witness');
+        const result = await wallet.completeSwap(preview);
         return result.keep;
       },
       checkProofStates: (proofs) => checkProofStates(wallet, proofs, 'Receive'),

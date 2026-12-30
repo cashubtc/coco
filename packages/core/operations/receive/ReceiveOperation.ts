@@ -1,12 +1,16 @@
 /**
  * Durable lifecycle: prepared → executing → finalized (or rolled_back after proven non-effect).
- * Preparation atomically commits signed inputs, outputs, and counter allocation.
+ * Preparation commits inputs and Output Allocation. Execution adds v3 witnesses before submission.
  * `init` is an in-memory draft; persisted legacy init rows remain readable for upgrade recovery.
  */
 export type ReceiveOperationState = 'init' | 'prepared' | 'executing' | 'finalized' | 'rolled_back';
 
-import type { Amount, Proof } from '@cashu/cashu-ts';
-import { getSecretsFromSerializedOutputData, type SerializedOutputData } from '../../utils';
+import { isBlsKeyset, type Amount, type Proof } from '@cashu/cashu-ts';
+import {
+  getSecretsFromSerializedOutputData,
+  type SerializedOutput,
+  type SerializedOutputData,
+} from '../../utils';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 
 export type ReceiveOperationSource =
@@ -68,7 +72,7 @@ interface PreparedData {
   /** Fees charged for the receive operation */
   fee: Amount;
 
-  /** Serialized OutputData for deterministic receive outputs */
+  /** Serialized OutputData. Public snapshots omit v3 spending keys and blank v3 blinders. */
   outputData: SerializedOutputData;
 }
 
@@ -211,4 +215,23 @@ export function createReceiveOperation(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+/** Keep spending keys private. Execution always reloads the durable request by ID. */
+export function receiveStatus<T extends ReceiveOperation>(operation: T): T {
+  const snapshot = {
+    ...operation,
+    inputProofs: operation.inputProofs.map(({ spend_info, ...proof }) => proof),
+  };
+  if (snapshot.state !== 'init') {
+    snapshot.outputData = {
+      keep: snapshot.outputData.keep.map(publicOutput),
+      send: snapshot.outputData.send.map(publicOutput),
+    };
+  }
+  return snapshot;
+}
+
+function publicOutput({ spendInfo, ...output }: SerializedOutput): SerializedOutput {
+  return isBlsKeyset(output.blindedMessage.id) ? { ...output, blindingFactor: '' } : output;
 }

@@ -1,4 +1,4 @@
-import { Amount, sumProofs } from '@cashu/cashu-ts';
+import { Amount, isBlsKeyset, sumProofs } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import {
   OutputKeysetInactiveError,
@@ -26,10 +26,16 @@ import type {
   FailReceiveInput,
   ApplyReceiveResult,
 } from './ReceiveTransitionTypes.ts';
+import {
+  assertSameReceiveRequest,
+  authorizedInputs,
+  swapInput,
+  type ReceiveAuthorization,
+} from './ReceiveSwap.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 
-/** Persist the exact signed request and its output allocation in the caller’s scope. */
+/** Commit the output allocation with legacy witnesses and any v3 spending authority. */
 export const prepareReceive = defineTransition(
   async (tx, input: PrepareReceiveInput): Promise<PrepareReceiveResult> => {
     const stored = await tx.receiveOperations.getById(input.operation.id);
@@ -59,6 +65,13 @@ export const prepareReceive = defineTransition(
       sendAmount: Amount.zero(),
     });
     if (!allocation.counter) throw new ProofValidationError('Receive outputs were not allocated');
+    // cashu-ts signs and sends in stable ascending denomination order. Persist that order
+    // for transaction-bound witnesses, keeping each output with its unblinding material.
+    if (operation.inputProofs.some(({ id }) => isBlsKeyset(id))) {
+      allocation.outputData.keep.sort((left, right) =>
+        Amount.from(left.blindedMessage.amount).compareTo(right.blindedMessage.amount),
+      );
+    }
     const prepared: PreparedReceiveOperation = {
       ...operation,
       state: 'prepared',
@@ -76,7 +89,10 @@ export const prepareReceive = defineTransition(
 
 /** Authorize the first remote submission from the persisted prepared request. */
 export const beginReceiveExecution = defineTransition(
-  async (tx, input: ReceiveOperationInput): Promise<ExecutingReceiveOperation> => {
+  async (
+    tx,
+    input: ReceiveOperationInput & { authorization?: ReceiveAuthorization },
+  ): Promise<ExecutingReceiveOperation> => {
     const current = await requireReceive(tx, input.operationId);
     if (current.state !== 'prepared')
       throw new ReceiveOperationConflictError(
@@ -101,6 +117,7 @@ export const beginReceiveExecution = defineTransition(
     const executing: ExecutingReceiveOperation = {
       ...current,
       state: 'executing',
+      inputProofs: authorizedInputs(current, input.authorization),
       revision: (current.revision ?? 0) + 1,
       updatedAt: input.updatedAt,
     };
@@ -133,6 +150,7 @@ export const applyReceiveResult = defineTransition(
     const current = await requireReceive(tx, input.operationId);
     if (current.state !== 'executing' && current.state !== 'finalized')
       throw new ReceiveOperationConflictError(current.id);
+    if (input.expected) assertSameReceiveRequest(current, input.expected);
     const plan = assertRequest(current);
     const candidates = new Map(input.proofs.map((proof) => [proof.secret, proof]));
     if (candidates.size !== input.proofs.length)
@@ -172,6 +190,8 @@ export const applyReceiveResult = defineTransition(
     });
     const finalized: FinalizedReceiveOperation = {
       ...current,
+      // History projects the stored inputs directly, including after interrupted issuance.
+      inputProofs: current.inputProofs.map(swapInput),
       state: 'finalized',
       revision: (current.revision ?? 0) + 1,
       updatedAt: input.updatedAt,
@@ -188,12 +208,14 @@ export const failReceiveExecution = defineTransition(
     if (current.state !== 'executing' || (current.revision ?? 0) !== input.expectedRevision) {
       throw new ReceiveOperationConflictError(current.id);
     }
+    if (input.expected) assertSameReceiveRequest(current, input.expected);
     const plan = assertRequest(current);
     if ((await tx.proofs.getProofsBySecrets(current.mintUrl, [...plan.keys()])).length > 0) {
       throw new ReceiveOperationConflictError(current.id, 'Receive has locally persisted outputs');
     }
     const failed: RolledBackReceiveOperation = {
       ...current,
+      inputProofs: current.inputProofs.map(swapInput),
       state: 'rolled_back',
       revision: input.expectedRevision + 1,
       updatedAt: input.updatedAt,
@@ -222,6 +244,7 @@ export const cancelReceive = defineTransition(
       );
     const cancelled: RolledBackReceiveOperation = {
       ...current,
+      inputProofs: current.inputProofs.map(swapInput),
       state: 'rolled_back',
       revision: (current.revision ?? 0) + 1,
       updatedAt: input.updatedAt,

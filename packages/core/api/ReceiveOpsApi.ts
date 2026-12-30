@@ -50,7 +50,7 @@ export class ReceiveOpsApi {
    * For paths requiring one signature, Coco tries the original keys first, then any
    * refund keys after locktime expiry. After expiry a proof with no refund condition
    * can be received without a signature. The mint determines when locktime expires.
-   * Preparation persists witnesses for replay during execution and recovery.
+   * Preparation persists legacy P2PK witnesses for replay during execution and recovery.
    */
   async prepare(input: PrepareReceiveInput): Promise<PreparedReceiveOperation> {
     const initOp = await this.receiveOperationService.init(input.token);

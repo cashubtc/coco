@@ -1,7 +1,5 @@
 import {
   getTokenMetadata,
-  verifyReceivedProofs,
-  normalizeProofAmounts,
   sumProofs,
   type Proof,
   type ProofState,
@@ -21,7 +19,6 @@ import {
 } from '@core/models/Error.ts';
 import {
   assertSubmittableOutputKeysets,
-  createKeyChain,
   selectActiveOutputKeyset,
 } from '@core/proofs/KeysetSelection.ts';
 import { prepareProofsForReceiving } from '@core/proofs/ProofPreparation.ts';
@@ -39,6 +36,7 @@ import { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import {
   createReceiveOperation,
+  receiveStatus,
   type ReceiveOperation,
   type ReceiveOperationSource,
   type InitReceiveOperation,
@@ -49,7 +47,6 @@ import {
 } from './ReceiveOperation.ts';
 import type { ReceiveOperationQueries } from './ReceiveOperationQueries.ts';
 import type { ReceiveRemote, ReceiveRemoteSession } from './ReceiveRemote.ts';
-
 import {
   prepareReceive,
   beginReceiveExecution,
@@ -59,6 +56,7 @@ import {
   cancelReceive,
   cleanupReceiveInit,
 } from './ReceiveTransitions.ts';
+import { signReceiveSwap } from './ReceiveSwap.ts';
 import type { ApplyReceiveResult } from './ReceiveTransitionTypes.ts';
 
 // Request-validation failures prove non-effect only on the first submission, before any recovery
@@ -92,7 +90,7 @@ export class ReceiveOperationService {
     this.mintLock = deps.mintScopedLock ?? new MintScopedLock();
   }
 
-  /** Decode and sign an in-memory draft. Preparation is the first durable Receive state. */
+  /** Validate inputs and sign legacy P2PK proofs in an in-memory draft. Preparation is the first durable Receive state. */
   async init(
     token: Token | string,
     source?: ReceiveOperationSource,
@@ -117,28 +115,14 @@ export class ReceiveOperationService {
     let decoded: Token;
     try {
       decoded = decodeTokenWithKeysets(token, metadata.keysets);
-      const keyChain = createKeyChain(mintUrl, decoded.unit!, metadata.keysets);
-      const { invalid } = await verifyReceivedProofs(decoded.proofs, (id) => {
-        const keys = keyChain.getKeyset(id).toMintKeys();
-        if (!keys) throw new ProofValidationError('Receive input keyset has no keys');
-        return keys;
-      });
-      if (invalid.length > 0) throw invalid[0]!.error;
     } catch (error) {
       throw new ProofValidationError(error instanceof Error ? error.message : 'Invalid token');
     }
-    const signed = await prepareProofsForReceiving(
-      normalizeProofAmounts(decoded.proofs),
+    const proofs = await prepareProofsForReceiving(
+      { ...decoded, mint: mintUrl },
+      metadata.keysets,
       this.deps.signer.forPreparation(),
     );
-    // DLEQ blinding data and local proof metadata must not be sent back to the mint.
-    const proofs = signed.map(({ id, amount, secret, C, witness }) => ({
-      id,
-      amount,
-      secret,
-      C,
-      witness,
-    }));
     if (!proofs.length || sumProofs(proofs).isZero())
       throw new ProofValidationError('Token contains no value');
     return createReceiveOperation(
@@ -181,10 +165,10 @@ export class ReceiveOperationService {
         this.deps.eventBus.emit('receive-op:prepared', {
           mintUrl: prepared.operation.mintUrl,
           operationId: prepared.operation.id,
-          operation: prepared.operation,
+          operation: receiveStatus(prepared.operation),
         }),
       );
-      return prepared.operation;
+      return receiveStatus(prepared.operation);
     });
   }
 
@@ -204,7 +188,7 @@ export class ReceiveOperationService {
     const id = typeof operationOrId === 'string' ? operationOrId : operationOrId.id;
     return this.locked(id, async (publications) => {
       const current = await this.require(id);
-      if (current.state === 'finalized') return current;
+      if (current.state === 'finalized') return receiveStatus(current);
       if (current.state !== 'prepared')
         throw new ReceiveOperationConflictError(
           id,
@@ -223,6 +207,7 @@ export class ReceiveOperationService {
       );
       const remote = this.deps.remote.open(metadata, current.unit);
       const executingInput = {
+        authorization: await signReceiveSwap(current),
         operationId: id,
         updatedAt: Date.now(),
       };
@@ -237,6 +222,7 @@ export class ReceiveOperationService {
           try {
             const failedInput = {
               operationId: id,
+              expected: executing,
               expectedRevision: executing.revision ?? 0,
               updatedAt: Date.now(),
               error: error.message,
@@ -253,7 +239,7 @@ export class ReceiveOperationService {
         // A competing recovery or a lost response may already have committed this exact request.
         await this.tryRecover(id, publications);
         const recovered = await this.require(id);
-        if (recovered.state === 'finalized') return recovered;
+        if (recovered.state === 'finalized') return receiveStatus(recovered);
         throw error;
       }
       return this.apply(executing, received, publications);
@@ -340,6 +326,7 @@ export class ReceiveOperationService {
       );
       const resultInput = {
         operationId,
+        expected: claimed,
         proofs,
         updatedAt: Date.now(),
       };
@@ -353,6 +340,7 @@ export class ReceiveOperationService {
         // was not issued. Any local output or a newer claimant blocks the terminal transition.
         const failedInput = {
           operationId,
+          expected: claimed,
           expectedRevision: claimed.revision ?? 0,
           updatedAt: Date.now(),
           error: 'Recovered: input proofs spent without recoverable outputs',
@@ -365,7 +353,7 @@ export class ReceiveOperationService {
     } catch (error) {
       this.deps.logger?.warn('Receive recovery deferred; preserving the persisted request', {
         operationId,
-        error,
+        error: error instanceof Error ? error.name : undefined,
       });
     }
   }
@@ -393,6 +381,7 @@ export class ReceiveOperationService {
   ) {
     const resultInput = {
       operationId: operation.id,
+      expected: operation,
       updatedAt: Date.now(),
       proofs: mapProofToCoreProof(operation.mintUrl, 'ready', proofs, {
         unit: operation.unit,
@@ -404,7 +393,7 @@ export class ReceiveOperationService {
     );
     if (!result) throw new ProofValidationError('Receive result is incomplete');
     this.publishApplied(publications, result);
-    return result.operation;
+    return receiveStatus(result.operation);
   }
 
   private async openRemote(operation: ReceiveOperation) {
@@ -455,16 +444,17 @@ export class ReceiveOperationService {
     });
   }
 
-  getOperation(operationId: string) {
-    return this.deps.operations.getById(operationId);
+  async getOperation(operationId: string) {
+    const operation = await this.deps.operations.getById(operationId);
+    return operation && receiveStatus(operation);
   }
-  getPendingOperations() {
-    return this.deps.operations.getPending();
+  async getPendingOperations() {
+    return (await this.deps.operations.getPending()).map(receiveStatus);
   }
   async getPreparedOperations(): Promise<PreparedReceiveOperation[]> {
-    return (await this.deps.operations.getByState('prepared')).filter(
-      (operation): operation is PreparedReceiveOperation => operation.state === 'prepared',
-    );
+    return (await this.deps.operations.getByState('prepared'))
+      .filter((operation): operation is PreparedReceiveOperation => operation.state === 'prepared')
+      .map(receiveStatus);
   }
   isOperationLocked(operationId: string) {
     return this.operationLocks.isLocked(operationId);
@@ -506,7 +496,7 @@ export class ReceiveOperationService {
         this.deps.eventBus.emit('proofs:saved', {
           mintUrl: result.operation.mintUrl,
           keysetId,
-          proofs,
+          proofs: proofs.map(({ spend_info, ...proof }) => proof),
         }),
       );
     if (result.spentSecrets.length)
@@ -521,7 +511,7 @@ export class ReceiveOperationService {
       this.deps.eventBus.emit('receive-op:finalized', {
         mintUrl: result.operation.mintUrl,
         operationId: result.operation.id,
-        operation: result.operation,
+        operation: receiveStatus(result.operation),
       }),
     );
   }
@@ -531,7 +521,7 @@ export class ReceiveOperationService {
       this.deps.eventBus.emit('receive-op:rolled-back', {
         mintUrl: operation.mintUrl,
         operationId: operation.id,
-        operation,
+        operation: receiveStatus(operation),
       }),
     );
   }

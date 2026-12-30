@@ -55,6 +55,12 @@ describe('Receive recovery', () => {
     );
     await env.buildService().recoverExecutingOperation(env.executing);
     expect((await env.service.getOperation(env.executing.id))?.state).toBe('finalized');
+    const history = await env.repositories.historyRepository.getHistoryEntryById(
+      `receive:${env.executing.id}`,
+    );
+    if (history?.type !== 'receive') throw new Error('Missing Receive history');
+    expect(history.token?.proofs[1]?.secret).toBe(env.executing.inputProofs[1]!.secret);
+    expect(history.token?.proofs[1]?.spend_info).toBeUndefined();
     expect(
       await env.repositories.proofRepository.getProofBySecret(receiveMint, env.bearer.secret),
     ).toMatchObject({ id: v3Id, state: 'ready', spend_info: env.bearer.spend_info });
@@ -76,7 +82,9 @@ describe('Receive recovery', () => {
         return states;
       });
       await env.buildService().recoverExecutingOperation(env.executing);
-      expect(await env.service.getOperation(env.executing.id)).toMatchObject({
+      expect(
+        await env.repositories.receiveOperationRepository.getById(env.executing.id),
+      ).toMatchObject({
         state: 'executing',
         inputProofs: env.executing.inputProofs,
         outputData: env.executing.outputData,
