@@ -64,6 +64,11 @@ const rowToOperation = (row: MintOperationRow): MintOperation => {
     request: row.request ?? '',
     expiry: row.expiry ?? null,
     pubkey: row.pubkey ?? undefined,
+    ...(row.state !== 'pending' &&
+    row.startingAmountIssued !== null &&
+    row.startingAmountIssued !== undefined
+      ? { startingAmountIssued: deserializeAmount(row.startingAmountIssued) }
+      : {}),
     outputData: row.outputDataJson ? JSON.parse(row.outputDataJson) : { keep: [], send: [] },
   } as MintOperation;
 };
@@ -104,6 +109,10 @@ const operationToRow = (operation: MintOperation): MintOperationRow => {
     method: operation.method,
     methodDataJson,
     amount: serializeAmount(operation.amount),
+    startingAmountIssued:
+      operation.state !== 'pending' && operation.startingAmountIssued !== undefined
+        ? serializeAmount(operation.startingAmountIssued)
+        : null,
     unit: operation.unit,
     request: operation.request,
     expiry: operation.expiry,

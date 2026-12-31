@@ -278,6 +278,7 @@ export function v2MintWallet() {
       }
       if (!operation || operation.state === 'init') throw new Error('Lost original mint plan');
       expect(operation.state).toEqual(row.state);
+      expect('startingAmountIssued' in operation).toEqual(false);
       expect(operation.outputData).toEqual(JSON.parse(row.outputDataJson));
     }
     await checkMaterial(repo, expect);

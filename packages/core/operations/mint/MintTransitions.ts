@@ -18,6 +18,7 @@ import { hasSameMintQuoteOwnership } from '@core/quotes/MintQuoteOwnership.ts';
 import {
   assertUniformMintOutputKeysets,
   getOutputKeysetIds,
+  hasV3MintOutputs,
   mintOutputPolicy,
 } from '@core/proofs/KeysetSelection.ts';
 import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils.ts';
@@ -152,8 +153,7 @@ export const beginMintExecution = defineTransition<
   const authorization = await tx.perform(authorizeMintExecution, input);
   if (!authorization.inactiveKeysetIds) return authorization;
   return tx.perform(failMint, {
-    operationId: operation.id,
-    expectedState: 'pending',
+    operation,
     failure: {
       reason: `Output keyset ${authorization.inactiveKeysetIds.join(', ')} is inactive`,
       code: 'output_keyset_inactive',
@@ -201,12 +201,20 @@ export const authorizeMintExecution = defineTransition<
   }
   const executing: ExecutingMintOperation = {
     ...operation,
+    ...(quote.reusable && hasV3MintOutputs(operation.outputData)
+      ? { startingAmountIssued: quote.amountIssued }
+      : {}),
     state: 'executing',
     updatedAt: input.now,
     error: undefined,
   };
   await tx.mintOperations.update(executing);
-  return { operation: executing, changed: true, restoreOnly: status === 'complete' };
+  return {
+    operation: executing,
+    changed: true,
+    restoreOnly: status === 'complete',
+    submissionQuote: quote.reusable ? quote : undefined,
+  };
 });
 
 async function getMintClaimability(
@@ -286,10 +294,12 @@ export const applyMintResult = defineTransition<ApplyMintResultInput, ApplyMintR
 
 /** Call only with positive non-issuance evidence; transport/validation failures remain recoverable. */
 export const failMint = defineTransition<FailMintInput, FailMintResult>(async (tx, input) => {
-  const current = await requireOperation(tx, input.operationId);
+  const current = await requireOperation(tx, input.operation.id);
   if (isTerminalOperation(current)) return { operation: current, changed: false };
-  if (current.state !== input.expectedState)
+  if (current.state !== input.operation.state)
     throw new Error(`Cannot fail operation ${current.id} in state ${current.state}`);
+  if (!sameRequest(current, input.operation))
+    throw new Error('Mint failure does not match persisted request');
   const operation: FailedMintOperation = {
     ...current,
     state: 'failed',
@@ -325,6 +335,10 @@ async function requireOperation(tx: CoreTransaction, id: string): Promise<MintOp
   return operation;
 }
 
+function signingPosition(operation: PendingOrLaterOperation) {
+  return operation.state === 'pending' ? undefined : operation.startingAmountIssued?.toBigInt();
+}
+
 function sameRequest(a: PendingOrLaterOperation, b: PendingMintOperation | ExecutingMintOperation) {
   return (
     a.mintUrl === b.mintUrl &&
@@ -332,6 +346,7 @@ function sameRequest(a: PendingOrLaterOperation, b: PendingMintOperation | Execu
     a.quoteId === b.quoteId &&
     a.unit === b.unit &&
     a.amount.equals(b.amount) &&
+    signingPosition(a) === signingPosition(b) &&
     a.pubkey === b.pubkey &&
     a.request === b.request &&
     JSON.stringify(a.outputData) === JSON.stringify(b.outputData)

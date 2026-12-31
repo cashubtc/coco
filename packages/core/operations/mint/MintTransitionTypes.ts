@@ -1,4 +1,5 @@
 import type { Amount, MintKeys, Proof } from '@cashu/cashu-ts';
+import type { MintQuote } from '@core/models/MintQuote.ts';
 import type { Counter } from '@core/models/Counter.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { MintMethod } from '@core/operations/mint/MintMethodHandler.ts';
@@ -37,8 +38,7 @@ export interface ApplyMintResultInput {
 }
 
 export interface FailMintInput {
-  operationId: string;
-  expectedState: 'pending' | 'executing';
+  operation: PendingMintOperation | ExecutingMintOperation;
   failure: MintOperationFailure;
   now: number;
 }
@@ -49,6 +49,8 @@ export interface PrepareMintResult {
   changed: boolean;
 }
 export interface BeginMintExecutionResult {
+  /** The canonical quote read in the transaction that authorized the draw. */
+  submissionQuote?: MintQuote<'bolt12' | 'onchain'>;
   operation: MintOperation;
   changed: boolean;
   /** Only a standalone operation may release the quote on confirmed retirement. */

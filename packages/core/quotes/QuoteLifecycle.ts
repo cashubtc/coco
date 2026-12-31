@@ -283,7 +283,19 @@ export class QuoteLifecycle {
     }
 
     await this.mintService.assertMethodUnitSupported(mintUrl, 4, method, parsed ?? unit, defer);
-    const { wallet } = await this.walletService.getWalletWithActiveKeysetId(mintUrl, unit, defer);
+    // An explicitly unlocked quote must be usable on a legacy keyset before payment.
+    // Leave contradictory lock options to the method handler's validation.
+    const unlocked =
+      method === 'bolt11' &&
+      'locked' in createQuoteData &&
+      createQuoteData.locked === false &&
+      createQuoteData.ownedPubkey === undefined;
+    const { wallet, keysetId } = await this.walletService.getWalletWithActiveKeysetId(
+      mintUrl,
+      unit,
+      defer,
+      { allowV3: !unlocked },
+    );
 
     const handler = this.mintHandlerProvider.get(method);
     const received = this.mintQuoteFreshness.beginPoll();
@@ -293,6 +305,7 @@ export class QuoteLifecycle {
       createQuoteData,
       deferPublication: defer,
       wallet,
+      activeKeysetId: keysetId,
     } as any);
 
     let persistedQuote: MintQuote;

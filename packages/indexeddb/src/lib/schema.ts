@@ -1322,6 +1322,9 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
 
+  // Optional unindexed startingAmountIssued. Older draws have no known position.
+  db.version(38).stores({});
+
   // Keep the archive version stable for wallets opened by preview builds.
   db.version(39)
     .stores({ coco_cashu_mint_restore: '&id' })

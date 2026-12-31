@@ -68,6 +68,7 @@ const EXPECTED_MIGRATION_IDS = [
   '045_batch_mint_operations',
   '046_keyset_final_expiry',
   '047_proof_spend_info',
+  '048_mint_operation_starting_amount_issued',
   '049_archive_mint_outputs',
 ] as const;
 
@@ -1477,7 +1478,7 @@ itWithDatabase(
     WHEN OLD.id = 'sibling-b' BEGIN SELECT RAISE(ABORT, 'interrupted archive'); END;`);
     const repo = new SqlStorageRepositories({ database: db });
     await expect(repo.init()).rejects.toThrow('interrupted archive');
-    expect((await getMigrationIds(db)).at(-1)).toBe('047_proof_spend_info');
+    expect((await getMigrationIds(db)).at(-1)).toBe('048_mint_operation_starting_amount_issued');
     expect(await getColumnNames(db, 'coco_cashu_mint_restore')).toEqual([]);
     for (const id of ['sibling-a', 'sibling-b'])
       expect((await repo.mintOperationRepository.getById(id))?.state).toBe('pending');
@@ -1489,7 +1490,7 @@ itWithDatabase(
 );
 
 itWithDatabase('upgrades SQL 047 by archiving whole conflicting batches', async (db) => {
-  await ensureSchemaUpTo(db, '049_archive_mint_outputs');
+  await ensureSchemaUpTo(db, '048_mint_operation_starting_amount_issued');
   const wallet = overlappingMintRequests();
   await insertMintRows(db, wallet.tables);
   const repo = new SqlStorageRepositories({ database: db });
@@ -1548,7 +1549,7 @@ describe('Batch Mint migration', () => {
         ],
       );
 
-      await ensureSchemaUpTo(db);
+      await ensureSchemaUpTo(db, '046_keyset_final_expiry');
 
       expect(await getColumnNames(db, 'coco_cashu_mint_operations')).toEqual(mintOperationColumns);
       expect(await getIndexNames(db, 'coco_cashu_mint_operations')).toEqual(mintOperationIndexes);

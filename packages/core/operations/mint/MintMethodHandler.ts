@@ -137,6 +137,8 @@ export interface CreateMintQuoteContext<M extends MintMethod = MintMethod> exten
   createQuoteData: MintMethodCreateQuoteData<M>;
   deferPublication?: DeferPublication;
   wallet: Wallet;
+  /** Eligible output keyset selected for this quote and unit. */
+  activeKeysetId: string;
 }
 
 export interface FetchRemoteMintQuoteContext<
@@ -159,7 +161,7 @@ export interface RecoverExecutingContext<
 > extends ExecuteContext<M> {
   restoreOutputs(): Promise<Proof[]>;
   /** The coordinator persists observations before recovery advances the operation. */
-  recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<void>;
+  recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<MintQuote | void>;
   /** Local issuance across standalone and batch operations. */
   localClaimabilityFacts: { finalizedAmount: Amount };
 }

@@ -186,7 +186,8 @@ _Avoid_: Unclaimed Send token, pending quote
 
 **Exact Operation Request**:
 Immutable mint request material owned by a durable operation and reused for both initial submission
-and Operation Recovery. Quote signatures are not part of it; they are created at each submission.
+and Operation Recovery. For an individual reusable v3 draw this includes the starting issued
+amount, the draw amount and the ordered outputs. The Wallet creates the signature at each submission.
 _Avoid_: Retry request, regenerated request, execution attempt
 
 **Ambiguous Operation Outcome**:

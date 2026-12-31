@@ -17,6 +17,8 @@ import type {
   RecoverExecutingContext,
   RecoverExecutingResult,
 } from '@core/operations/mint';
+import { isV3DrawSignatureRejection } from '@core/operations/mint/MintOperation.ts';
+import { hasV3MintOutputs } from '@core/proofs/KeysetSelection.ts';
 import type { KeyRingService } from '@core/services/KeyRingService.ts';
 import { deserializeOutputData } from '@core/utils.ts';
 import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
@@ -46,6 +48,15 @@ function submitDraw(
   secretKey: Uint8Array,
   keep: OutputData[],
 ) {
+  // cashu-ts signs amount_issued from the supplied snapshot. Never retarget an
+  // authorized draw, even when a later deposit would cover the same outputs.
+  if (
+    hasV3MintOutputs(operation.outputData) &&
+    !operation.startingAmountIssued?.equals(checked.snapshot.amount_issued)
+  )
+    throw new MintQuoteValidationError(
+      'Mint quote does not match the authorized issuance position',
+    );
   const key = bytesToHex(secretKey);
   const options = { keysetId: keep[0]!.blindedMessage.id };
   const outputs = { type: 'custom' as const, data: keep };
@@ -97,6 +108,8 @@ export async function executeReusableMint(
   try {
     return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey, keep) };
   } catch (error) {
+    // A v3 signature rejection takes precedence over legacy duplicate-message matching.
+    if (isV3DrawSignatureRejection(operation, error)) throw error;
     // On-chain initial errors go directly to the coordinator's recovery path.
     if (operation.method === 'bolt12' && isAlreadyIssuedError(error)) {
       return { status: 'ALREADY_ISSUED' };
@@ -164,7 +177,13 @@ export async function recoverReusableMint(
     return { status: 'UNRESOLVED', error: `Missing NUT-20 mint quote key for pubkey ${pubkey}` };
   }
 
-  await ctx.recordQuoteSnapshot(checked.snapshot);
+  const canonical = await ctx.recordQuoteSnapshot(checked.snapshot);
+  // A stale poll may match the original position after the canonical quote has advanced.
+  if (
+    hasV3MintOutputs(operation.outputData) &&
+    (!canonical || !operation.startingAmountIssued?.equals(canonical.amountIssued))
+  )
+    return { status: 'UNRESOLVED', error: 'Cannot confirm the original issuance position' };
   const assessment = assessMintQuoteClaimability(quoteObservation(operation.mintUrl, checked), {
     ...ctx.localClaimabilityFacts,
     requestedAmount: operation.amount,
@@ -186,11 +205,12 @@ export async function recoverReusableMint(
   try {
     return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey, keep) };
   } catch (error) {
-    if (isAlreadyIssuedError(error)) {
+    // A replay rejection can follow a successful submission whose response was lost.
+    if (isAlreadyIssuedError(error) || isV3DrawSignatureRejection(operation, error)) {
       return (
         (await restore(ctx)) ?? {
           status: 'UNRESOLVED',
-          error: `Recovered: ${method} quote ${quoteId} was already issued but proofs were not recoverable`,
+          error: `Recovered: ${method} quote ${quoteId} may have issued but proofs were not recoverable`,
         }
       );
     }
