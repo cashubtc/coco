@@ -26,20 +26,16 @@ export function useOperation<
   create: (input: Input) => Promise<Prepared>,
 ) {
   const argumentId = getInitialOperationIdFromBinding(binding);
-  const [previous, setSelection] = useState(() => ({
-    store,
+  const selectionForBinding = () => ({
     argumentId,
     observer: store.observer(argumentId, getInitialOperationFromBinding(binding)),
-  }));
+  });
+  const [previous, setSelection] = useState(selectionForBinding);
 
-  // Retarget during render so a new ID or Manager never renders the previous token.
-  // A Manager change carries the selected ID, including one selected by prepare(), but no data.
+  // Retarget during render so a new ID never renders the previous token.
   let selection = previous;
-  const changedId = previous.argumentId !== argumentId;
-  if (changedId || previous.store !== store) {
-    const id = changedId ? argumentId : previous.observer.id;
-    const initial = previous.store === store ? getInitialOperationFromBinding(binding) : null;
-    selection = { store, argumentId, observer: store.observer(id, initial) };
+  if (previous.argumentId !== argumentId) {
+    selection = selectionForBinding();
     setSelection(selection);
   }
 
@@ -48,39 +44,29 @@ export function useOperation<
   // A child's layout effect can invoke a command before its parent's layout effects.
   // Publish only committed selections, before any such command can target the old ID.
   useInsertionEffect(() => {
-    if (active.current && active.current.store !== store && selection.observer.id !== null) {
-      // A peer may still be reading a snapshot taken before the other session wrote.
-      store.invalidateRead(selection.observer.id);
-    }
     active.current = selection;
-  }, [selection, store]);
-  useInsertionEffect(
-    () => () => {
+    return () => {
       active.current = null;
-    },
-    [],
-  );
+    };
+  }, [selection]);
 
   const { subscribe, getSnapshot, id } = selection.observer;
   const { operation, readError } = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   // Commands can be chained before React commits, including reset() followed by prepare().
-  const select = useCallback(
-    (observer: Selection['observer']) => {
-      if (active.current?.store !== store) return;
-      active.current = { ...active.current, observer };
-      setSelection(active.current);
-    },
-    [store],
-  );
+  const select = useCallback((observer: Selection['observer']) => {
+    if (!active.current) return;
+    active.current = { ...active.current, observer };
+    setSelection(active.current);
+  }, []);
   const reset = useCallback(() => select(store.observer(null)), [select, store]);
 
   const [pending, setPending] = useState<'prepare' | Action | null>(null);
   const locked = useRef(false);
   const run = useCallback(
     async <Result>(name: 'prepare' | Action, command: (origin: Selection) => Promise<Result>) => {
+      if (!active.current) throw new Error('Cannot start a command on an unmounted operation hook');
       if (locked.current) throw new Error('Operation already in progress');
-      if (active.current?.store !== store) throw new Error('The active Manager has changed');
       locked.current = true;
       setPending(name);
       try {
@@ -90,7 +76,7 @@ export function useOperation<
         if (active.current) setPending(null);
       }
     },
-    [store],
+    [],
   );
 
   const prepare = useCallback(
@@ -109,6 +95,7 @@ export function useOperation<
         const prepared = await create(input);
         const observer = store.observer(prepared.id, prepared);
         observer.afterCommand(prepared);
+        // Returning to the same ID still creates a new selection.
         if (active.current === origin) select(observer);
         return prepared;
       }),

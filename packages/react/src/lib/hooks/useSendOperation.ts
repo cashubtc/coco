@@ -39,7 +39,10 @@ const getSendStore = createOperationStore<SendOperation>({
   },
 });
 
-/** Follow a Send by object or ID. Changing the argument's ID selects a different Send. */
+/**
+ * Follow a Send by ID or by an operation from this Coco Session.
+ * Change the ID to select a different Send. After a provider remount, resume by ID.
+ */
 export function useSendOperation(
   binding?: OperationBinding<SendOperation> | null,
 ): UseSendOperationResult {

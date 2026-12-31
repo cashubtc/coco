@@ -45,15 +45,6 @@ function SendScreen({ id, mintUrl }: { id?: string; mintUrl: string }) {
     );
   }
 
-  async function confirm(memo: string) {
-    try {
-      const { token } = await send.execute({ memo });
-      showToken(manager.wallet.encodeToken(token));
-    } catch (error) {
-      reportActionError(error);
-    }
-  }
-
   function renderSend(op: NonNullable<typeof operation>) {
     switch (op.state) {
       case 'init':
@@ -65,7 +56,7 @@ function SendScreen({ id, mintUrl }: { id?: string; mintUrl: string }) {
           <Confirm
             fee={op.fee}
             busy={busy}
-            onConfirm={confirm}
+            onConfirm={(memo) => send.execute({ memo }).catch(reportActionError)}
             onCancel={() => send.cancel().catch(reportActionError)}
           />
         );
@@ -94,6 +85,11 @@ function SendScreen({ id, mintUrl }: { id?: string; mintUrl: string }) {
 ```
 
 ### Selection and commands
+
+The example displays the token from the pending Send inside the keyed screen.
+For immediate delivery, use `const { token } = await send.execute({ memo })`.
+If you deliver the token outside the screen, keep that delivery tied to the
+session that started the command. Its promise can settle after unmount.
 
 - Changing the argument's ID selects a different Send within the current
   session. A late `prepare()` returns its result to the caller. A reset or a

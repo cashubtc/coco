@@ -116,12 +116,7 @@ export function createOperationStore<T extends { id: string }>(kind: OperationKi
       return { id, subscribe, getSnapshot, afterCommand };
     }
 
-    function invalidateRead(id: string) {
-      const entry = entries.get(id);
-      if (entry) entry.read = undefined;
-    }
-
-    return { observer, invalidateRead };
+    return { observer };
   }
 
   return (manager: Manager) => {

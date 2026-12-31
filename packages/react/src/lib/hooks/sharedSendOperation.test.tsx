@@ -286,6 +286,20 @@ it.each(['resolve', 'reject'] as const)(
   },
 );
 
+it('rejects a command saved from an unmounted hook without executing it on either Manager', async () => {
+  const a = await wallet();
+  const b = await wallet(4);
+  const { result, remount } = renderSendById(a.manager, a.prepared.id);
+  await waitFor(() => expect(result.current.operation).toEqual(a.prepared));
+  const { execute } = result.current;
+  remount(b.manager);
+  await waitFor(() => expect(result.current.operation).toEqual(b.prepared));
+
+  await expect(execute()).rejects.toThrow(/unmounted/);
+  expect(await a.manager.ops.send.get(a.prepared.id)).toEqual(a.prepared);
+  expect(await b.manager.ops.send.get(b.prepared.id)).toEqual(b.prepared);
+});
+
 it('keeps a late execution result and failed reread on the originating Manager', async () => {
   const a = await wallet();
   const b = await wallet(4);
@@ -699,6 +713,35 @@ for (const action of ['prepare', 'execute'] as const) {
     );
   }
 }
+
+it('keeps the original ID when the user switches away and back during preparation', async () => {
+  const { manager, repo, prepared } = await fundedWallet();
+  const { operation: original } = await manager.ops.send.execute(prepared.id);
+  const other = await manager.ops.send.prepare(input);
+  await manager.ops.send.cancel(other.id);
+  const { result, rerender } = renderSendById(manager, original.id);
+  await waitFor(() => expect(result.current.operation).toEqual(original));
+
+  const gate = pauseTransaction(repo, 'before');
+  let task!: Promise<PreparedSendOperation>;
+  act(() => {
+    task = result.current.prepare(input);
+  });
+  await gate.started;
+  rerender(other.id);
+  await waitFor(() => expect(result.current.operation?.id).toBe(other.id));
+  rerender(original.id);
+  await waitFor(() => expect(result.current.operation).toEqual(original));
+  expect(result.current.pending).toBe('prepare');
+
+  const next = await act(async () => {
+    gate.release();
+    return task;
+  });
+  expect(next.id).not.toBe(original.id);
+  expect(result.current.operation).toEqual(original);
+  expect(result.current.pending).toBeNull();
+});
 
 it('targets the newly rendered Send when a child starts an action in its layout effect', async () => {
   const { wrapper, manager, prepared } = await fundedWallet();
