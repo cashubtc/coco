@@ -171,9 +171,20 @@ if (check.category === 'ready' || check.category === 'completed') {
 
 A Wallet can have **one active operation per quote**. BOLT12 and on-chain quotes can
 receive more payments while reserved. Each withdrawal needs a positive amount covered
-by the stored quote balance. A fixed BOLT12 offer amount constrains each payment.
+by the confirmed quote balance. A fixed BOLT12 offer amount constrains each payment.
 You can withdraw a different amount once the quote is funded. BOLT11 still allows
 preparation for the invoice amount before payment.
+
+Before reserving a new BOLT12 or on-chain draw, Coco checks the balance with the mint.
+It can reuse accounting verified **less than 30 seconds ago** in the same Coco Session.
+Creation and successful checks count, even when the balance is unchanged. After restart,
+settlement or archive recovery, the mint must confirm the balance again. This applies to
+manual preparation, automatic claiming and each member of a batch.
+
+If a payment has just arrived and Coco still shows the previous balance, call
+`coco.quotes.mint.refresh({ mintUrl, quoteId })` to check immediately. A required check
+that fails leaves the quote free and allocates no outputs. Manual preparation reports the
+error and automatic claiming defers that quote.
 
 With automatic claiming enabled, Coco resumes an eligible pending operation and checks
 for remaining value after standalone or batch settlement. A payment received while
@@ -204,8 +215,8 @@ if (reported.greaterThanOrEqual(Amount.from(12))) {
 ```
 
 Coco uses the canonical quote even when the object passed to `prepare` is older.
-After local issuance it checks an apparent remainder with the mint before allocating
-another plan. A stale, conflicting or unavailable check cannot authorize a new claim.
+Another wallet can spend value during the 30-second window. Standalone execution
+always checks the balance again before submitting a reusable draw.
 
 `MintAdmissionError` exposes a `reason` and `quoteId`. Neither rejection allocates outputs.
 
@@ -243,9 +254,11 @@ the archived data too.** If the mint signs later, targeted recovery has ended an
 [Wallet Restore](./bip39.md#restore) may be needed. Unavailable, partial or invalid
 responses leave the data for another startup.
 
-Coco never resubmits an archived request. It refreshes the affected quotes and can
-prepare fresh draws for the remaining balance. With automatic claiming off, use
-`ops.mint.prepare` to choose a new amount.
+Coco never resubmits an archived request. It refreshes the affected quotes before
+claiming the remaining balance. For example, if Restore recovers 8 of 20 paid sats
+and the quote check fails, Coco waits for verification before reserving the remaining
+12 sats. This also applies after restart, even if the archive entry is gone. With
+automatic claiming off, use `ops.mint.prepare` to choose a new amount.
 
 ### Resuming an operation
 
@@ -413,15 +426,17 @@ if (operation.state === 'executing') {
 - `recovery.run()` recovers every `executing` batch. Startup recovery also runs
   it together with mint recovery.
 
-`execute` rejects before persisting anything when the group has fewer than 2
+`execute` rejects before reserving any member or allocating outputs when the group has fewer than 2
 or duplicate members, mixes methods or units, targets an untrusted mint, uses a
 method the mint does not advertise for NUT-29 or advertises a malformed or
 single-quote `max_batch_size` for (`unsupported_method`), exceeds the mint's
 `max_batch_size` (capped at 100), or contains a member that is unclaimable,
 mismatches its BOLT11 amount, has a nonterminal standalone mint operation, is
 coordinated by an active Mint Swap, or lacks a Wallet-owned NUT-20 quote key.
-Admission failures throw `BatchMintAdmissionError` (with a `reason`),
+Admission failures can throw `BatchMintAdmissionError` (with a `reason`),
 `UnknownMintError`, `MintQuoteKeyError` or `MintSwapChildOperationError`.
+If Coco cannot verify a reusable member, it reports the transport or validation error.
+Successful checks can update individual quote balances even when the batch is rejected.
 The batch reserves all its quotes together. A standalone reservation rejects the
 group with `standalone_operation` and another batch's reservation with `unclaimable`.
 A partial draw holds the entire quote until settlement.

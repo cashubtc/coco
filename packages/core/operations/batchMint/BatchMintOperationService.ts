@@ -9,6 +9,7 @@ import {
   HttpResponseError,
   MintOperationError,
   MintQuoteKeyError,
+  MintQuoteValidationError,
   NetworkError,
   UnknownMintError,
 } from '../../models/Error.ts';
@@ -30,9 +31,9 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils.ts';
-import { MintScopedLock } from '../MintScopedLock.ts';
+import { MintScopedLock, mintSettlementLockKey } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
-import { checkMintQuoteRemainder, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
+import { checkMintQuoteForAdmission, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import type { MintMethod } from '../mint/MintMethodHandler.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { BatchMintOperation, ExecutingBatchMintOperation } from './BatchMintOperation.ts';
@@ -94,7 +95,7 @@ export interface BatchMintOperationServiceDependencies {
   transactionRunner: CoreTransactionRunner;
   batchMintQueries: Pick<BatchMintOperationRepository, 'getById' | 'listByQuote' | 'listInFlight'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
-  quoteLifecycle: Pick<QuoteLifecycle, 'refreshMintQuoteForClaim'>;
+  quoteLifecycle: Pick<QuoteLifecycle, 'mintQuoteFreshness'>;
   mintService: Pick<
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
@@ -107,6 +108,16 @@ export interface BatchMintOperationServiceDependencies {
   /** Shared with Mint so same-mint preparation, including the metadata refresh, stays serialized. */
   mintScopedLock?: MintScopedLock;
   operationIdLock?: OperationIdLock;
+}
+
+/** The processor can retry the other members separately, without retrying this failed poll. */
+export class DeferredMintQuoteClaim extends Error {
+  constructor(
+    readonly quoteId: string,
+    cause: unknown,
+  ) {
+    super(`Could not verify mint quote ${quoteId}`, { cause });
+  }
 }
 
 /**
@@ -127,12 +138,12 @@ export class BatchMintOperationService {
   }
 
   /**
-   * Admit, prepare and submit one exact NUT-29 request. Admission failures reject before anything
-   * is persisted. An ambiguous outcome returns the operation still `executing`.
+   * Admit, prepare and submit one exact NUT-29 request. Quote checks can update accounting, but
+   * failed admission leaves no reservation or allocation. An ambiguous outcome stays `executing`.
    */
   async execute(
     input: ExecuteBatchMintInput,
-    checked?: ReadonlyMap<string, MintQuoteCheck>,
+    automaticChecks?: ReadonlyMap<string, MintQuoteCheck>,
   ): Promise<BatchMintOperation> {
     const mintUrl = normalizeMintUrl(input.mintUrl);
     const { method, members } = input;
@@ -168,7 +179,7 @@ export class BatchMintOperationService {
     const operationId = generateSubId();
     const releaseOperation = await this.operationIdLock.acquire(operationId);
     try {
-      const admitted = await this.admit(operationId, mintUrl, input, checked);
+      const admitted = await this.admit(operationId, mintUrl, input, automaticChecks);
       // Listeners can start another claim as soon as they see this admission.
       if (admitted.counter) this.dependencies.eventBus.emit('counter:updated', admitted.counter);
       this.dependencies.eventBus.emit('batch-mint-op:executing', {
@@ -279,7 +290,7 @@ export class BatchMintOperationService {
     operationId: string,
     mintUrl: string,
     input: ExecuteBatchMintInput,
-    checked?: ReadonlyMap<string, MintQuoteCheck>,
+    automaticChecks?: ReadonlyMap<string, MintQuoteCheck>,
   ): Promise<AdmitBatchMintResult> {
     const { method } = input;
     // Read one snapshot before any quote poll or wait on a mint lock. Admission rechecks it.
@@ -300,23 +311,23 @@ export class BatchMintOperationService {
             quoteId,
           );
         const facts =
-          quote.reusable && quote.method === method && !checked?.has(quoteId)
+          quote.reusable && quote.method === method && !automaticChecks?.has(quoteId)
             ? await tx.mintQuoteClaims.getFacts(quote)
             : undefined;
         members.push({ quote, facts });
       }
       return members;
     });
-    const checks = new Map(checked);
+    const { mintQuoteFreshness } = this.dependencies.quoteLifecycle;
+    const checks = new Map(automaticChecks);
     for (const { quote, facts } of snapshot) {
       if (!facts) continue;
-      const check = await checkMintQuoteRemainder(this.dependencies.quoteLifecycle, quote, facts);
+      const check = await checkMintQuoteForAdmission(mintQuoteFreshness, quote, facts);
       if (check) checks.set(quote.quoteId, check);
     }
     const quotes = snapshot.map((member) => member.quote);
     const unit = quotes[0]!.unit;
-    // Serializes same-mint preparation, as Mint preparation does. Not required for correctness.
-    const release = await this.mintScopedLock.acquire(mintUrl);
+    let release = await this.mintScopedLock.acquire(mintUrl);
     try {
       const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(mintUrl);
       const activeKeys = selectActiveOutputKeyset(
@@ -326,6 +337,34 @@ export class BatchMintOperationService {
         mintOutputPolicy(quotes),
       );
       const seed = await this.dependencies.loadSeed();
+      // Renew only members that expired while checking the others or unlocking. Bound this to one pass.
+      const expired = () =>
+        [...checks.values()].filter(({ quote }) => !mintQuoteFreshness.isFresh(quote));
+      const stale = expired();
+      if (stale.length) {
+        release();
+        for (const check of stale) {
+          const { quoteId } = check.quote;
+          try {
+            checks.set(quoteId, {
+              ...check,
+              quote: await mintQuoteFreshness.ensureFresh(check.quote),
+            });
+          } catch (error) {
+            if (automaticChecks) throw new DeferredMintQuoteClaim(quoteId, error);
+            throw error;
+          }
+        }
+        release = await this.mintScopedLock.acquire(mintUrl);
+        const [stillExpired] = expired();
+        if (stillExpired) {
+          const error = new MintQuoteValidationError(
+            'Mint quote checks expired during preparation',
+          );
+          if (automaticChecks) throw new DeferredMintQuoteClaim(stillExpired.quote.quoteId, error);
+          throw error;
+        }
+      }
       const now = Date.now();
       return await this.dependencies.transactionRunner.run((tx) =>
         tx.perform(admitBatchMint, {
@@ -426,9 +465,13 @@ export class BatchMintOperationService {
     let result;
     try {
       const now = Date.now();
-      result = await this.dependencies.transactionRunner.run((tx) =>
-        tx.perform(applyBatchMintResult, { operation, proofs, now }),
-      );
+      result = await this.mintScopedLock.run(mintSettlementLockKey(operation), async () => {
+        const result = await this.dependencies.transactionRunner.run((tx) =>
+          tx.perform(applyBatchMintResult, { operation, proofs, now }),
+        );
+        if (result.changed) this.invalidateQuotes(operation);
+        return result;
+      });
     } catch (error) {
       return this.defer(operation, message(error));
     }
@@ -449,19 +492,29 @@ export class BatchMintOperationService {
     return result.operation;
   }
 
+  private invalidateQuotes({ mintUrl, method, members }: ExecutingBatchMintOperation): void {
+    if (method === 'bolt11') return;
+    for (const { quoteId } of members)
+      this.dependencies.quoteLifecycle.mintQuoteFreshness.invalidate({ mintUrl, quoteId });
+  }
+
   private async fail(
     operation: ExecutingBatchMintOperation,
     reason: string,
     code?: string,
   ): Promise<BatchMintOperation> {
     const now = Date.now();
-    const result = await this.dependencies.transactionRunner.run((tx) =>
-      tx.perform(failBatchMint, {
-        operationId: operation.id,
-        failure: { reason, ...(code ? { code } : {}), observedAt: now },
-        now,
-      }),
-    );
+    const result = await this.mintScopedLock.run(mintSettlementLockKey(operation), async () => {
+      const result = await this.dependencies.transactionRunner.run((tx) =>
+        tx.perform(failBatchMint, {
+          operationId: operation.id,
+          failure: { reason, ...(code ? { code } : {}), observedAt: now },
+          now,
+        }),
+      );
+      if (result.changed) this.invalidateQuotes(operation);
+      return result;
+    });
     if (result.changed && result.operation.state === 'failed')
       this.dependencies.eventBus.emit('batch-mint-op:failed', {
         mintUrl: operation.mintUrl,

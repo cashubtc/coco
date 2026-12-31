@@ -372,16 +372,17 @@ describe('MintOperationService', () => {
           state: 'UNPAID',
         }),
       ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromBolt11Response(quote.mintUrl, {
+      fetchRemoteQuote: mock(async ({ quote }) => {
+        if (quote.reusable) return quote;
+        return mintQuoteFromBolt11Response(quote.mintUrl, {
           quote: quote.quoteId,
           request: 'lnbc1paid',
           amount: quote.amount,
           unit: quote.unit,
           expiry: Math.floor(Date.now() / 1000) + 3600,
           state: 'PAID',
-        }),
-      ),
+        });
+      }),
       execute: mockExecute,
       recoverExecuting: mockRecoverExecuting,
       checkPending: mockCheckPending,

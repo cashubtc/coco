@@ -38,6 +38,25 @@ wallets have also claimed value. For example, 50 paid, 20 already issued elsewhe
 just finalized locally can look like 20 left. Confirm an apparent remainder with a fresh
 observation, then check both the accounting and the local total again at admission.
 
+Require verified accounting before choosing a new reusable draw, even when local
+finalized issuance is zero. Restored proofs can exist without corresponding operations.
+Reuse verification for less than 30 seconds of elapsed time in one Coco Session, keyed by
+normalized mint URL and quote ID. The stored quote must still match the verified identity
+and counters. The Wallet transaction checks those facts, local totals and ownership again
+before Output Allocation. Standalone execution still checks the mint independently.
+
+A valid creation response or an attributable HTTP check can verify the quote, including
+an unchanged reply. A WebSocket notification can renew verification when it advances
+accounting after such a check. On settlement or archive recovery, invalidate every
+affected quote before publishing events. Require a new HTTP observation initiated after
+invalidation because delayed notifications and earlier requests can describe the old
+balance. A successful post-Restore refresh counts. Keep verification time in memory and
+leave local and remote quote timestamps unchanged by verification alone.
+
+If required verification fails, defer automatic claiming or reject the manual request
+before allocating outputs. The window limits repeated polling. Another wallet can still
+issue value during it.
+
 The Mint Operation Processor resumes an eligible pending owner, waits for recovery or starts
 one claim. Committed standalone and batch settlement events trigger a check of each released
 quote, including after recovery. Coalesce concurrent notifications. Limit automatic replacement

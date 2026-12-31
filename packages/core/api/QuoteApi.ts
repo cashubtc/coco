@@ -104,6 +104,7 @@ export class MintQuoteApi {
     return this.quoteLifecycle.getPendingMintQuotes(input.method);
   }
 
+  /** Always contact the mint. A valid reply can verify reusable accounting even if nothing changed. */
   refresh(input: QuoteIdentity): Promise<MintQuote> {
     return this.quoteLifecycle.refreshMintQuoteById(input);
   }

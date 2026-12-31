@@ -153,7 +153,8 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect(checked('sibling-b')).toHaveLength(1);
   });
 
-  it('refreshes an archived quote with no local issuance history before preparing a replacement', async () => {
+  const availability = ['available', 'first check fails', 'offline across restart'];
+  it.each(availability)('claims 12 sats after restoring 8 of 20 (%s)', async (mode) => {
     onlyReusableQuote();
     database.run("DELETE FROM coco_cashu_mint_operations WHERE id='finalized'");
     database.run('DELETE FROM coco_cashu_proofs');
@@ -161,10 +162,34 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
       "UPDATE coco_cashu_canonical_mint_quotes SET amountIssued = '0' WHERE quoteId='reusable'",
     );
     wallet.sign('sibling-a');
+
+    if (mode === 'offline across restart') {
+      mint.quoteCheckBehavior = 'unavailable';
+      for (let session = 0; session < 2; session++) {
+        const h = await open();
+        expect(await archived(h)).toEqual([]);
+        expect(await h.coco.ops.mint.listByQuote(reusable)).toEqual([]);
+        expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+        const counter = await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId());
+        expect(counter?.counter).toBe(wallet.tables.coco_cashu_counters[0]!.counter);
+      }
+      mint.quoteCheckBehavior = 'ok';
+    }
+
+    let checks = 0;
+    mint.checkQuoteResponse = () => {
+      if (submissions().length) return;
+      checks++;
+      if (mode === 'first check fails' && checks === 1) return new Response(null, { status: 503 });
+    };
     const h = await open();
-    expect(mint.quotes.get('reusable')!.amountIssued).toBe(20);
+    // One successful verification before preparation, then the independent execution check.
+    expect(checks).toBe(mode === 'first check fails' ? 3 : 2);
+    expect(checked('sibling-a')).toHaveLength(1);
+    expect(await h.coco.ops.mint.listByQuote(reusable)).toMatchObject([
+      { amount: Amount.from(12), state: 'finalized' },
+    ]);
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
-    expect(await h.coco.ops.mint.listInFlight()).toHaveLength(0);
   });
 
   async function seedIssuedBatch() {

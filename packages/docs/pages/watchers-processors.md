@@ -44,6 +44,17 @@ operations at startup. It checks again on quote updates, preparation and settlem
 For each quote, it resumes an eligible pending request, waits for an executing request
 or claims available value on a free quote. Only free quotes can enter a new batch.
 
+Before choosing how much to claim from a free BOLT12 or on-chain quote, Coco requires
+accounting verified less than 30 seconds ago in this Coco Session. A valid creation
+response or HTTP check counts, including an unchanged reply for one member of a
+NUT-29 poll. A WebSocket update can renew verification when paid or issued value
+increases. Because notifications can arrive late, a new session or a quote released
+by settlement or archive recovery needs HTTP verification first.
+
+If a required check fails, the processor leaves that quote free and can still claim
+other verified quotes. A later quote update or startup can trigger another attempt.
+An unchanged reply alone creates no quote update event.
+
 After a standalone or batch operation finalizes or fails, the processor checks every
 released quote. For example, if 4 more sats arrive while a 10-sat draw is in flight,
 it can claim the remaining 4 as soon as the first draw finalizes. After a definitive
