@@ -9,5 +9,7 @@ keyset admission remains disabled.
 
 The `SendOperationRepository` methods are unchanged. Adapters storing Send plans as JSON
 need no migration or backfill. Custom adapters that select individual fields must round-trip
-the optional `authorization` in both `outputData` and `reclaimData.outputData` before using v3.
+the optional `witnesses` array in both `outputData` and `reclaimData.outputData` before using v3.
+Entries follow `inputProofSecrets` order, with a null entry for each legacy input. Preserve an
+explicit null for the whole field on a v3 reclaim awaiting its first signature.
 Check this with `runSendOperationRepositoryContract`.

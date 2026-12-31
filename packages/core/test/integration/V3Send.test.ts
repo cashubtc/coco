@@ -7,7 +7,6 @@ import {
   getEncodedToken,
   isBlsKeyset,
   sumProofs,
-  type Proof,
   type Token,
 } from '@cashu/cashu-ts';
 import { expect, it } from 'bun:test';
@@ -73,14 +72,11 @@ function capture(send: MintRequestFn) {
 
 function checkWire(body: string, plan: SendSwapPlan, secrets: string[]) {
   const { inputs, outputs } = parseRequestBody(body)! as {
-    inputs: Proof[];
+    inputs: { id: string; secret: string; witness?: string }[];
     outputs: { B_: string; id: string; amount: number }[];
   };
   expect(inputs.map((proof) => proof.secret)).toEqual(secrets);
-  const authorization = plan.authorization;
-  if (!authorization || authorization === 'required')
-    throw new Error('Missing committed witnesses');
-  expect(inputs.map((p) => p.witness)).toEqual(authorization.inputs.map((p) => p.witness));
+  expect(plan.witnesses).toEqual(inputs.map((proof) => proof.witness ?? null));
   expect(inputs.some((proof) => isBlsKeyset(proof.id))).toBe(true);
   for (const proof of inputs) {
     if (isBlsKeyset(proof.id)) expect(proof.witness).toBeTruthy();
@@ -261,6 +257,7 @@ if (mixed || process.env.MINT_PROFILE === 'v3') {
         const { api } = v3SendSession(repo, request, async () => senderSeed);
         const prepared = await api.prepare({ mintUrl, amount: split });
         expect(prepared.needsSwap).toBe(true);
+        expect(prepared.outputData?.witnesses).toBeUndefined();
         expect(prepared.inputAmount.toNumber()).toBe(total);
         expect(prepared.fee.toNumber()).toBe(1);
         const counter = await repo.counterRepository.getCounter(mintUrl, bearer.id);

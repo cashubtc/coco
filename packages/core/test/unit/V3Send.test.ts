@@ -77,7 +77,7 @@ it.each(['direct', 'swap'])(
   },
 );
 
-it.each(['revision', 'send', 'keep', 'cancel'] as const)(
+it.each(['revision', 'input', 'send', 'keep', 'cancel'] as const)(
   'refuses a concurrent change during Send authorization (%s)',
   async (change) => {
     const { api, repo, request, swaps } = await setup();
@@ -85,6 +85,12 @@ it.each(['revision', 'send', 'keep', 'cancel'] as const)(
     const counter = await repo.counterRepository.getCounter(mintUrl, v3Id);
     repo.beforeNext = async () => {
       if (change === 'cancel') return v3SendSession(repo, request, seed).api.cancel(prepared.id);
+      if (change === 'input') {
+        const proof = await repo.proofRepository.getProofBySecret(mintUrl, bearer.secret);
+        if (!proof) throw new Error('Missing input');
+        await repo.proofRepository.deleteProofs(mintUrl, [proof.secret]);
+        return repo.proofRepository.saveProofs(mintUrl, [{ ...proof, C: 'changed' }]);
+      }
       if (change === 'revision') prepared.revision = 1;
       else prepared.outputData![change].reverse();
       await repo.sendOperationRepository.update(prepared);
@@ -104,14 +110,15 @@ it.each(['send', 'reclaim'] as const)(
     const { api, repo, swaps, log } = await setup();
     const prepared = await api.prepare({ mintUrl, amount: 8, forceSwap: kind === 'send' });
     if (kind === 'reclaim') await api.execute(prepared);
-    let attempted: Proof['witness'];
+    expect(prepared.outputData?.witnesses).toBeUndefined();
+    let attempted: string | null | undefined;
     repo.onCommit = async (scope) => {
       const op = await scope.sendOperationRepository.getById(prepared.id);
       if (!op || op.state === 'init') throw new Error('Missing Send');
       const plan = kind === 'send' ? op.outputData : op.reclaimData?.outputData;
-      if (!plan || plan.authorization === 'required') return;
-      if (!plan.authorization) throw new Error('Missing authorization');
-      attempted = plan.authorization.inputs[0]?.witness;
+      if (!plan || plan.witnesses === null) return;
+      attempted = plan.witnesses?.[0];
+      expect(plan.witnesses).toEqual([expect.any(String)]);
       expect(swaps).toHaveLength(0);
       repo.onCommit = undefined;
       throw new RepositoryTransactionConflictError();
@@ -133,12 +140,12 @@ it('recovers a reclaim interrupted between allocation and authorization without 
   await api.execute(prepared);
   repo.onCommit = async (scope) => {
     const op = await scope.sendOperationRepository.getById(prepared.id);
-    if (op?.reclaimData?.outputData.authorization !== 'required') throw new Error('interrupted');
+    if (op?.reclaimData?.outputData.witnesses !== null) throw new Error('interrupted');
   };
   await expect(api.reclaim(prepared.id)).rejects.toThrow('interrupted');
   expect(swaps).toHaveLength(0);
   const plan = (await api.get(prepared.id))!.reclaimData!.outputData;
-  expect(plan.authorization).toBe('required');
+  expect(plan.witnesses).toBeNull();
   repo.onCommit = undefined;
   const recovery = v3SendSession(repo, request, async () => {
     throw new Error('no seed');
@@ -172,13 +179,14 @@ it.each(['send', 'reclaim'] as const)(
     const saved = await api.get(prepared.id);
     if (!saved || saved.state === 'init') throw new Error('Missing Send');
     const plan = kind === 'send' ? saved.outputData : saved.reclaimData?.outputData;
-    if (!plan?.authorization || plan.authorization === 'required')
-      throw new Error('Missing authorization');
-    delete plan.authorization.inputs[0]!.witness;
-    await repo.sendOperationRepository.update(saved);
+    if (!plan?.witnesses) throw new Error('Missing committed witnesses');
     mint.fail = false;
-    await api.recovery.run();
-    expect(swaps).toHaveLength(2);
+    for (const invalid of [[null], [], undefined]) {
+      plan.witnesses = invalid;
+      await repo.sendOperationRepository.update(saved);
+      await api.recovery.run();
+      expect(swaps).toHaveLength(2);
+    }
     expect((await api.get(prepared.id))?.state).toBe(
       kind === 'send' ? 'executing' : 'rolling_back',
     );
@@ -205,14 +213,14 @@ it.each(['revision', 'output'] as const)(
     };
     await expect(api.reclaim(prepared.id)).rejects.toBeInstanceOf(SendOperationConflictError);
     expect(swaps).toHaveLength(0);
-    expect((await api.get(prepared.id))?.reclaimData?.outputData.authorization).toBe('required');
+    expect((await api.get(prepared.id))?.reclaimData?.outputData.witnesses).toBeNull();
     expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
     expect((await repo.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(1);
   },
 );
 
 it.each(['send', 'reclaim'] as const)(
-  'refuses a late %s result for a different persisted authorization',
+  'refuses a late %s result for different persisted witnesses',
   async (kind) => {
     const { api, repo, swaps, mint } = await setup();
     const prepared = await api.prepare({ mintUrl, amount: 8, forceSwap: kind === 'send' });
@@ -222,9 +230,9 @@ it.each(['send', 'reclaim'] as const)(
       const current = await scope.sendOperationRepository.getById(prepared.id);
       if (!current || current.state === 'init') throw new Error('Missing Send');
       const plan = kind === 'send' ? current.outputData : current.reclaimData?.outputData;
-      if (!plan?.authorization || plan.authorization === 'required') return;
+      if (!plan?.witnesses) return;
       repo.onCommit = undefined;
-      plan.authorization.inputs[0]!.witness = 'changed';
+      plan.witnesses[0] = 'changed';
       repo.beforeNext = () => repo.sendOperationRepository.update(current);
     };
     const submission = kind === 'send' ? api.execute(prepared) : api.reclaim(prepared.id);

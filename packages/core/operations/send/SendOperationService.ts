@@ -20,7 +20,7 @@ import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
   applySendResult,
   beginSendExecution,
-  authorizeSendReclaim,
+  claimSendReclaim,
   cancelPreparedSend,
   executeExactSend,
   failSendExecution,
@@ -93,7 +93,7 @@ import { canCompleteWithInput, sendOutputPolicy } from './SendValidation.ts';
 function sendErrorDetail(operation: SendOperation, error: unknown): string {
   if (
     (operation.state !== 'init' &&
-      (operation.outputData?.authorization ||
+      (operation.outputData?.witnesses ||
         getOutputKeysetIds(operation.outputData, operation.reclaimData?.outputData).some(
           isBlsKeyset,
         ))) ||
@@ -433,10 +433,11 @@ export class SendOperationService {
       operation.outputData,
     );
     const remote = this.remote.open(metadata, operation.unit);
-    const updatedAt = Date.now();
-    const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
-    const authorization =
-      operation.outputData.authorization === 'required'
+    const executingInput = {
+      operationId: operation.id,
+      memo: options?.memo ? this.normalizeMemo(options.memo) : undefined,
+      // Legacy-only mints need no extra proof read before execution.
+      authorization: metadata.keysets.some(({ id }) => isBlsKeyset(id))
         ? await signSendSwap(
             operation,
             await this.proofQueries.getProofsBySecrets(
@@ -444,14 +445,11 @@ export class SendOperationService {
               operation.inputProofSecrets,
             ),
           )
-        : undefined;
+        : undefined,
+      updatedAt: Date.now(),
+    };
     const begun = await this.transactionRunner.run((tx) =>
-      tx.perform(beginSendExecution, {
-        authorization,
-        operationId: operation.id,
-        updatedAt,
-        memo,
-      }),
+      tx.perform(beginSendExecution, executingInput),
     );
     return this.submitPersistedSwap(begun.operation, begun.request, remote, 'initial');
   }
@@ -820,20 +818,21 @@ export class SendOperationService {
         operationId: operation.id,
       });
     }
-    return this.authorizeReclaim(begun.operation, begun.inputProofs);
+    return this.claimReclaim(begun.operation, begun.inputProofs);
   }
 
-  private async authorizeReclaim(operation: RollingBackSendOperation, inputProofs: Proof[]) {
+  private async claimReclaim(operation: RollingBackSendOperation, inputProofs: Proof[]) {
     const plan = operation.reclaimData;
-    if (!plan || (!plan.outputData.authorization && !inputProofs.some(({ id }) => isBlsKeyset(id))))
+    if (
+      !plan ||
+      (plan.outputData.witnesses === undefined && !inputProofs.some(({ id }) => isBlsKeyset(id)))
+    )
       return { operation, inputProofs };
     const authorization =
-      plan.outputData.authorization === 'required'
-        ? await signSendSwap(operation, inputProofs)
-        : undefined;
+      plan.outputData.witnesses === null ? await signSendSwap(operation, inputProofs) : undefined;
     const updatedAt = Date.now();
     return this.transactionRunner.run((tx) =>
-      tx.perform(authorizeSendReclaim, { expected: operation, authorization, updatedAt }),
+      tx.perform(claimSendReclaim, { expected: operation, authorization, updatedAt }),
     );
   }
 
@@ -931,12 +930,12 @@ export class SendOperationService {
       if (!options.replayStoredRequest) {
         return { status: 'unresolved', reason: 'request_not_replayed' };
       }
-      const authorized = await this.authorizeReclaim(operation, inputProofs);
+      const claimed = await this.claimReclaim(operation, inputProofs);
       return {
         status: 'rolled_back',
         result: await this.submitSendReclaim(
-          authorized.operation,
-          authorized.inputProofs,
+          claimed.operation,
+          claimed.inputProofs,
           remote,
           reason,
         ),
@@ -1226,16 +1225,23 @@ export class SendOperationService {
     const allUnspent = inputStates.every((state) => state.state === 'UNSPENT');
     const allSpent = inputStates.every((state) => state.state === 'SPENT');
 
+    if (!allUnspent && !allSpent) {
+      this.logger?.warn('Executing Send outcome remains ambiguous; preserving recovery material', {
+        operationId: latest.id,
+      });
+      return;
+    }
+
+    const claimedAt = Date.now();
+    const claimed = await this.transactionRunner.run((tx) =>
+      tx.perform(claimSendRecovery, {
+        expected: latest,
+        operationId: latest.id,
+        expectedRevision: latest.revision ?? 0,
+        updatedAt: claimedAt,
+      }),
+    );
     if (allUnspent) {
-      const claimedAt = Date.now();
-      const claimed = await this.transactionRunner.run((tx) =>
-        tx.perform(claimSendRecovery, {
-          expected: latest,
-          operationId: latest.id,
-          expectedRevision: latest.revision ?? 0,
-          updatedAt: claimedAt,
-        }),
-      );
       const outcome = await this.submitPersistedSwap(
         claimed.operation,
         claimed.request,
@@ -1254,22 +1260,6 @@ export class SendOperationService {
       return;
     }
 
-    if (!allSpent) {
-      this.logger?.warn('Executing Send outcome remains ambiguous; preserving recovery material', {
-        operationId: latest.id,
-      });
-      return;
-    }
-
-    const claimedAt = Date.now();
-    const claimed = await this.transactionRunner.run((tx) =>
-      tx.perform(claimSendRecovery, {
-        expected: latest,
-        operationId: latest.id,
-        expectedRevision: latest.revision ?? 0,
-        updatedAt: claimedAt,
-      }),
-    );
     const recoveryOperation = claimed.operation;
 
     const outputSecrets = getSecretsFromSerializedOutputData(recoveryOperation.outputData!);

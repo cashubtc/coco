@@ -1,11 +1,11 @@
-import { isBlsKeyset, type Proof } from '@cashu/cashu-ts';
+import { isBlsKeyset } from '@cashu/cashu-ts';
 import { ProofValidationError, ReceiveOperationConflictError } from '@core/models/Error.ts';
-import { signSwapInputs, swapPreview } from '../Swap.ts';
+import { signSwapWitnesses, swapPreview, withSwapWitnesses, type SwapWitnesses } from '../Swap.ts';
 import type { PreparedOrLaterOperation, PreparedReceiveOperation } from './ReceiveOperation.ts';
 
 export interface ReceiveAuthorization {
   expected: PreparedReceiveOperation;
-  witnesses: Proof['witness'][];
+  witnesses: SwapWitnesses;
 }
 
 /** Sign with the prepared bearer keys without seed, network or counter access. */
@@ -15,8 +15,8 @@ export async function signReceiveSwap(
   if (!expected.inputProofs.some(({ id }) => isBlsKeyset(id))) return;
   const preview = swapPreview(expected.inputProofs, expected.outputData);
   if (!preview.fees.equals(expected.fee)) throw new ProofValidationError('Invalid Receive fee');
-  const signed = await signSwapInputs(expected.mintUrl, expected.unit, preview);
-  return { expected, witnesses: signed.map((proof) => proof.witness) };
+  const witnesses = await signSwapWitnesses(expected.mintUrl, expected.unit, preview);
+  return { expected, witnesses };
 }
 
 /** Compare the ordered persisted material as read from the same store, excluding lifecycle data. */
@@ -48,12 +48,6 @@ export function authorizedInputs(
     )
       throw new ReceiveOperationConflictError(current.id);
   }
-  return current.inputProofs.map((proof, index) => {
-    if (!isBlsKeyset(proof.id)) return proof;
-    const witness = authorization?.witnesses[index];
-    if (typeof witness !== 'string' || !witness)
-      throw new ProofValidationError('Missing Receive swap authorization');
-    // A definitive rejection can leave this input unspent. Only the wire request omits its key.
-    return { ...proof, witness };
-  });
+  // A definitive rejection can leave inputs unspent. Only the wire request omits their keys.
+  return withSwapWitnesses(current.inputProofs, authorization?.witnesses);
 }

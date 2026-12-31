@@ -36,19 +36,42 @@ export function withoutV3Witness(proof: Proof): Proof {
   return input;
 }
 
+/** Indexed by the ordered inputs. Legacy inputs retain their own witnesses. */
+export type SwapWitnesses = (string | null)[];
+
 /** Sign only with local bearer keys, outside any retryable Wallet transaction. */
-export async function signSwapInputs(mintUrl: string, unit: string, preview: SwapPreview) {
+export async function signSwapWitnesses(
+  mintUrl: string,
+  unit: string,
+  preview: SwapPreview,
+): Promise<SwapWitnesses> {
   const wallet = createStrictWallet(new Mint(mintUrl), { unit });
   try {
     const signed = await wallet.signSwapPreview({
       ...preview,
       inputs: preview.inputs.map(withoutV3Witness),
     });
-    return signed.inputs;
+    return signed.inputs.map(({ id, witness }) =>
+      isBlsKeyset(id) && typeof witness === 'string' ? witness : null,
+    );
   } catch {
     // SDK failures can include caller-supplied key material.
     throw new ProofValidationError('Unable to sign Swap');
   }
+}
+
+/** Never fall back to a stale v3 witness on the stored proof. */
+export function withSwapWitnesses(inputs: Proof[], witnesses?: SwapWitnesses | null): Proof[] {
+  if (witnesses === undefined && !inputs.some(({ id }) => isBlsKeyset(id))) return inputs;
+  if (!Array.isArray(witnesses) || witnesses.length !== inputs.length)
+    throw new ProofValidationError('Missing Swap witnesses');
+  return inputs.map((proof, index) => {
+    const witness = witnesses[index];
+    if (isBlsKeyset(proof.id)) {
+      if (typeof witness === 'string' && witness) return { ...proof, witness };
+    } else if (witness === null) return proof;
+    throw new ProofValidationError('Invalid Swap witness');
+  });
 }
 
 /** completeSwap can sign missing witnesses. Give it only the committed wire fields. */

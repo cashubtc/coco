@@ -30,9 +30,10 @@ export type SendOperationState =
   | 'rolling_back'
   | 'rolled_back';
 
-import type { Amount, SerializedProof, Token } from '@cashu/cashu-ts';
+import type { Amount, Token } from '@cashu/cashu-ts';
 import { getSecretsFromSerializedOutputData, type SerializedOutputData } from '../../utils';
 import { normalizeUnit, type UnitAmount } from '../../amounts.ts';
+import type { SwapWitnesses } from '../Swap.ts';
 import type { SendMethod, SendMethodData } from './SendMethodHandler';
 
 // ============================================================================
@@ -93,17 +94,13 @@ interface SendOperationBase<M extends SendMethod = SendMethod> {
   };
 }
 
-/**
- * Authorization belongs to this allocation only. Legacy plans have no authorization field.
- * A required authorization has never been submitted, even after a crash during reclaim.
- */
 export interface SendSwapPlan extends SerializedOutputData {
-  authorization?: 'required' | SignedSendInputs;
-}
-
-/** Ordered wire inputs for replay. Local spending keys stay on Wallet proofs. */
-export interface SignedSendInputs {
-  inputs: Pick<SerializedProof, 'id' | 'amount' | 'secret' | 'C' | 'witness'>[];
+  /**
+   * Ordered by inputProofSecrets. Only reclaim writes an explicit null after allocation,
+   * since it stays rolling_back both before and after signing. Missing v3 witnesses on
+   * recovery never permit signing again.
+   */
+  witnesses?: SwapWitnesses | null;
 }
 
 /**

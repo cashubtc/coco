@@ -54,9 +54,9 @@ import type {
 } from './SendTransitionTypes.ts';
 import {
   assertSameSendRequest,
-  authorizedSendInputs,
-  authorizeSendPlan,
-  sendSwapPlan,
+  assertSendOutputs,
+  sendSwapInputs,
+  signedSendPlan,
   type SendAuthorization,
 } from './SendSwap.ts';
 import {
@@ -115,7 +115,8 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
         sendAmount: selected.sendAmount,
         fixedSendOutputs: input.fixedSendOutputs,
       });
-      outputData = sendSwapPlan(allocation.outputData, selected.proofs);
+      outputData = allocation.outputData;
+      assertSendOutputs(outputData, selected.proofs);
       counterUpdate = allocation.counter;
     } else {
       await tx.outputs.assertActiveKeys(
@@ -251,11 +252,11 @@ export const beginSendExecution = defineTransition<
     throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactiveKeysetIds);
   }
 
-  if (current.outputData.authorization && !input.authorization)
-    throw new SendOperationConflictError(current.id, 'Missing fresh Send authorization');
+  if (current.outputData.witnesses !== undefined)
+    throw new SendOperationConflictError(current.id, 'Unexpected witnesses on prepared Send');
   const owned = await getOwnedReadyInputs(tx, current);
   const outputData = input.authorization
-    ? authorizeSendPlan(
+    ? signedSendPlan(
         current,
         current.outputData,
         input.authorization,
@@ -263,7 +264,7 @@ export const beginSendExecution = defineTransition<
         owned,
       )
     : current.outputData;
-  const inputProofs = authorizedSendInputs(outputData, owned);
+  const inputProofs = sendSwapInputs(outputData, owned);
   const revision = current.revision ?? 0;
   const executing: ExecutingSendOperation = {
     ...current,
@@ -741,6 +742,7 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
           })
         : undefined;
     const revision = current.revision ?? 0;
+    if (allocation) assertSendOutputs(allocation.outputData, inputProofs);
     const rollingBack: RollingBackSendOperation = {
       ...current,
       state: 'rolling_back',
@@ -750,7 +752,9 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
       reclaimData: allocation
         ? {
             inputProofSecrets: secrets,
-            outputData: sendSwapPlan(allocation.outputData, inputProofs),
+            outputData: inputProofs.some(({ id }) => isBlsKeyset(id))
+              ? { ...allocation.outputData, witnesses: null }
+              : allocation.outputData,
           }
         : undefined,
     };
@@ -774,7 +778,7 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
  * Only an unsigned allocation may advance to signed. Claim the revision on replay too, so
  * two recovery workers acting on the same UNSPENT observation cannot both submit it.
  */
-export const authorizeSendReclaim = defineTransition(
+export const claimSendReclaim = defineTransition(
   async (
     tx,
     input: {
@@ -818,11 +822,11 @@ export const authorizeSendReclaim = defineTransition(
       if (inactive.length)
         throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactive);
       const fee = await tx.proofs.getFee(current.mintUrl, current.unit, owned);
-      outputData = authorizeSendPlan(current, outputData, authorization, fee, owned);
+      outputData = signedSendPlan(current, outputData, authorization, fee, owned);
     } else {
       assertSameSendRequest(current, expected);
     }
-    const inputProofs = authorizedSendInputs(outputData, owned);
+    const inputProofs = sendSwapInputs(outputData, owned);
     const revision = current.revision ?? 0;
     const operation: RollingBackSendOperation = {
       ...current,
@@ -856,7 +860,7 @@ export const completeSendReclaim = defineTransition<
   }
   if (input.expected) assertSameSendRequest(current, input.expected);
   const allocation = current.reclaimData;
-  if (allocation?.outputData.authorization === 'required')
+  if (allocation?.outputData.witnesses === null)
     throw new ProofValidationError('Cannot settle an unsigned reclaim');
   const spentProofSecrets = allocation?.inputProofSecrets ?? [];
   let savedProofs: CoreProof[] = [];
@@ -1037,7 +1041,7 @@ export const claimSendRecovery = defineTransition<ClaimSendRecoveryInput, ClaimS
         mintUrl: claimed.mintUrl,
         unit: claimed.unit,
         amount: claimed.amount,
-        inputProofs: authorizedSendInputs(current.outputData, inputProofs),
+        inputProofs: sendSwapInputs(current.outputData, inputProofs),
         outputData: current.outputData,
       },
     };
