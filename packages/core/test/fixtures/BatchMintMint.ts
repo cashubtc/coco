@@ -139,8 +139,7 @@ export class FakeBatchMint {
   /** Whether the mint advertises NUT-20 quote locking. */
   nut20 = true;
   createQuoteResponse?: (quote: Record<string, unknown>) => Response | Promise<Response>;
-  checkQuoteResponse?: (quote: Record<string, unknown>) => Response | Promise<Response>;
-  checkBatchResponse?: (quotes: Record<string, unknown>[]) => Response | Promise<Response>;
+  checkQuoteResponse?: (quote: Record<string, unknown>) => Response | undefined;
   private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
@@ -254,7 +253,8 @@ export class FakeBatchMint {
       if (this.nut29?.max_batch_size && body.quotes.length > this.nut29.max_batch_size)
         return error(11017, 'batch too large');
       const quotes = (body.quotes as string[]).map((quoteId) => this.quoteResponse(quoteId));
-      return this.checkBatchResponse ? this.checkBatchResponse(quotes) : json(quotes);
+      await this.onQuoteChecked?.();
+      return json(quotes);
     }
     const createMatch = path.match(/^\/v1\/mint\/quote\/(\w+)$/);
     if (createMatch) {
@@ -294,7 +294,7 @@ export class FakeBatchMint {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
       const response = this.quoteResponse(quoteMatch[2]!);
       await this.onQuoteChecked?.();
-      return this.checkQuoteResponse ? this.checkQuoteResponse(response) : json(response);
+      return this.checkQuoteResponse?.(response) ?? json(response);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
