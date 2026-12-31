@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.integration.tsbuildinfo",
+    // The browser suite imports the IndexedDB adapter, which uses parameter properties.
+    "erasableSyntaxOnly": false
+  },
+  "include": ["src/test/integration.test.ts", "src/vite-env.d.ts"],
+  "exclude": []
+}

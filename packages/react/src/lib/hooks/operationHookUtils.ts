@@ -53,7 +53,7 @@ type HydrationRead = {
 
 type HydrationHandlers<TResult> = {
   read: () => Promise<TResult>;
-  onLoaded: (result: TResult) => void;
+  onLoaded?: (result: TResult) => void;
   onFailed: () => void;
 };
 
@@ -119,7 +119,7 @@ export function useOperationHookState<TOperation extends { id: string }, TExecut
   const [error, setError] = useState<Error | null>(null);
 
   const mountedRef = useRef(true);
-  const statefulActionInProgressRef = useRef(false);
+  const activeActionEpochRef = useRef<number | null>(null);
   const currentOperationRef = useRef<TOperation | null>(initialOperation);
   const actionEpochRef = useRef(0);
   const actionCountRef = useRef(0);
@@ -165,13 +165,13 @@ export function useOperationHookState<TOperation extends { id: string }, TExecut
       action: () => Promise<T>,
       onSuccess?: (result: T) => Promise<void> | void,
     ): Promise<T> => {
-      if (statefulActionInProgressRef.current) {
+      if (activeActionEpochRef.current !== null) {
         throw new Error('Operation already in progress');
       }
 
-      statefulActionInProgressRef.current = true;
       actionCountRef.current += 1;
       const actionEpoch = actionEpochRef.current;
+      activeActionEpochRef.current = actionEpoch;
       if (mountedRef.current) {
         setStatus('loading');
         setError(null);
@@ -194,7 +194,7 @@ export function useOperationHookState<TOperation extends { id: string }, TExecut
         }
         throw normalizedError;
       } finally {
-        statefulActionInProgressRef.current = false;
+        activeActionEpochRef.current = null;
       }
     },
     [],
@@ -219,6 +219,9 @@ export function useOperationHookState<TOperation extends { id: string }, TExecut
       { read, onLoaded, onFailed }: HydrationHandlers<TResult>,
     ): Promise<void> => {
       const epoch = actionEpochRef.current;
+      // An existing shared snapshot can make actions available in a layout effect,
+      // before hydration starts. That action already owns this hook's status.
+      if (activeActionEpochRef.current === epoch) return Promise.resolve();
       const inFlight = hydrationReadRef.current;
       if (inFlight && inFlight.operationId === operationId && inFlight.epoch === epoch) {
         return inFlight.promise;
@@ -241,7 +244,7 @@ export function useOperationHookState<TOperation extends { id: string }, TExecut
             return;
           }
 
-          onLoaded(result);
+          onLoaded?.(result);
           if (mountedRef.current) {
             setStatus('success');
           }

@@ -25,6 +25,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
+    "test:browser": "vitest run --mode browser",
     "lint": "eslint .",
     "preview": "vite preview"
   },
@@ -33,12 +34,14 @@
     "@cashu/coco-core": "2.0.1"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.1",
     "@testing-library/react": "^16.3.0",
     "@eslint/js": "^9.33.0",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "react-dom": "^19.1.1",
     "@vitejs/plugin-react": "^5.0.0",
+    "@vitest/browser": "3.2.4",
     "ajv": "^8.17.1",
     "@cashu/coco-core": "2.0.1",
     "eslint": "^9.33.0",
@@ -46,6 +49,7 @@
     "eslint-plugin-react-refresh": "^0.4.20",
     "globals": "^16.3.0",
     "jsdom": "^26.1.0",
+    "playwright": "^1.61.0",
     "typescript-eslint": "^8.39.1",
     "vite": "^7.1.2",
     "vitest": "^3.2.4",

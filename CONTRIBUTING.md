@@ -79,6 +79,7 @@ Run what your change can affect and leave the rest to CI, which selects workflow
 | Changed                                     | Run                                   |
 | ------------------------------------------- | ------------------------------------- |
 | `packages/core`                             | `core`                                |
+| React Send observers                        | `react`                               |
 | Amount or unit handling                     | `core`, then `core --custom-unit usd` |
 | A storage adapter                           | That adapter                          |
 | `packages/sql-storage`                      | `sqlite-bun`                          |
@@ -114,7 +115,11 @@ shared libraries, add `--with-deps` to the install command.
 ```bash
 bun --cwd packages/indexeddb playwright install chromium
 bun run test:integration indexeddb
+bun run test:integration react
 ```
+
+The React browser suite exercises the hooks with a real Manager and IndexedDB in Chromium.
+Run `bun run --filter='@cashu/coco-react' test` separately for the jsdom suite.
 
 To match CI on Linux, install all three browsers and their system dependencies:
 
