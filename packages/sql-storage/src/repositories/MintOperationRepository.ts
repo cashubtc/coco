@@ -19,6 +19,7 @@ interface MintOperationRow {
   method: MintMethod;
   methodDataJson: string;
   amount: string | number | null;
+  startingAmountIssued: string | number | null;
   unit: string | null;
   request: string | null;
   expiry: number | null;
@@ -86,9 +87,19 @@ const rowToOperation = (row: MintOperationRow): MintOperation => {
     request: row.request ?? '',
     expiry: row.expiry ?? null,
     pubkey: row.pubkey ?? undefined,
+    ...(row.state !== 'pending' &&
+    row.startingAmountIssued !== null &&
+    row.startingAmountIssued !== undefined
+      ? { startingAmountIssued: deserializeAmount(row.startingAmountIssued) }
+      : {}),
     outputData: row.outputDataJson ? JSON.parse(row.outputDataJson) : { keep: [], send: [] },
   } as MintOperation;
 };
+
+const serializeStartingAmountIssued = (operation: MintOperation) =>
+  'startingAmountIssued' in operation && operation.startingAmountIssued !== undefined
+    ? serializeAmount(operation.startingAmountIssued)
+    : null;
 
 const operationToParams = (operation: MintOperation): SqlValue[] => {
   const createdAtSeconds = Math.floor(operation.createdAt / 1000);
@@ -115,6 +126,7 @@ const operationToParams = (operation: MintOperation): SqlValue[] => {
       null,
       operation.terminalFailure ? JSON.stringify(operation.terminalFailure) : null,
       null,
+      null,
     ];
   }
 
@@ -137,6 +149,7 @@ const operationToParams = (operation: MintOperation): SqlValue[] => {
     null,
     operation.terminalFailure ? JSON.stringify(operation.terminalFailure) : null,
     JSON.stringify(operation.outputData),
+    serializeStartingAmountIssued(operation),
   ];
 };
 
@@ -159,8 +172,8 @@ export class SqliteMintOperationRepository implements MintOperationRepository {
     const params = operationToParams(operation);
     await this.db.run(
       `INSERT INTO coco_cashu_mint_operations
-        (id, mintUrl, quoteId, state, createdAt, updatedAt, error, method, methodDataJson, amount, unit, request, expiry, pubkey, lastObservedRemoteState, lastObservedRemoteStateAt, terminalFailureJson, outputDataJson)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, mintUrl, quoteId, state, createdAt, updatedAt, error, method, methodDataJson, amount, unit, request, expiry, pubkey, lastObservedRemoteState, lastObservedRemoteStateAt, terminalFailureJson, outputDataJson, startingAmountIssued)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params,
     );
   }
@@ -179,7 +192,7 @@ export class SqliteMintOperationRepository implements MintOperationRepository {
     if (operation.state === 'init') {
       await this.db.run(
         `UPDATE coco_cashu_mint_operations
-         SET quoteId = ?, state = ?, updatedAt = ?, error = ?, method = ?, methodDataJson = ?, amount = ?, unit = ?, terminalFailureJson = ?
+         SET quoteId = ?, state = ?, updatedAt = ?, error = ?, method = ?, methodDataJson = ?, amount = ?, unit = ?, terminalFailureJson = ?, startingAmountIssued = NULL
          WHERE id = ?`,
         [
           operation.quoteId,
@@ -199,7 +212,7 @@ export class SqliteMintOperationRepository implements MintOperationRepository {
 
     await this.db.run(
       `UPDATE coco_cashu_mint_operations
-       SET quoteId = ?, state = ?, updatedAt = ?, error = ?, method = ?, methodDataJson = ?, amount = ?, unit = ?, request = ?, expiry = ?, pubkey = ?, lastObservedRemoteState = ?, lastObservedRemoteStateAt = ?, terminalFailureJson = ?, outputDataJson = ?
+       SET quoteId = ?, state = ?, updatedAt = ?, error = ?, method = ?, methodDataJson = ?, amount = ?, unit = ?, request = ?, expiry = ?, pubkey = ?, lastObservedRemoteState = ?, lastObservedRemoteStateAt = ?, terminalFailureJson = ?, outputDataJson = ?, startingAmountIssued = ?
        WHERE id = ?`,
       [
         operation.quoteId,
@@ -217,6 +230,7 @@ export class SqliteMintOperationRepository implements MintOperationRepository {
         null,
         operation.terminalFailure ? JSON.stringify(operation.terminalFailure) : null,
         JSON.stringify(operation.outputData),
+        serializeStartingAmountIssued(operation),
         operation.id,
       ],
     );

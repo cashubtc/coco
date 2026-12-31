@@ -60,6 +60,7 @@ describe('MintOnchainHandler', () => {
   );
 
   const buildCreateQuoteContext = (): CreateMintQuoteContext<'onchain'> => ({
+    activeKeysetId: 'keyset-1',
     mintUrl,
     createQuoteData: { unit: 'sat' },
     wallet,

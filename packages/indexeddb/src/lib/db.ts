@@ -336,6 +336,7 @@ export interface MintOperationRow {
   method: string;
   methodDataJson: string;
   amount?: string | number | null;
+  startingAmountIssued?: string | number | null;
   unit?: string | null;
   request?: string | null;
   expiry?: number | null;

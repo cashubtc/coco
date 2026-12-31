@@ -13,7 +13,7 @@
  */
 export type MintOperationState = 'init' | 'pending' | 'executing' | 'finalized' | 'failed';
 
-import type { Amount } from '@cashu/cashu-ts';
+import { MintOperationError, type Amount } from '@cashu/cashu-ts';
 import type { SerializedOutputData } from '../../utils';
 import { getSecretsFromSerializedOutputData } from '../../utils';
 import type { MintMethod, MintMethodMeta } from './MintMethodHandler';
@@ -51,6 +51,11 @@ interface PendingData {
   outputData: SerializedOutputData;
 }
 
+interface MintExecutionData extends PendingData {
+  /** Starting issuance position signed by a reusable v3 draw, including zero. */
+  startingAmountIssued?: Amount;
+}
+
 export interface InitMintOperation<M extends MintMethod = MintMethod>
   extends MintOperationBase<M>, MintIntentData {
   state: 'init';
@@ -63,17 +68,17 @@ export interface PendingMintOperation<M extends MintMethod = MintMethod>
 }
 
 export interface ExecutingMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'executing';
 }
 
 export interface FinalizedMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'finalized';
 }
 
 export interface FailedMintOperation<M extends MintMethod = MintMethod>
-  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, PendingData {
+  extends MintOperationBase<M>, MintIntentData, MintQuoteSnapshot, MintExecutionData {
   state: 'failed';
 }
 
@@ -133,6 +138,18 @@ export function createMintOperation<M extends MintMethod>(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+/** Only a reusable v3 draw signs its starting issuance position. */
+export function isV3DrawSignatureRejection(
+  operation: ExecutingMintOperation,
+  error: unknown,
+): boolean {
+  return (
+    operation.startingAmountIssued !== undefined &&
+    error instanceof MintOperationError &&
+    error.code === 20008
+  );
 }
 
 /** Only the first submission can establish non-issuance from these NUT-00 codes (ADR-0018). */

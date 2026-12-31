@@ -1,4 +1,4 @@
-import { Amount, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
+import { Amount, isBlsKeyset, RateLimitError, type MintQuoteBolt11Response } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
 import { assertSameUnit } from '@core/amounts';
 import type {
@@ -18,6 +18,7 @@ import {
   MintOperationError,
   MintQuoteKeyError,
   MintQuoteValidationError,
+  ProofValidationError,
 } from '../../../models/Error';
 import type { KeyRingService } from '../../../services/KeyRingService';
 import { mintQuoteFromBolt11Response, type MintQuote } from '../../../models/MintQuote';
@@ -54,18 +55,24 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
           'An unlocked BOLT11 quote cannot specify an owned public key',
         );
       }
+      if (isBlsKeyset(ctx.activeKeysetId)) {
+        throw new ProofValidationError('An unlocked BOLT11 quote requires a legacy output keyset');
+      }
       return undefined;
     }
 
-    if (locked === true || ownedPubkey !== undefined) {
-      await ctx.mintService.assertNutSupported(
-        ctx.mintUrl,
-        20,
-        'locked BOLT11 mint quote',
-        ctx.deferPublication,
-      );
-    } else if (!(await ctx.mintService.supportsNut(ctx.mintUrl, 20, ctx.deferPublication))) {
-      return undefined;
+    // V3 outputs always require a quote key, even without the legacy NUT-20 flag.
+    if (!isBlsKeyset(ctx.activeKeysetId)) {
+      if (locked === true || ownedPubkey !== undefined) {
+        await ctx.mintService.assertNutSupported(
+          ctx.mintUrl,
+          20,
+          'locked BOLT11 mint quote',
+          ctx.deferPublication,
+        );
+      } else if (!(await ctx.mintService.supportsNut(ctx.mintUrl, 20, ctx.deferPublication))) {
+        return undefined;
+      }
     }
 
     if (ownedPubkey !== undefined) {

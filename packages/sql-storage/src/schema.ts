@@ -1662,6 +1662,10 @@ const MIGRATIONS: readonly Migration[] = [
     id: '047_proof_spend_info',
     sql: `ALTER TABLE coco_cashu_proofs ADD COLUMN spendInfoJson TEXT`,
   },
+  {
+    id: '048_mint_operation_starting_amount_issued',
+    sql: 'ALTER TABLE coco_cashu_mint_operations ADD COLUMN startingAmountIssued TEXT',
+  },
   // Keep the archive migration ID stable for wallets opened by preview builds.
   {
     id: '049_archive_mint_outputs',

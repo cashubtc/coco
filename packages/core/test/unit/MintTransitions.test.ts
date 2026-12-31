@@ -307,6 +307,27 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     ).toEqual([]);
   });
 
+  it('rejects a changed or missing signature position on settlement and recovery', async () => {
+    const operation = { ...(await executing('bolt12')), startingAmountIssued: Amount.zero() };
+    await repositories.mintOperationRepository.update(operation);
+    for (const startingAmountIssued of [undefined, Amount.from(3)]) {
+      const stale = { ...operation, startingAmountIssued };
+      const input = { operation: stale, now: 3000 };
+      await expect(
+        runner.run((tx) => tx.perform(applyMintResult, { ...input, proofs: proofs(operation) })),
+      ).rejects.toThrow('persisted request');
+      await expect(runner.run((tx) => tx.perform(deferMintRecovery, input))).rejects.toThrow(
+        'persisted request',
+      );
+      const failure = { reason: 'stale', observedAt: input.now };
+      await expect(runner.run((tx) => tx.perform(failMint, { ...input, failure }))).rejects.toThrow(
+        'persisted request',
+      );
+    }
+    expect(await repositories.proofRepository.getAllReadyProofs()).toHaveLength(0);
+    expect(await repositories.mintOperationRepository.getById(operation.id)).toEqual(operation);
+  });
+
   it('enrolls the whole transition: caught validation poisons the outer transaction', async () => {
     const keyInput = await new KeypairDerivation(async () => new Uint8Array(64)).prepare('p2pk');
     await expect(
@@ -436,8 +457,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     );
     const failed = await runner.run((tx) =>
       tx.perform(failMint, {
-        operationId: operation.id,
-        expectedState: 'executing',
+        operation,
         failure: { reason: 'late failure', observedAt: 5000 },
         now: 5000,
       }),
@@ -560,6 +580,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       expect(result.changed).toBe(true);
       expect(result.restoreOnly).toBe(true);
       expect(result.operation.state).toBe('executing');
+      expect(result.operation).not.toHaveProperty('startingAmountIssued');
       expect(result.operation.state === 'executing' && result.operation.outputData).toEqual(
         prepared.operation.outputData,
       );

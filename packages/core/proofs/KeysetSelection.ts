@@ -82,6 +82,11 @@ export function getOutputKeysetIds(
   return [...ids];
 }
 
+/** A v3 Mint output binds the quote signature to its starting issuance position. */
+export function hasV3MintOutputs(plan: SerializedOutputData): boolean {
+  return getOutputKeysetIds(plan).some((id) => isBlsKeyset(id));
+}
+
 /** A saved Mint or Batch Mint plan may need Restore on a historical ID. New signing also requires a hex ID. */
 export function assertUniformMintOutputKeysets(
   plan: SerializedOutputData,

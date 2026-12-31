@@ -13,6 +13,7 @@ import type {
 } from './MintOperation';
 import {
   isDefinitiveKeysetRejection,
+  isV3DrawSignatureRejection,
   getOutputProofSecrets,
   isTerminalOperation,
 } from './MintOperation';
@@ -313,14 +314,13 @@ export class MintOperationService {
       }
 
       await this.dependencies.mintService.refreshAndCommitIfStale(operation.mintUrl);
-      let observedQuote: MintQuote | undefined;
       if (operation.method !== 'bolt11') {
         const quote = await this.runChecked(operationId, async (tx) => {
           await tx.mintMetadata.assertTrusted(operation.mintUrl);
           return tx.mintQuotes.getMintQuote(operation.mintUrl, operation.method, operation.quoteId);
         });
         if (!quote) throw new Error(`Mint quote ${operation.quoteId} was not found`);
-        observedQuote = await this.dependencies.quoteLifecycle.refreshMintQuoteForClaim(quote);
+        await this.dependencies.quoteLifecycle.refreshMintQuoteForClaim(quote);
       }
       const now = Date.now();
       const authorization = await this.mintScopedLock.run(
@@ -362,8 +362,7 @@ export class MintOperationService {
       if (authorization.restoreOnly) {
         result = { status: 'ALREADY_ISSUED' };
       } else {
-        // Only a definitive keyset rejection of the initial mint request proves non-issuance
-        // (ADR-0018); errors during post-issuance Restore must keep the operation recoverable.
+        // Only a rejection of the initial submission can establish non-issuance (ADR-0018).
         const handler = this.dependencies.handlerProvider.get(executing.method);
         const wallet = await this.dependencies.walletService.getWallet(
           executing.mintUrl,
@@ -374,17 +373,22 @@ export class MintOperationService {
             mintAdapter: this.dependencies.mintAdapter,
             logger: this.dependencies.logger,
             operation: executing as any,
-            observedQuote,
+            observedQuote: authorization.submissionQuote,
             wallet,
           });
         } catch (e) {
-          if (e instanceof MintOperationError && isDefinitiveKeysetRejection(String(e.code))) {
-            return await this.failOperation(executing, {
-              reason: e.message,
-              observedAt: Date.now(),
-              code: String(e.code),
-              retryable: true,
-            });
+          if (e instanceof MintOperationError) {
+            const code = String(e.code);
+            const keysetRejected = isDefinitiveKeysetRejection(code);
+            // NUT-04 checks the signed position atomically with issuance. A rejected
+            // position requires a new draw and cannot trigger keyset replacement.
+            if (keysetRejected || isV3DrawSignatureRejection(executing, e))
+              return await this.failOperation(executing, {
+                reason: e.message,
+                observedAt: Date.now(),
+                code,
+                retryable: keysetRejected,
+              });
           }
           return await this.recoverAfterExecutionError(executing, e);
         }
@@ -637,7 +641,7 @@ export class MintOperationService {
         restoreOutputs: () => this.restoreOutputs(executing),
         recordQuoteSnapshot: async (snapshot) => {
           polled(snapshot);
-          await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
+          return this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
             executing.mintUrl,
             executing.method,
             snapshot,
@@ -843,7 +847,7 @@ export class MintOperationService {
     const now = Date.now();
     const result = await this.mintScopedLock.run(mintSettlementLockKey(op), async () => {
       const result = await this.runChecked(op.id, (tx) =>
-        tx.perform(failMint, { operationId: op.id, expectedState: op.state, failure, now }),
+        tx.perform(failMint, { operation: op, failure, now }),
       );
       if (result.changed && op.method !== 'bolt11')
         this.dependencies.quoteLifecycle.mintQuoteFreshness.invalidate(op);
