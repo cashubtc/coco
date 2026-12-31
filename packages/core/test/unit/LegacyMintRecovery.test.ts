@@ -178,12 +178,7 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect(await h.coco.ops.mint.listInFlight()).toHaveLength(0);
   });
 
-  it('claims only 12 sats after restoring 8 when the first quote check returns 503', async () => {
-    archiveWithoutHistory();
-    mint.checkQuoteResponse = () => {
-      mint.checkQuoteResponse = undefined;
-      return Response.json({ error: 'unavailable' }, { status: 503 });
-    };
+  async function expectRestoredRemainder() {
     const h = await open();
     expect(await h.coco.ops.mint.listByQuote(reusable)).toMatchObject([
       { amount: Amount.from(12), state: 'finalized' },
@@ -191,6 +186,15 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
     expect(submissions()).toHaveLength(1);
     expect(checked('sibling-a')).toHaveLength(1);
+  }
+
+  it('claims only 12 sats after restoring 8 when the first quote check returns 503', async () => {
+    archiveWithoutHistory();
+    mint.checkQuoteResponse = () => {
+      mint.checkQuoteResponse = undefined;
+      return Response.json({ error: 'unavailable' }, { status: 503 });
+    };
+    await expectRestoredRemainder();
   });
 
   it('leaves the quote free across restarts while the mint cannot confirm the restored draw', async () => {
@@ -209,13 +213,7 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     }
 
     mint.quoteCheckBehavior = 'ok';
-    const h = await open();
-    expect(await h.coco.ops.mint.listByQuote(reusable)).toMatchObject([
-      { amount: Amount.from(12), state: 'finalized' },
-    ]);
-    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
-    expect(submissions()).toHaveLength(1);
-    expect(checked('sibling-a')).toHaveLength(1);
+    await expectRestoredRemainder();
   });
 
   async function seedIssuedBatch() {

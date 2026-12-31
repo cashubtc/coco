@@ -4,7 +4,7 @@ import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { MintOperationRepository, ProofRepository } from '../../repositories';
 import type {
   ExecutingMintOperation,
-  FailedMintOperation,
+  MintOperationFailure,
   FinalizedMintOperation,
   InitMintOperation,
   MintOperation,
@@ -31,7 +31,7 @@ import {
 } from '../../models/Error';
 import type { MintAdapter } from '../../infra';
 import type { MintHandlerProvider } from '../../infra/handlers/mint';
-import type { MintScopedLock } from '../MintScopedLock';
+import { MintScopedLock, mintSettlementLockKey } from '../MintScopedLock';
 import { OperationIdLock } from '../OperationIdLock';
 import type { MintQuote } from '../../models/MintQuote';
 import { assessMintQuoteClaimability } from '../../models/MintQuoteClaimability.ts';
@@ -47,8 +47,8 @@ import {
   cleanupMintInit,
   deferMintRecovery,
 } from './MintTransitions.ts';
-import { MintQuoteAdmission, type MintQuoteCheck } from './MintQuoteAdmission.ts';
-import type { ApplyMintResult } from './MintTransitionTypes.ts';
+import { checkMintQuoteForAdmission, type MintQuoteCheck } from './MintQuoteAdmission.ts';
+import type { ApplyMintResult, PrepareMintResult } from './MintTransitionTypes.ts';
 import {
   assertUniformMintOutputKeysets,
   mintOutputPolicy,
@@ -72,7 +72,7 @@ export type MintQuoteClaim = AvailableMintClaim | { kind: 'pending'; id: string 
 export class MintOperationService {
   private readonly operationIdLock: OperationIdLock;
   private recoveryLock: Promise<void> | null = null;
-  private readonly quoteAdmission: MintQuoteAdmission;
+  private readonly mintScopedLock: MintScopedLock;
 
   constructor(
     private readonly dependencies: {
@@ -91,7 +91,6 @@ export class MintOperationService {
         | 'ensureMintQuoteRecordForOperation'
         | 'refreshMintQuoteById'
         | 'refreshMintQuoteForClaim'
-        | 'getMintQuoteForAdmission'
         | 'mintQuoteFreshness'
         | 'recordMintQuoteSnapshot'
       >;
@@ -108,10 +107,7 @@ export class MintOperationService {
     },
   ) {
     this.operationIdLock = dependencies.operationIdLock ?? new OperationIdLock();
-    this.quoteAdmission = new MintQuoteAdmission(
-      dependencies.quoteLifecycle,
-      dependencies.mintScopedLock,
-    );
+    this.mintScopedLock = dependencies.mintScopedLock ?? new MintScopedLock();
   }
 
   private async acquireOperationLock(operationId: string): Promise<() => void> {
@@ -176,72 +172,72 @@ export class MintOperationService {
     automaticCheck?: MintQuoteCheck,
   ): Promise<PendingMintOperation> {
     await this.assertCanResolve(quoteRef);
-    const quote = await this.dependencies.quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
+    const { quoteLifecycle } = this.dependencies;
+    const { mintQuoteFreshness } = quoteLifecycle;
+    const quote = await quoteLifecycle.requireMintQuoteRefForPrepare(quoteRef);
     let check = automaticCheck;
     if (quote.reusable && !check) {
       const facts = await this.runChecked(quote, async (tx) => {
         await tx.mintMetadata.assertTrusted(quote.mintUrl);
         return tx.mintQuoteClaims.getFacts(quote);
       });
-      check = await this.quoteAdmission.check(quote, facts);
+      check = await checkMintQuoteForAdmission(mintQuoteFreshness, quote, facts);
     }
-    const checks = new Map<string, MintQuoteCheck>();
-    if (check) checks.set(quote.quoteId, check);
-    const result = await this.quoteAdmission.admit(
-      quote.mintUrl,
-      checks,
-      async () => {
-        const amount = Amount.from(requestedAmount);
-        const handler = this.dependencies.handlerProvider.get(quote.method);
-        await handler.validateQuoteForPrepare?.(quote as any);
-        await this.dependencies.mintService.assertMethodUnitSupported(
-          quote.mintUrl,
-          4,
-          quote.method,
-          quote.method === 'onchain' ? quote.unit : { amount, unit: quote.unit },
+    let releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
+    let result: PrepareMintResult;
+    try {
+      const requested = Amount.from(requestedAmount);
+      const handler = this.dependencies.handlerProvider.get(quote.method);
+      await handler.validateQuoteForPrepare?.(quote as any);
+      await this.dependencies.mintService.assertMethodUnitSupported(
+        quote.mintUrl,
+        4,
+        quote.method,
+        quote.method === 'onchain' ? quote.unit : { amount: requested, unit: quote.unit },
+      );
+      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
+      const activeKeys = selectActiveOutputKeyset(
+        quote.mintUrl,
+        quote.unit,
+        metadata.keysets,
+        mintOutputPolicy([quote]),
+      );
+      const seed = await this.dependencies.loadSeed();
+      // Unlocking can outlast the check. Release the mint lock for the poll, then recheck once.
+      if (check && !mintQuoteFreshness.isFresh(check.quote)) {
+        releaseMintLock();
+        check = { ...check, quote: await mintQuoteFreshness.ensureFresh(check.quote) };
+        releaseMintLock = await this.mintScopedLock.acquire(quote.mintUrl);
+      }
+      const amount =
+        automaticCheck && check && quote.reusable
+          ? assessMintQuoteClaimability(check.quote, check).claimAmount
+          : requested;
+      if (!amount || (check && !mintQuoteFreshness.isFresh(check.quote)))
+        throw new MintAdmissionError(
+          'insufficient_balance',
+          quote.quoteId,
+          'No confirmed balance for this draw',
         );
-        const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(quote.mintUrl);
-        const activeKeys = selectActiveOutputKeyset(
-          quote.mintUrl,
-          quote.unit,
-          metadata.keysets,
-          mintOutputPolicy([quote]),
-        );
-        const seed = await this.dependencies.loadSeed();
-        return { activeKeys, seed };
-      },
-      ({ activeKeys, seed }) => {
-        const check = checks.get(quote.quoteId);
-        // Automatic claims take the available balance, including after a delayed preflight.
-        const amount =
-          automaticCheck && check && quote.reusable
-            ? assessMintQuoteClaimability(check.quote, { finalizedAmount: check.finalizedAmount })
-                .claimAmount
-            : Amount.from(requestedAmount);
-        if (!amount)
-          throw new MintAdmissionError(
-            'insufficient_balance',
-            quote.quoteId,
-            `Mint quote ${quote.quoteId} has no remaining confirmed balance`,
-          );
-        const operationId = generateSubId();
-        const now = Date.now();
-        return this.runChecked(quote, (tx) =>
-          tx.perform(prepareMint, {
-            operationId,
-            mintUrl: quote.mintUrl,
-            method: quote.method,
-            quoteId: quote.quoteId,
-            amount,
-            unit: quote.unit,
-            activeKeys,
-            check,
-            seed,
-            now,
-          }),
-        );
-      },
-    );
+      const operationId = generateSubId();
+      const now = Date.now();
+      result = await this.runChecked(quote, (tx) =>
+        tx.perform(prepareMint, {
+          operationId,
+          mintUrl: quote.mintUrl,
+          method: quote.method,
+          quoteId: quote.quoteId,
+          amount,
+          unit: quote.unit,
+          activeKeys,
+          check,
+          seed,
+          now,
+        }),
+      );
+    } finally {
+      releaseMintLock();
+    }
     if (result.changed) {
       if (result.counter) this.dependencies.eventBus.emit('counter:updated', result.counter);
       this.dependencies.eventBus.emit('mint-op:pending', {
@@ -327,8 +323,20 @@ export class MintOperationService {
         observedQuote = await this.dependencies.quoteLifecycle.refreshMintQuoteForClaim(quote);
       }
       const now = Date.now();
-      const authorization = await this.quoteAdmission.commit(operation, () =>
-        this.runChecked(operationId, (tx) => tx.perform(beginMintExecution, { operationId, now })),
+      const authorization = await this.mintScopedLock.run(
+        mintSettlementLockKey(operation),
+        async () => {
+          const result = await this.runChecked(operationId, (tx) =>
+            tx.perform(beginMintExecution, { operationId, now }),
+          );
+          if (
+            result.changed &&
+            result.operation.state === 'failed' &&
+            operation.method !== 'bolt11'
+          )
+            this.dependencies.quoteLifecycle.mintQuoteFreshness.invalidate(operation);
+          return result;
+        },
       );
       if (authorization.operation.state === 'failed') {
         if (authorization.changed) {
@@ -371,7 +379,9 @@ export class MintOperationService {
           });
         } catch (e) {
           if (e instanceof MintOperationError && isDefinitiveKeysetRejection(String(e.code))) {
-            return await this.failOperation(executing, e.message, {
+            return await this.failOperation(executing, {
+              reason: e.message,
+              observedAt: Date.now(),
               code: String(e.code),
               retryable: true,
             });
@@ -503,11 +513,14 @@ export class MintOperationService {
         const proofs = mapProofToCoreProof(mintUrl, 'ready', await this.restoreOutputs(entry), {
           unit,
         });
-        const changes = await this.quoteAdmission.commitArchive(entry, () =>
-          transactionRunner.run((tx) =>
+        const changes = await this.mintScopedLock.run(normalizeMintUrl(mintUrl), async () => {
+          const changes = await transactionRunner.run((tx) =>
             tx.perform(applyArchivedMintOutputs, { id, mintUrl, proofs }),
-          ),
-        );
+          );
+          for (const quoteId of quoteIds)
+            quoteLifecycle.mintQuoteFreshness.invalidate({ mintUrl, quoteId });
+          return changes;
+        });
         if (!changes) continue;
         this.publishSavedProofs(mintUrl, changes.inserted);
         for (const proof of changes.updated)
@@ -612,10 +625,7 @@ export class MintOperationService {
               executing.quoteId,
             )
           : undefined;
-      const polled =
-        executing.method === 'bolt11'
-          ? undefined
-          : this.dependencies.quoteLifecycle.mintQuoteFreshness.beginPoll();
+      const polled = this.dependencies.quoteLifecycle.mintQuoteFreshness.beginPoll();
       const result = await handler.recoverExecuting({
         observedQuote:
           quote?.method === 'bolt11' && quote.amountIssued.equals(quote.amount) ? quote : undefined,
@@ -626,7 +636,7 @@ export class MintOperationService {
         localClaimabilityFacts: { finalizedAmount: facts.finalizedAmount },
         restoreOutputs: () => this.restoreOutputs(executing),
         recordQuoteSnapshot: async (snapshot) => {
-          polled?.(snapshot);
+          polled(snapshot);
           await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
             executing.mintUrl,
             executing.method,
@@ -692,14 +702,18 @@ export class MintOperationService {
     const { active: owner, finalizedAmount } = facts;
     if (owner?.state === 'executing') return;
     if (!owner && facts.fixedClaimId) return;
-    // Discovery includes empty reusable quotes. Let the watcher discover new deposits.
+    // Empty reusable quotes wait for their watcher to discover a deposit.
     if (
       !owner &&
       local.quote.reusable &&
       assessMintQuoteClaimability(local.quote, facts).status !== 'claimable'
     )
       return;
-    const check = await this.quoteAdmission.check(local.quote, facts);
+    const check = await checkMintQuoteForAdmission(
+      this.dependencies.quoteLifecycle.mintQuoteFreshness,
+      local.quote,
+      facts,
+    );
     const quote = check?.quote ?? local.quote;
     const assessment = assessMintQuoteClaimability(quote, {
       finalizedAmount,
@@ -790,9 +804,14 @@ export class MintOperationService {
     proofs: Proof[] = [],
   ): Promise<FinalizedMintOperation> {
     const now = Date.now();
-    const result = await this.quoteAdmission.commit(op, () =>
-      this.runChecked(op.id, (tx) => tx.perform(applyMintResult, { operation: op, proofs, now })),
-    );
+    const result = await this.mintScopedLock.run(mintSettlementLockKey(op), async () => {
+      const result = await this.runChecked(op.id, (tx) =>
+        tx.perform(applyMintResult, { operation: op, proofs, now }),
+      );
+      if (result.changed && op.method !== 'bolt11')
+        this.dependencies.quoteLifecycle.mintQuoteFreshness.invalidate(op);
+      return result;
+    });
     if (result.changed) this.publishFinalized(result);
     return result.operation;
   }
@@ -818,26 +837,18 @@ export class MintOperationService {
   }
 
   private async failOperation(
-    op: ExecutingMintOperation,
-    error: string,
-    options?: { code?: string; retryable?: boolean },
+    op: ExecutingMintOperation | PendingMintOperation,
+    failure: MintOperationFailure,
   ): Promise<MintOperation> {
     const now = Date.now();
-    const result = await this.quoteAdmission.commit(op, () =>
-      this.runChecked(op.id, (tx) =>
-        tx.perform(failMint, {
-          operationId: op.id,
-          expectedState: 'executing',
-          failure: {
-            reason: error,
-            ...(options?.code ? { code: options.code } : {}),
-            ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
-            observedAt: now,
-          },
-          now,
-        }),
-      ),
-    );
+    const result = await this.mintScopedLock.run(mintSettlementLockKey(op), async () => {
+      const result = await this.runChecked(op.id, (tx) =>
+        tx.perform(failMint, { operationId: op.id, expectedState: op.state, failure, now }),
+      );
+      if (result.changed && op.method !== 'bolt11')
+        this.dependencies.quoteLifecycle.mintQuoteFreshness.invalidate(op);
+      return result;
+    });
     if (result.changed && result.operation.state === 'failed')
       this.dependencies.eventBus.emit('mint-op:failed', {
         mintUrl: op.mintUrl,
@@ -866,10 +877,7 @@ export class MintOperationService {
     await this.assertCanResolve(op.id);
     const handler = this.dependencies.handlerProvider.get(op.method);
 
-    const polled =
-      op.method === 'bolt11'
-        ? undefined
-        : this.dependencies.quoteLifecycle.mintQuoteFreshness.beginPoll();
+    const polled = this.dependencies.quoteLifecycle.mintQuoteFreshness.beginPoll();
     const observation = await handler.checkPending({
       operation: op as PendingMintOperation,
       mintAdapter: this.dependencies.mintAdapter,
@@ -878,7 +886,7 @@ export class MintOperationService {
 
     let canonicalQuote: MintQuote | undefined;
     if (observation.quoteSnapshot) {
-      if (!observation.validationFailure) polled?.(observation.quoteSnapshot);
+      if (!observation.validationFailure) polled(observation.quoteSnapshot);
       canonicalQuote = await this.dependencies.quoteLifecycle.recordMintQuoteSnapshot(
         op.mintUrl,
         op.method,
@@ -929,7 +937,7 @@ export class MintOperationService {
     }
 
     if (result.category === 'terminal' && result.terminalFailure) {
-      await this.failPendingOperation(op, result.terminalFailure);
+      await this.failOperation(op, result.terminalFailure);
     }
 
     return result;
@@ -943,34 +951,6 @@ export class MintOperationService {
     }
 
     return result;
-  }
-
-  private async failPendingOperation(
-    op: PendingMintOperation,
-    terminalFailure: FailedMintOperation['terminalFailure'],
-  ): Promise<FailedMintOperation | FinalizedMintOperation> {
-    if (!terminalFailure) {
-      throw new Error(`Cannot fail pending operation ${op.id} without terminal failure details`);
-    }
-
-    const now = Date.now();
-    const result = await this.quoteAdmission.commit(op, () =>
-      this.runChecked(op.id, (tx) =>
-        tx.perform(failMint, {
-          operationId: op.id,
-          expectedState: 'pending',
-          failure: terminalFailure,
-          now,
-        }),
-      ),
-    );
-    if (result.changed && result.operation.state === 'failed')
-      this.dependencies.eventBus.emit('mint-op:failed', {
-        mintUrl: op.mintUrl,
-        operationId: op.id,
-        operation: result.operation,
-      });
-    return result.operation;
   }
 
   private async savedOutputs(

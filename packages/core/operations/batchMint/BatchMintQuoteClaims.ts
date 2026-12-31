@@ -1,8 +1,10 @@
 import type { Logger } from '../../logging/Logger.ts';
 import type { MintService } from '../../services/MintService.ts';
 import type { AvailableMintClaim, MintOperationService } from '../mint/MintOperationService.ts';
-import { DeferredMintQuoteClaim } from '../mint/MintQuoteAdmission.ts';
-import type { BatchMintOperationService } from './BatchMintOperationService.ts';
+import {
+  DeferredMintQuoteClaim,
+  type BatchMintOperationService,
+} from './BatchMintOperationService.ts';
 
 export interface BatchMintQuoteClaimsDependencies {
   mintOperations: Pick<MintOperationService, 'claimMintQuote'>;

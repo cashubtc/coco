@@ -22,6 +22,19 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     h.uninstall();
   });
 
+  async function restart(options: Parameters<typeof createBatchMintHarness>[0] = {}) {
+    await h.dispose();
+    h = await createBatchMintHarness({ mint: h.mint, repo: h.repo, ...options });
+  }
+
+  async function runProcessor(batchMintQuotes = true, seedGetter?: () => Promise<Uint8Array>) {
+    await restart({
+      processors: { mintOperationProcessor: { processIntervalMs: 5, batchMintQuotes } },
+      seedGetter,
+    });
+    await h.coco.waitForMintOperationProcessor();
+  }
+
   const ref = (quoteId = 'a') => ({ mintUrl: h.mint.mintUrl, method, quoteId });
   const fund = (quote = 'a', amountPaid = 10) =>
     h.quote({ quote, method, amountPaid, pubkey: ownedKey.publicKeyHex });
@@ -31,16 +44,27 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     h.mint.requests.filter(({ path }) => path === `/v1/mint/quote/${method}/${quoteId}`);
   const counter = async () =>
     (await h.repo.counterRepository.getCounter(h.mint.mintUrl, h.mint.keysetId()))?.counter;
-  const batch = () =>
+  const batch = (a?: number, b?: number) =>
     h.coco.ops.mint.batch.execute({
       mintUrl: h.mint.mintUrl,
       method,
-      members: [{ quoteId: 'a' }, { quoteId: 'b' }],
+      members: [
+        { quoteId: 'a', amount: a },
+        { quoteId: 'b', amount: b },
+      ],
     });
+  const unavailable = () => Response.json({ error: 'unavailable' }, { status: 503 });
+  const failSecond = (quote: Record<string, unknown>) =>
+    quote.quote === 'b' ? unavailable() : Response.json(quote);
+  const refresh = () => h.coco.quotes.mint.refresh(ref());
+  const expectUnavailable = async (amount: number) => {
+    h.mint.quoteCheckBehavior = 'unavailable';
+    await expect(prepare(amount)).rejects.toMatchObject({ status: 503 });
+  };
 
   it('keeps matching quote IDs and accounting at different mints independent', async () => {
     await fund();
-    const stored = await h.coco.quotes.mint.refresh(ref());
+    const stored = await refresh();
     const other = { ...ref(), mintUrl: 'https://other-mint.test' };
     await h.coco.mint.addMint(other.mintUrl, { trusted: true });
     await h.repo.mintQuoteRepository.upsertMintQuote({ ...stored, mintUrl: other.mintUrl });
@@ -56,20 +80,13 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     async (issued) => {
       const remote = await fund();
       const before = await counter();
-      await h.dispose();
-      h = await createBatchMintHarness({
-        mint: h.mint,
-        repo: h.repo,
-        processors: { mintOperationProcessor: { processIntervalMs: 5, batchMintQuotes: false } },
-        seedGetter: async () => {
-          if (polls().length === 1) {
-            elapsed = 30_000;
-            remote.amountIssued = issued;
-          }
-          return new Uint8Array(64).fill(5);
-        },
+      await runProcessor(false, async () => {
+        if (polls().length === 1) {
+          elapsed = 30_000;
+          remote.amountIssued = issued;
+        }
+        return new Uint8Array(64).fill(5);
       });
-      await h.coco.waitForMintOperationProcessor();
       const operations = await h.coco.ops.mint.listByQuote(ref());
       expect(operations.map((op) => [op.amount.toNumber(), op.state])).toEqual(
         issued === 10 ? [] : [[6, 'finalized']],
@@ -99,10 +116,7 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     await fund();
     const b = await fund('b');
     const before = await counter();
-    h.mint.checkQuoteResponse = (quote) =>
-      quote.quote === 'b'
-        ? Response.json({ error: 'unavailable' }, { status: 503 })
-        : Response.json(quote);
+    h.mint.checkQuoteResponse = failSecond;
     await expect(batch()).rejects.toMatchObject({ status: 503 });
     expect(await h.coco.ops.mint.batch.listByQuote(ref())).toEqual([]);
     expect(h.mint.batchRequests).toEqual([]);
@@ -134,17 +148,8 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     first.amountIssued = 4;
     await fund('b');
     await fund('c');
-    h.mint.checkQuoteResponse = (quote) =>
-      quote.quote === 'b'
-        ? Response.json({ error: 'unavailable' }, { status: 503 })
-        : Response.json(quote);
-    await h.dispose();
-    h = await createBatchMintHarness({
-      mint: h.mint,
-      repo: h.repo,
-      processors: { mintOperationProcessor: { processIntervalMs: 5 } },
-    });
-    await h.coco.waitForMintOperationProcessor();
+    h.mint.checkQuoteResponse = failSecond;
+    await runProcessor();
     expect(h.mint.batchRequests).toMatchObject([{ quotes: ['a', 'c'], quote_amounts: [6, 10] }]);
     expect(polls('b')).toHaveLength(1);
     expect(await h.coco.ops.mint.listByQuote(ref('b'))).toEqual([]);
@@ -155,8 +160,7 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     await fund();
     h.mint.mintRejections.push({ code: 12002 });
     expect((await h.coco.ops.mint.execute(await prepare(4))).state).toBe('failed');
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(4)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(4);
   });
 
   it('defers a member whose check expires and fails after automatic grouping', async () => {
@@ -164,17 +168,10 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     await fund('b');
     h.mint.checkQuoteResponse = (quote) => {
       if (quote.quote === 'b') elapsed = 30_000;
-      if (quote.quote === 'a' && elapsed === 30_000)
-        return Response.json({ error: 'unavailable' }, { status: 503 });
+      if (quote.quote === 'a' && elapsed === 30_000) return unavailable();
       return Response.json(quote);
     };
-    await h.dispose();
-    h = await createBatchMintHarness({
-      mint: h.mint,
-      repo: h.repo,
-      processors: { mintOperationProcessor: { processIntervalMs: 5 } },
-    });
-    await h.coco.waitForMintOperationProcessor();
+    await runProcessor();
     expect(await h.coco.ops.mint.listByQuote(ref())).toEqual([]);
     expect(h.mint.batchRequests).toEqual([]);
     expect((await h.coco.ops.mint.listByQuote(ref('b'))).map(({ state }) => state)).toEqual([
@@ -189,7 +186,7 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     h.mint.droppedMintResponses = 1;
     h.mint.restoreBehavior = 'unavailable';
     await expect(h.coco.ops.mint.execute(pending.id)).rejects.toThrow();
-    await h.coco.quotes.mint.refresh(ref());
+    await refresh();
     h.mint.restoreBehavior = 'all';
     h.mint.quoteCheckBehavior = 'unavailable';
     await h.coco.ops.mint.recovery.run();
@@ -204,14 +201,7 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
       await h.coco.quotes.mint.refresh(ref('c'));
       if (path === 'replay') h.mint.batchBehaviors.push('network');
       if (path === 'restore') h.mint.batchBehaviors.push('issue-then-drop', { code: 11003 });
-      const operation = await h.coco.ops.mint.batch.execute({
-        mintUrl: h.mint.mintUrl,
-        method,
-        members: [
-          { quoteId: 'a', amount: 4 },
-          { quoteId: 'b', amount: 5 },
-        ],
-      });
+      const operation = await batch(4, 5);
       h.mint.quoteCheckBehavior = 'unavailable';
       if (path !== 'initial') {
         expect(operation.state).toBe('executing');
@@ -227,18 +217,17 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     },
   );
 
-  async function watch() {
-    await h.dispose();
+  async function watch(mode: 'single' | 'batch' = 'batch') {
     const socket = new ControlledSocket();
-    const started = Promise.withResolvers<Record<string, unknown>[]>();
+    const started = Promise.withResolvers<unknown>();
     const response = Promise.withResolvers<Response>();
-    h.mint.checkBatchResponse = (quotes) => {
-      started.resolve(quotes);
+    const intercept = (reply: unknown) => {
+      started.resolve(reply);
       return response.promise;
     };
-    h = await createBatchMintHarness({
-      mint: h.mint,
-      repo: h.repo,
+    if (mode === 'single') h.mint.checkQuoteResponse = intercept;
+    else h.mint.checkBatchResponse = intercept;
+    await restart({
       watchers: { mintOperationWatcher: {} },
       webSocketFactory: () => socket,
       subscriptions: { fastPollingIntervalMs: 60_000, slowPollingIntervalMs: 60_000 },
@@ -246,10 +235,14 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     const quotes = await started.promise;
     socket.emit('open');
     const subId = socket.requests[0]!.params.subId;
-    const notify = (payload: Record<string, unknown>) =>
+    const notify = async (changes: Record<string, unknown> = {}) => {
+      const applied = updated();
+      const payload = { ...h.mint.quoteResponse('a'), ...changes };
       socket.emit('message', {
         data: JSON.stringify({ jsonrpc: '2.0', method: 'subscribe', params: { subId, payload } }),
       });
+      await applied;
+    };
     return { notify, respond: () => response.resolve(Response.json(quotes)) };
   }
 
@@ -266,32 +259,25 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
   it('lets advancing WebSocket accounting renew verification only after this session has checked the quote', async () => {
     const remote = await fund('a', 0);
     const { notify, respond } = await watch();
-    const deposit = async (amount: number) => {
-      remote.amountPaid += amount;
-      const applied = updated();
-      notify(h.mint.quoteResponse('a'));
-      await applied;
-    };
     try {
       h.mint.quoteCheckBehavior = 'unavailable';
-      await deposit(10);
+      remote.amountPaid = 10;
+      await notify();
       await expect(prepare(4)).rejects.toMatchObject({ status: 503 });
       h.mint.quoteCheckBehavior = 'ok';
-      await h.coco.quotes.mint.refresh(ref());
+      await refresh();
 
       elapsed = 31_000;
-      await deposit(2);
+      remote.amountPaid = 12;
+      await notify();
       h.mint.quoteCheckBehavior = 'unavailable';
       const pending = await prepare(4);
       h.mint.quoteCheckBehavior = 'ok';
       expect((await h.coco.ops.mint.execute(pending)).state).toBe('finalized');
 
       // The payment arrived before issuance but its notification was delivered after settlement.
-      const applied = updated();
-      notify({ ...h.mint.quoteResponse('a'), amount_paid: 13, amount_issued: 0 });
-      await applied;
-      h.mint.quoteCheckBehavior = 'unavailable';
-      await expect(prepare(9)).rejects.toMatchObject({ status: 503 });
+      await notify({ amount_paid: 13, amount_issued: 0 });
+      await expectUnavailable(9);
       expect(await h.coco.ops.mint.listInFlight()).toEqual([]);
     } finally {
       respond();
@@ -304,41 +290,23 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     try {
       remote.amountPaid++;
       h.mint.checkQuoteResponse = (quote) => Response.json({ ...quote, updated_at: 20 });
-      await h.coco.quotes.mint.refresh(ref());
+      await refresh();
       elapsed = 29_999;
-      const applied = updated();
-      notify({ ...h.mint.quoteResponse('a'), updated_at: 21, expiry: remote.expiry + 60 });
-      await applied;
+      await notify({ updated_at: 21, expiry: remote.expiry + 60 });
       elapsed = 30_000;
-      h.mint.quoteCheckBehavior = 'unavailable';
-      await expect(prepare(11)).rejects.toMatchObject({ status: 503 });
+      await expectUnavailable(11);
     } finally {
       respond();
     }
   });
 
   it('uses an individual watcher poll when the mint does not advertise NUT-29', async () => {
-    await h.dispose();
-    h = await createBatchMintHarness({ mint: h.mint, nut29: null });
+    await restart({ repo: undefined, nut29: null });
     const remote = await fund();
     remote.amountPaid++;
-    await h.dispose();
-    const started = Promise.withResolvers<Record<string, unknown>>();
-    const response = Promise.withResolvers<Response>();
-    h.mint.checkQuoteResponse = (quote) => {
-      started.resolve(quote);
-      return response.promise;
-    };
-    h = await createBatchMintHarness({
-      mint: h.mint,
-      repo: h.repo,
-      watchers: { mintOperationWatcher: {} },
-      webSocketFactory: () => new ControlledSocket(),
-      subscriptions: { fastPollingIntervalMs: 60_000, slowPollingIntervalMs: 60_000 },
-    });
-    const reply = await started.promise;
+    const { respond } = await watch('single');
     const applied = updated();
-    response.resolve(Response.json(reply));
+    respond();
     await applied;
     h.mint.quoteCheckBehavior = 'unavailable';
     expect((await prepare(11)).state).toBe('pending');
@@ -370,51 +338,39 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
       respond();
       await applied;
     }
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(6)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(6);
   });
 
-  it('shares one successful admission poll between competing draws but grants only one reservation', async () => {
-    await fund();
-    const results = await Promise.allSettled([prepare(4), prepare(6)]);
-    expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
-    expect(results.find((result) => result.status === 'rejected')?.reason).toMatchObject({
-      reason: 'quote_busy',
-    });
-    expect(polls()).toHaveLength(1);
-    expect(await h.coco.ops.mint.listInFlight()).toHaveLength(1);
-  });
-
-  it('discards a failed shared check and lets a later preparation retry', async () => {
+  it.each([200, 503])('shares one HTTP %i check between competing draws', async (status) => {
     await fund();
     const before = await counter();
-    const started = Promise.withResolvers<void>();
-    const response = Promise.withResolvers<Response>();
-    h.mint.checkQuoteResponse = () => {
-      started.resolve();
-      return response.promise;
+    h.mint.checkQuoteResponse = async (quote) => {
+      // Let both memory-repository preflights finish before the transport replies.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return status === 200 ? Response.json(quote) : unavailable();
     };
-    const draws = Promise.allSettled([prepare(4), prepare(6)]);
-    await started.promise;
-    // Let both memory-repository preflights finish while the transport is still blocked.
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    response.resolve(Response.json({ error: 'unavailable' }, { status: 503 }));
-    expect(await draws).toMatchObject([
-      { status: 'rejected', reason: { status: 503 } },
-      { status: 'rejected', reason: { status: 503 } },
-    ]);
+    const results = await Promise.allSettled([prepare(4), prepare(6)]);
     expect(polls()).toHaveLength(1);
-    expect(await counter()).toBe(before);
-    expect(await h.coco.ops.mint.listInFlight()).toEqual([]);
-    h.mint.checkQuoteResponse = undefined;
-    expect((await prepare(7)).state).toBe('pending');
-    expect(polls()).toHaveLength(2);
+    if (status === 200) {
+      expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(results.find((result) => result.status === 'rejected')?.reason).toMatchObject({
+        reason: 'quote_busy',
+      });
+      expect(await h.coco.ops.mint.listInFlight()).toHaveLength(1);
+    } else {
+      for (const result of results)
+        expect(result).toMatchObject({ status: 'rejected', reason: { status: 503 } });
+      expect(await counter()).toBe(before);
+      expect(await h.coco.ops.mint.listInFlight()).toEqual([]);
+      h.mint.checkQuoteResponse = undefined;
+      expect((await prepare(7)).state).toBe('pending');
+      expect(polls()).toHaveLength(2);
+    }
   });
 
   it('does not renew on an older version, conflicting or invalid counters, or a mismatched reply', async () => {
     const remote = await fund('a', 9);
     remote.amountPaid = 10;
-    const refresh = () => h.coco.quotes.mint.refresh(ref());
     h.mint.checkQuoteResponse = (quote) => Response.json({ ...quote, updated_at: 20 });
     const valid = await refresh();
     expect(valid.remoteUpdatedAt).toBe(20);
@@ -438,8 +394,7 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
       await expect(refresh()).rejects.toThrow();
     }
     elapsed = 30_000;
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(10)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(10);
     expect(await h.coco.quotes.mint.get(ref())).toEqual(valid);
     expect(await h.coco.quotes.mint.get(ref('other'))).toBeNull();
     expect(await h.coco.ops.mint.listInFlight()).toEqual([]);
@@ -452,97 +407,81 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
       Response.json({ ...quote, quote: 'a', amount_paid: 10 });
     await expect(h.coco.quotes.mint.create({ mintUrl: h.mint.mintUrl, method })).rejects.toThrow();
     expect(await h.coco.quotes.mint.get(ref())).toEqual(stored);
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(10)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(10);
   });
 
   it('requires verification again if the stored accounting has changed independently', async () => {
     const remote = await fund();
-    await h.coco.quotes.mint.refresh(ref());
+    await refresh();
     remote.amountPaid = 15;
     await h.persist('a');
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(15)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(15);
   });
+
+  // The fake captures the original counters before running the hook and replying to the request.
+  function duringNextPoll(work: () => Promise<void>) {
+    h.mint.onQuoteChecked = async () => {
+      h.mint.onQuoteChecked = undefined;
+      await work();
+    };
+  }
 
   it('ignores a poll started before local issuance even when its accounting is unchanged', async () => {
     await fund();
     const pending = await prepare(4);
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    h.mint.onQuoteChecked = () => {
-      h.mint.onQuoteChecked = undefined;
-      started.resolve();
-      return release.promise;
-    };
-    const late = h.coco.quotes.mint.refresh(ref());
-    await started.promise;
-    try {
+    duringNextPoll(async () => {
       expect((await h.coco.ops.mint.execute(pending)).state).toBe('finalized');
-    } finally {
-      release.resolve();
-      await late;
-    }
-
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(6)).rejects.toMatchObject({ status: 503 });
+    });
+    await refresh();
+    await expectUnavailable(6);
     expect(await h.coco.ops.mint.listInFlight()).toEqual([]);
     h.mint.quoteCheckBehavior = 'ok';
-    await h.coco.quotes.mint.refresh(ref());
+    await refresh();
     h.mint.quoteCheckBehavior = 'unavailable';
     expect((await prepare(6)).state).toBe('pending');
   });
 
   it('does not extend the window with an older HTTP request that finishes last', async () => {
     await fund();
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    h.mint.onQuoteChecked = () => {
-      h.mint.onQuoteChecked = undefined;
-      started.resolve();
-      return release.promise;
-    };
-    const old = h.coco.quotes.mint.refresh(ref());
-    await started.promise;
-    try {
-      await h.coco.quotes.mint.refresh(ref());
+    duringNextPoll(async () => {
+      await refresh();
       elapsed = 29_999;
-    } finally {
-      release.resolve();
-      await old;
-    }
+    });
+    await refresh();
     elapsed = 30_000;
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(10)).rejects.toMatchObject({ status: 503 });
+    await expectUnavailable(10);
   });
 
-  it('renews an identical versioned reply without a write or an event, only within the session', async () => {
-    const remote = await fund();
-    remote.amountPaid++;
-    h.mint.checkQuoteResponse = (quote) => Response.json({ ...quote, updated_at: 20 });
-    const valid = await h.coco.quotes.mint.refresh(ref());
-    const updates: string[] = [];
-    h.coco.on('mint-quote:updated', ({ quoteId }) => {
-      updates.push(quoteId);
-    });
-    elapsed = 20_000;
-    expect(await h.coco.quotes.mint.refresh(ref())).toEqual(valid);
-    elapsed = 40_000;
-    h.mint.quoteCheckBehavior = 'unavailable';
-    await expect(prepare(12)).rejects.toMatchObject({ reason: 'insufficient_balance' });
-    expect(updates).toEqual([]);
-    expect(polls()).toHaveLength(2);
-    await h.dispose();
-    h = await createBatchMintHarness({ mint: h.mint, repo: h.repo });
-    await expect(prepare(11)).rejects.toMatchObject({ status: 503 });
-  });
+  it.each([undefined, 20])(
+    'renews unchanged accounting with updated_at %s without writing or publishing',
+    async (updated_at) => {
+      const remote = await fund('a', 9);
+      remote.amountPaid++;
+      h.mint.checkQuoteResponse = (quote) => Response.json({ ...quote, updated_at });
+      const valid = await refresh();
+      expect(valid.remoteUpdatedAt).toBe(updated_at ?? null);
+      const updates: string[] = [];
+      h.coco.on('mint-quote:updated', ({ quoteId }) => {
+        updates.push(quoteId);
+      });
+      elapsed = 20_000;
+      expect(await refresh()).toEqual(valid);
+      elapsed = 40_000;
+      h.mint.quoteCheckBehavior = 'unavailable';
+      await expect(prepare(11)).rejects.toMatchObject({ reason: 'insufficient_balance' });
+      expect(updates).toEqual([]);
+      expect(polls()).toHaveLength(2);
+      await restart();
+      await expect(prepare(10)).rejects.toMatchObject({ status: 503 });
+    },
+  );
 
   it('renews on explicit checks including unchanged replies and still polls at execution', async () => {
     const remote = await fund();
     const alias = { ...ref(), mintUrl: h.mint.mintUrl + '/' };
     await h.coco.quotes.mint.refresh(alias);
     elapsed = 20_000;
-    await h.coco.quotes.mint.refresh(ref());
+    await refresh();
     elapsed = 45_000;
     const pending = await h.coco.ops.mint.prepare({ quote: alias, amount: 10 });
     expect(polls()).toHaveLength(2);
@@ -563,27 +502,21 @@ describe.each(['bolt12', 'onchain'] as const)('%s Mint Quote verification', (met
     expect(polls(quote.quoteId)).toHaveLength(1);
   });
 
-  it('uses a cold poll for less than 30 seconds and renews on unchanged accounting without a write or event', async () => {
+  it('reuses a cold poll for less than 30 seconds, including after an unchanged reply', async () => {
     await fund();
     const before = await h.coco.quotes.mint.get(ref());
-    const updates: string[] = [];
-    h.coco.on('mint-quote:updated', ({ quoteId }) => {
-      updates.push(quoteId);
-    });
-    const tooMuch = () =>
-      expect(prepare(11)).rejects.toMatchObject({ reason: 'insufficient_balance' });
-    await tooMuch();
-    expect(polls()).toHaveLength(1);
-    elapsed = 29_999;
-    await tooMuch();
-    expect(polls()).toHaveLength(1);
-    elapsed = 30_000;
-    await tooMuch();
-    expect(polls()).toHaveLength(2);
+    for (const [at, checks] of [
+      [0, 1],
+      [29_999, 1],
+      [30_000, 2],
+    ] as const) {
+      elapsed = at;
+      await expect(prepare(11)).rejects.toMatchObject({ reason: 'insufficient_balance' });
+      expect(polls()).toHaveLength(checks);
+    }
     elapsed = 59_999;
     expect((await prepare(10)).state).toBe('pending');
     expect(polls()).toHaveLength(2);
     expect(await h.coco.quotes.mint.get(ref())).toEqual(before);
-    expect(updates).toEqual([]);
   });
 });

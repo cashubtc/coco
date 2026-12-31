@@ -15,8 +15,9 @@ type LockQueue = {
 export class MintScopedLock {
   private readonly queues = new Map<string, LockQueue>();
 
-  async run<T>(mintUrl: string, work: () => Promise<T>): Promise<T> {
-    const release = await this.acquire(mintUrl);
+  async run<T>(key: string | undefined, work: () => Promise<T>): Promise<T> {
+    if (key === undefined) return work();
+    const release = await this.acquire(key);
     try {
       return await work();
     } finally {
@@ -56,6 +57,14 @@ export class MintScopedLock {
       this.queues.delete(mintUrl);
     };
   }
+}
+
+/** Only reusable settlements must retire verification under the same lock as preparation. */
+export function mintSettlementLockKey({
+  mintUrl,
+  method,
+}: Pick<MintQuoteRef, 'mintUrl' | 'method'>) {
+  return method === 'bolt11' ? undefined : normalizeMintUrl(mintUrl);
 }
 
 /**

@@ -1,137 +1,108 @@
-import { mintQuoteToMethodSnapshot, type MintQuote } from '../models/MintQuote.ts';
+import type { MintQuote } from '../models/MintQuote.ts';
 import type { QuoteIdentity } from '../models/QuoteIdentity.ts';
 import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandler.ts';
 import { normalizeMintUrl } from '../utils.ts';
-import { matchesMintQuoteIdentity } from './MintQuoteObservation.ts';
+import { matchesMintQuoteIdentity, sameMintQuoteAccounting } from './MintQuoteObservation.ts';
 
-const FRESHNESS_MS = 30_000;
-
-interface MintQuoteObservationTime {
+export interface MintQuoteVerificationTime {
   order: number;
-  receivedAt: number;
-  source: 'http' | 'websocket';
+  at: number;
+  websocket?: boolean;
 }
 
 interface Entry {
   order: number;
-  /** Dispatch order of the last invalidation, including when the verification itself expires. */
-  generation: number;
-  verification?: { at: number; snapshot: MintMethodQuoteSnapshot };
+  verified?: { at: number; snapshot: MintQuote };
+  pending?: Promise<MintQuote>;
 }
 
 function key({ mintUrl, quoteId }: QuoteIdentity): string {
   return JSON.stringify([normalizeMintUrl(mintUrl), quoteId]);
 }
 
-/** Session-local evidence for skipping a poll. Only a matching canonical row can use it. */
+/** One session's evidence for skipping a poll. Accounting always comes from the canonical row. */
 export class MintQuoteFreshness {
   private readonly entries = new Map<string, Entry>();
-  private readonly admissionPolls = new Map<string, Promise<MintQuote>>();
-  private readonly polls = new WeakMap<MintMethodQuoteSnapshot, MintQuoteObservationTime>();
+  private readonly polls = new WeakMap<MintMethodQuoteSnapshot, MintQuoteVerificationTime>();
   private order = 0;
-  private nextCleanup = 0;
   private disposed = false;
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly refresh: (quote: MintQuote) => Promise<MintQuote>,
+    private readonly now: () => number = () => performance.now(),
+  ) {}
 
-  /** Order by dispatch, even if several requests and a settlement share a clock tick. */
-  begin(): number {
-    return ++this.order;
+  /** Capture dispatch order now and elapsed time on receipt. Queued, frozen snapshots carry neither. */
+  beginPoll() {
+    const order = ++this.order;
+    return (snapshot?: MintMethodQuoteSnapshot) => {
+      const time = { order, at: this.now() };
+      if (snapshot) this.polls.set(snapshot, time);
+      return time;
+    };
   }
 
-  received(order: number): MintQuoteObservationTime {
-    return { order, receivedAt: this.now(), source: 'http' };
-  }
-
-  /** Carry dispatch and receipt times across handlers without modifying shared, frozen snapshots. */
-  beginPoll(): (snapshot: MintMethodQuoteSnapshot) => void {
-    const order = this.begin();
-    return (snapshot) => this.polls.set(snapshot, this.received(order));
-  }
-
-  /** A delayed WebSocket frame cannot satisfy a cold start or a post-settlement check. */
-  observationFor(
+  /** A WebSocket frame can advance an HTTP baseline, never establish one after settlement. */
+  snapshotTime(
     quote: MintQuote,
     snapshot: MintMethodQuoteSnapshot,
-    watched: boolean,
-  ): MintQuoteObservationTime | undefined {
+    watched = false,
+  ): MintQuoteVerificationTime | undefined {
     if (!quote.reusable) return;
     const poll = this.polls.get(snapshot);
-    if (poll || !watched) return poll;
-    const entry = this.entries.get(key(quote));
-    if (!entry || entry.order === entry.generation) return;
-    return { order: this.begin(), receivedAt: this.now(), source: 'websocket' };
+    if (poll) return poll;
+    if (watched && this.entries.get(key(quote))?.verified)
+      return { order: ++this.order, at: this.now(), websocket: true };
   }
 
-  generation(ref: QuoteIdentity): number {
-    return this.entries.get(key(ref))?.generation ?? 0;
-  }
-
-  record(quote: MintQuote, { order, receivedAt }: MintQuoteObservationTime): void {
+  markVerified(
+    quote: MintQuote,
+    previous: MintQuote | null,
+    observation: MintQuoteVerificationTime,
+  ): void {
     if (this.disposed || !quote.reusable) return;
+    if (observation.websocket && (!previous || sameMintQuoteAccounting(quote, previous))) return;
     const id = key(quote);
-    const previous = this.entries.get(id);
-    if (previous && previous.order >= order) return;
-    // Drop old snapshots even for quotes never drawn again. Ordering and WebSocket eligibility
-    // must survive expiry, so a delayed reply cannot undo settlement or a more recent poll.
-    if (receivedAt >= this.nextCleanup) {
-      for (const entry of this.entries.values()) {
-        if (entry.verification && receivedAt - entry.verification.at >= FRESHNESS_MS)
-          entry.verification = undefined;
-      }
-      this.nextCleanup = receivedAt + FRESHNESS_MS;
-    }
-    this.entries.set(id, {
-      order,
-      generation: previous?.generation ?? 0,
-      verification: { at: receivedAt, snapshot: mintQuoteToMethodSnapshot(quote) },
-    });
+    const entry = this.entries.get(id) ?? { order: 0 };
+    if (observation.order <= entry.order) return;
+    entry.order = observation.order;
+    entry.verified = { at: observation.at, snapshot: { ...quote } };
+    this.entries.set(id, entry);
   }
 
   invalidate(ref: QuoteIdentity): void {
-    if (this.disposed) return;
-    const id = key(ref);
-    const order = this.begin();
-    this.entries.set(id, { order, generation: order });
-    this.admissionPolls.delete(id);
+    // Drop the pending request too. Its eventual response predates this barrier.
+    if (!this.disposed) this.entries.set(key(ref), { order: ++this.order });
   }
 
   dispose(): void {
     this.disposed = true;
     this.entries.clear();
-    this.admissionPolls.clear();
   }
 
-  /** Only preparations join one another. Explicit checks and execution always poll independently. */
-  async forAdmission(quote: MintQuote, refresh: () => Promise<MintQuote>): Promise<MintQuote> {
+  /** Only preparations join one another. Execution and explicit checks always poll independently. */
+  async ensureFresh(quote: MintQuote): Promise<MintQuote> {
     if (this.disposed) throw new Error('Mint quote verification is disposed');
     if (this.isFresh(quote)) return quote;
     const id = key(quote);
-    const pending = this.admissionPolls.get(id);
-    if (pending) return pending;
-    const poll = refresh();
-    this.admissionPolls.set(id, poll);
-    try {
-      return await poll;
-    } finally {
-      if (this.admissionPolls.get(id) === poll) this.admissionPolls.delete(id);
-    }
+    const entry = this.entries.get(id) ?? { order: 0 };
+    this.entries.set(id, entry);
+    return (entry.pending ??= this.refresh(quote).finally(() => {
+      entry.pending = undefined;
+    }));
   }
 
   isFresh(quote: MintQuote): boolean {
-    const entry = this.entries.get(key(quote));
-    if (!entry?.verification) return false;
-    const age = this.now() - entry.verification.at;
-    if (!(age >= 0 && age < FRESHNESS_MS)) {
-      entry.verification = undefined;
-      return false;
-    }
-    const { snapshot } = entry.verification;
+    if (!quote.reusable) return true;
+    const verified = this.entries.get(key(quote))?.verified;
+    if (!verified) return false;
+    const { at, snapshot } = verified;
+    const age = this.now() - at;
     return (
-      quote.method === snapshot.method &&
+      age >= 0 &&
+      age < 30_000 &&
       matchesMintQuoteIdentity(quote, snapshot) &&
-      quote.amountPaid.equals(snapshot.amount_paid) &&
-      quote.amountIssued.equals(snapshot.amount_issued)
+      sameMintQuoteAccounting(quote, snapshot)
     );
   }
 }
