@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { MintQuoteKeyError, UnitMismatchError } from '../../models/Error.ts';
+import type { MintQuote } from '../../models/MintQuote.ts';
 import {
   createBatchMintHarness,
   foreignKey,
@@ -27,6 +28,14 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
 
   const prepare = (amount: number, quoteId = 'reusable', mintUrl = h.mint.mintUrl) =>
     h.coco.ops.mint.prepare({ quote: { mintUrl, method, quoteId }, amount });
+
+  function trackUpdates() {
+    const updates: MintQuote[] = [];
+    h.coco.on('mint-quote:updated', ({ quote }) => {
+      updates.push(quote);
+    });
+    return updates;
+  }
 
   async function seedQuote(pubkey = ownedKey.publicKeyHex) {
     const remote = await h.quote({ method, quote: 'reusable', amountPaid: 0, pubkey });
@@ -58,24 +67,54 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
     expect(pending.pubkey).toBeDefined();
   });
 
-  it.each([null, 20])('renews silently with updated_at %j', async (updated_at) => {
+  it.each([
+    [null, null],
+    [20, 20],
+    [20, 21],
+  ] as const)('renews silently when updated_at goes from %j to %j', async (initial, next) => {
     using clock = spyOn(performance, 'now').mockReturnValue(0);
     const { remote, ref } = await seedQuote();
     remote.amountPaid = 5;
-    h.mint.checkQuoteResponse = (q) => Response.json({ ...q, updated_at });
+    h.mint.checkQuoteResponse = (q) => Response.json({ ...q, updated_at: initial });
     const checked = await h.coco.quotes.mint.refresh(ref);
-    const updated = mock(() => {});
-    h.coco.on('mint-quote:updated', updated);
+    const updates = trackUpdates();
 
     clock.mockReturnValue(20_000);
-    await h.coco.quotes.mint.refresh({ ...ref, mintUrl: ref.mintUrl + '/' });
+    h.mint.checkQuoteResponse = (q) => Response.json({ ...q, updated_at: next });
+    const renewed = await h.coco.quotes.mint.refresh({ ...ref, mintUrl: ref.mintUrl + '/' });
+    expect(renewed.remoteUpdatedAt).toBe(next);
+    if (initial === next) expect(renewed).toEqual(checked);
     clock.mockReturnValue(40_000);
     h.mint.quoteCheckBehavior = 'unavailable';
     await expect(prepare(6)).rejects.toMatchObject({ reason: 'insufficient_balance' });
-    expect(await h.coco.quotes.mint.get(ref)).toEqual(checked);
-    expect(updated).not.toHaveBeenCalled();
+    expect(await h.coco.quotes.mint.get(ref)).toEqual(renewed);
+    expect(updates).toHaveLength(0);
     await restart();
     await expect(prepare(5)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('keeps the previous verification and publishes nothing if the quote commit fails', async () => {
+    using clock = spyOn(performance, 'now').mockReturnValue(0);
+    const { remote, ref } = await seedQuote();
+    remote.amountPaid = 5;
+    const checked = await h.coco.quotes.mint.refresh(ref);
+    const updates = trackUpdates();
+    const transaction = h.repo.withTransaction.bind(h.repo);
+    h.repo.withTransaction = (work) =>
+      transaction(async (tx) => {
+        const result = await work(tx);
+        const staged = await tx.mintQuoteRepository.getMintQuoteById(ref);
+        if (staged?.amountPaid.equals(7)) throw new Error('Quote commit failed');
+        return result;
+      });
+
+    remote.amountPaid = 7;
+    await expect(h.coco.quotes.mint.refresh(ref)).rejects.toThrow('Quote commit failed');
+    h.repo.withTransaction = transaction;
+    expect(await h.coco.quotes.mint.get(ref)).toEqual(checked);
+    expect(updates).toHaveLength(0);
+    h.mint.quoteCheckBehavior = 'unavailable';
+    expect((await prepare(5)).state).toBe('pending');
   });
 
   it('keeps verification specific to the mint and the stored balance', async () => {
@@ -96,6 +135,7 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
   it('does not renew on stale, conflicting, impossible or mismatched replies', async () => {
     using clock = spyOn(performance, 'now').mockReturnValue(0);
     const { remote, ref } = await seedQuote();
+    const updates = trackUpdates();
     remote.amountPaid = 5;
     const refresh = (fields: object) => {
       h.mint.checkQuoteResponse = (q) => Response.json({ ...q, ...fields });
@@ -119,6 +159,8 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
     await expect(refresh({ request: 'different' })).rejects.toThrow();
     h.mint.createQuoteResponse = (q) => Response.json({ ...q, quote: ref.quoteId, amount_paid: 5 });
     await expect(h.coco.quotes.mint.create({ mintUrl: ref.mintUrl, method })).rejects.toThrow();
+    expect(await h.coco.quotes.mint.get(ref)).toEqual(valid);
+    expect(updates).toEqual([valid]);
     clock.mockReturnValue(30_000);
     h.mint.quoteCheckBehavior = 'unavailable';
     await expect(prepare(5)).rejects.toMatchObject({ status: 503 });
@@ -250,19 +292,39 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
     expect(await h.coco.ops.mint.listByQuote(ref)).toEqual([]);
   });
 
-  it('records the remote accounting while a draw is still waiting for funds', async () => {
+  it('checks a pending draw against the stored accounting and publishes each change once', async () => {
     const { remote, ref, pending } = await prepareDraw();
+    const updates = trackUpdates();
+    const check = (updated_at: number) => {
+      h.mint.checkQuoteResponse = (q) => Response.json({ ...q, updated_at });
+      return h.coco.ops.mint.checkPayment(pending.id);
+    };
     remote.amountPaid = 7;
     remote.amountIssued = 4;
 
-    const result = await h.coco.ops.mint.checkPayment(pending.id);
+    const result = await check(20);
 
     expect(result.category).toBe('waiting');
     expect(result.observedRemoteStateAt).toEqual(expect.any(Number));
     expect(result.quoteSnapshot?.quote).toBe(ref.quoteId);
-    const stored = await h.coco.quotes.mint.get(ref);
-    expect(stored?.amountPaid.toNumber()).toBe(7);
-    expect(stored?.amountIssued.toNumber()).toBe(4);
+    const stored = (await h.coco.quotes.mint.get(ref))!;
+    expect(stored.amountPaid.toNumber()).toBe(7);
+    expect(stored.amountIssued.toNumber()).toBe(4);
+    expect(stored.remoteUpdatedAt).toBe(20);
+    expect(updates).toEqual([stored]);
+
+    await check(20);
+    expect(await h.coco.quotes.mint.get(ref)).toEqual(stored);
+    await check(21);
+    const newer = await h.coco.quotes.mint.get(ref);
+    expect(newer?.remoteUpdatedAt).toBe(21);
+
+    // Both replies would fund the draw if their conflicting or stale counters were used.
+    remote.amountPaid = 10;
+    expect((await check(21)).category).toBe('waiting');
+    expect((await check(20)).category).toBe('waiting');
+    expect(await h.coco.quotes.mint.get(ref)).toEqual(newer);
+    expect(updates).toEqual([stored]);
   });
 
   it.each([

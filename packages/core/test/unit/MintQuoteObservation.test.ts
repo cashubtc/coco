@@ -203,9 +203,9 @@ describe('resolveMintQuoteObservation', () => {
     expect(resolution.resolvedQuote).toBe(incoming);
   });
 
-  it('ignores an unchanged observation at the same freshness timestamp', () => {
-    const existing = mintQuoteFromOnchainFixture(mintUrl, {
-      quote: 'onchain-unchanged',
+  function onchainQuote() {
+    return mintQuoteFromOnchainFixture(mintUrl, {
+      quote: 'onchain',
       request: 'bc1qtest',
       method: 'onchain',
       unit: 'sat',
@@ -215,11 +215,38 @@ describe('resolveMintQuoteObservation', () => {
       amount_issued: Amount.from(2),
       updated_at: 20,
     });
-    const incoming = { ...existing };
+  }
 
-    const resolution = resolveMintQuoteObservation(existing, incoming);
+  it('keeps the last remote timestamp when unversioned on-chain accounting advances', () => {
+    const existing = onchainQuote();
+    const incoming = { ...existing, amountPaid: Amount.from(12), remoteUpdatedAt: null };
+    const { resolvedQuote, disposition } = resolveMintQuoteObservation(existing, incoming);
 
-    expect(resolution.disposition).toBe('ignored-unchanged');
-    expect(resolution.resolvedQuote).toBe(existing);
+    expect(disposition).toBe('accepted-meaningful-change');
+    expect(resolvedQuote).toEqual({ ...incoming, remoteUpdatedAt: 20 });
+    expect(resolveMintQuoteObservation(resolvedQuote, incoming)).toEqual({
+      disposition: 'ignored-unchanged',
+      resolvedQuote,
+    });
   });
+
+  it.each([
+    [20, 2, 'ignored-unchanged'],
+    [20, 3, 'ignored-conflicting-accounting'],
+    [19, 3, 'ignored-stale'],
+    [21, 11, 'ignored-invalid-background'],
+  ] as const)(
+    'retains the stored quote for updated_at=%i, issued=%i (%s)',
+    (time, issued, disposition) => {
+      const existing = onchainQuote();
+      const resolution = resolveMintQuoteObservation(existing, {
+        ...existing,
+        remoteUpdatedAt: time,
+        amountIssued: Amount.from(issued),
+      });
+
+      expect(resolution.disposition).toBe(disposition);
+      expect(resolution.resolvedQuote).toBe(existing);
+    },
+  );
 });

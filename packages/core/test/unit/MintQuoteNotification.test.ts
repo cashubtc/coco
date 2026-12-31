@@ -1,6 +1,9 @@
 import { Amount } from '@cashu/cashu-ts';
 import { describe, expect, it } from 'bun:test';
 import { normalizeMintQuoteNotification } from '../../infra/MintQuoteNotification.ts';
+import type { MintQuote } from '../../models/MintQuote.ts';
+import { createBatchMintHarness } from '../fixtures/BatchMintHarness.ts';
+import { ControlledSocket } from '../fixtures/ControlledSocket.ts';
 
 const common = { quote: 'q', request: 'payment-request', unit: 'sat', expiry: null };
 const amount = Amount.from(8);
@@ -58,5 +61,54 @@ describe('complete NUT-17 mint quote payloads', () => {
         amount_issued: 8,
       }),
     ).toMatchObject({ amount });
+  });
+});
+
+it('publishes a watched payment once and silently stores the latest matching timestamp', async () => {
+  const socket = new ControlledSocket();
+  const h = await createBatchMintHarness({
+    watchers: { mintOperationWatcher: {} },
+    webSocketFactory: () => socket,
+    subscriptions: { fastPollingIntervalMs: 60_000, slowPollingIntervalMs: 60_000 },
+  });
+  const updates: MintQuote[] = [];
+  try {
+    const polling = Promise.withResolvers<void>();
+    h.mint.onQuoteChecked = polling.resolve;
+    const quote = await h.coco.quotes.mint.create({
+      mintUrl: h.mint.mintUrl,
+      method: 'bolt11',
+      amount,
+    });
+    await polling.promise;
+    socket.emit('open');
+    const subId = socket.requests[0]!.params.subId;
+    h.coco.on('mint-quote:updated', ({ quote }) => {
+      updates.push(quote);
+    });
+    const paid = { ...h.mint.quoteResponse(quote.quoteId), amount_paid: 8, updated_at: 20 };
+    const notify = (payload: object) =>
+      socket.emit('message', {
+        data: JSON.stringify({ jsonrpc: '2.0', method: 'subscribe', params: { subId, payload } }),
+      });
+
+    notify(paid);
+    notify(paid);
+    notify({ ...paid, updated_at: 21 });
+    notify({ ...paid, updated_at: 21, amount_issued: 8 });
+    notify({ ...paid, updated_at: 22, request: 'different-invoice', amount_issued: 8 });
+  } finally {
+    // Drain every admitted notification, including the ones that publish no event.
+    await h.dispose();
+    h.uninstall();
+  }
+
+  expect(updates).toHaveLength(1);
+  expect(updates[0]).toMatchObject({ remoteUpdatedAt: 20, state: 'PAID' });
+  expect(await h.coco.quotes.mint.get(updates[0]!)).toMatchObject({
+    remoteUpdatedAt: 21,
+    amountPaid: amount,
+    amountIssued: Amount.zero(),
+    state: 'PAID',
   });
 });
