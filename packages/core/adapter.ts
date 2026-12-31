@@ -1,4 +1,5 @@
 export type {
+  ArchivedMintOutputs,
   AuthSessionRepository,
   CounterRepository,
   HistoryProjectionRepository,
@@ -143,3 +144,7 @@ export {
   MintSwapIdentityConflictError,
   type MintSwapIdentityKind,
 } from './operations/mintSwap/MintSwapErrors.ts';
+export {
+  migrateLegacyMintRequests,
+  type LegacyMintRequest,
+} from './repositories/mintOperationMigration.ts';

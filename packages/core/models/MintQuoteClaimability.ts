@@ -12,7 +12,6 @@ export interface MintQuoteClaimabilityAssessment {
 
 export interface MintQuoteClaimabilityFacts {
   finalizedAmount?: Amount;
-  reservedAmount?: Amount;
   requestedAmount?: Amount;
 }
 
@@ -63,13 +62,9 @@ function assessBalanceClaimability(
   const effectiveIssued = finalizedAmount.greaterThan(quote.amountIssued)
     ? finalizedAmount
     : quote.amountIssued;
-  const availableAfterFinalized = quote.amountPaid.lessThan(effectiveIssued)
+  const locallyAvailable = quote.amountPaid.lessThan(effectiveIssued)
     ? Amount.zero()
     : quote.amountPaid.subtract(effectiveIssued);
-  const reservedAmount = facts.reservedAmount ?? Amount.zero();
-  const locallyAvailable = availableAfterFinalized.lessThan(reservedAmount)
-    ? Amount.zero()
-    : availableAfterFinalized.subtract(reservedAmount);
   const claimAmount = facts.requestedAmount ?? locallyAvailable;
 
   if (claimAmount.isZero() || claimAmount.greaterThan(locallyAvailable)) {

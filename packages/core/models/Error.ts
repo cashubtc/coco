@@ -234,8 +234,22 @@ export class QuoteIdentityConflictError extends Error {
   }
 }
 
+export type MintAdmissionReason = 'quote_busy' | 'insufficient_balance';
+
+/** A new Mint Operation could not reserve the canonical quote. No outputs were allocated. */
+export class MintAdmissionError extends Error {
+  constructor(
+    readonly reason: MintAdmissionReason,
+    readonly quoteId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MintAdmissionError';
+  }
+}
+
 /**
- * Why `ops.mint.batch.execute` rejected a group before persisting anything. Untrusted mints reject
+ * Why `ops.mint.batch.execute` rejected a group before reserving any member. Untrusted mints reject
  * with `UnknownMintError`, missing or non-owned quote keys with `MintQuoteKeyError`, and quotes
  * coordinated by an active Mint Swap with `MintSwapChildOperationError`.
  */
@@ -251,7 +265,7 @@ export type BatchMintAdmissionReason =
   | 'unclaimable'
   | 'standalone_operation';
 
-/** A Batch Mint group failed admission; nothing was persisted and nothing was sent. */
+/** A Batch Mint group failed admission before allocation or submission of the issuance request. */
 export class BatchMintAdmissionError extends Error {
   constructor(
     readonly reason: BatchMintAdmissionReason,

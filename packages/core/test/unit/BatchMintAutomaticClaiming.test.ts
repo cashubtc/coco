@@ -191,6 +191,55 @@ describe('Automatic Batch Mint claiming', () => {
   });
 
   describe('Mint Operation Processor', () => {
+    it.each(['bolt12', 'onchain'] as const)(
+      'rechecks %s after settlement when the payment event was already consumed',
+      async (method) => {
+        await openSession({ processIntervalMs: 5 });
+        await h.coco.waitForMintOperationProcessor();
+        for (const quote of ['a', 'b'])
+          await h.quote({ quote, method, amountPaid: 10, pubkey: ownedKey.publicKeyHex });
+        const mintUrl = h.mint.mintUrl;
+        h.mint.onBatchIssued = async () => {
+          h.mint.onBatchIssued = undefined;
+          h.mint.quotes.get('b')!.amountPaid += 4;
+          await h.coco.quotes.mint.refresh({ mintUrl, quoteId: 'b' });
+          await h.coco.waitForMintOperationProcessor();
+          expect(mintCalls()).toEqual([{ batch: ['a', 'b'] }]);
+        };
+        await h.coco.ops.mint.batch.execute({
+          mintUrl,
+          method,
+          members: [{ quoteId: 'a' }, { quoteId: 'b' }],
+        });
+        await h.coco.waitForMintOperationProcessor();
+        expect(mintCalls()).toEqual([{ batch: ['a', 'b'] }, { single: 'b' }]);
+        expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(24);
+      },
+    );
+
+    it.each(['bolt12', 'onchain'] as const)(
+      'collects deposits made during an automatic %s batch for one follow-up batch',
+      async (method) => {
+        for (const quote of ['a', 'b'])
+          await h.quote({ quote, method, amountPaid: 10, pubkey: ownedKey.publicKeyHex });
+        h.mint.onBatchIssued = async () => {
+          h.mint.onBatchIssued = undefined;
+          for (const quoteId of ['a', 'b']) {
+            h.mint.quotes.get(quoteId)!.amountPaid += 4;
+            await h.coco.quotes.mint.refresh({ mintUrl: h.mint.mintUrl, quoteId });
+          }
+        };
+        await openSession({ processIntervalMs: PROCESS_INTERVAL_MS });
+        await h.coco.waitForMintOperationProcessor();
+        expect(h.mint.batchRequests.map((request) => request.quote_amounts)).toEqual([
+          [10, 10],
+          [4, 4],
+        ]);
+        expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(28);
+        expect(mintCalls()).toHaveLength(2);
+      },
+    );
+
     it('collects claims from quote updates over one processing turn and groups them', async () => {
       for (const quote of ['a', 'b', 'c', 'd']) await unpaid(quote);
       await openSession({ processIntervalMs: PROCESS_INTERVAL_MS });

@@ -598,7 +598,9 @@ export class Manager {
     }
     if (this.disposed) return;
 
-    this.disposePromise = this.disposeOwnedResources();
+    this.disposePromise = this.disposeOwnedResources().finally(() =>
+      this.quoteLifecycle.mintQuoteFreshness.dispose(),
+    );
     await this.disposePromise;
   }
 
@@ -633,6 +635,9 @@ export class Manager {
   private async initialize(plugins: readonly Plugin[] = []): Promise<void> {
     // Initialize plugin system (must complete before watchers for extensions to be available)
     await this.initPlugins(plugins);
+
+    // Restore archived outputs before automatic claiming starts.
+    await this.mintOperationService.restoreArchivedOutputs();
 
     // Activate the selected owners once, in the established startup order.
     await this.mintOperationWatcher?.start();
@@ -714,6 +719,7 @@ export class Manager {
       mintAdapter: this.mintAdapter,
       wsFactory: webSocketFactory ?? defaultFactory,
       mintQuoteBatchCapabilities: this.mintService,
+      beginMintQuotePoll: () => this.quoteLifecycle.mintQuoteFreshness.beginPoll(),
       logger: wsLogger,
       options: {
         slowPollingIntervalMs: subscriptionOptions?.slowPollingIntervalMs ?? 20000,
@@ -805,9 +811,8 @@ export class Manager {
       repositories.mintRepository,
     );
 
-    // One shared instance across the operation services serializes same-mint preparation,
-    // including the metadata refresh. Correctness does not rely on it: the Wallet transaction
-    // serializes proof reservation and Output Allocation.
+    // Serialize same-mint preparation and retire verification before the next admission.
+    // The Wallet transaction still serializes proof reservation and Output Allocation.
     const mintScopedLock = new MintScopedLock();
     const sourceOperationLock = new OperationIdLock();
     const destinationOperationLock = new OperationIdLock();
@@ -941,9 +946,7 @@ export class Manager {
     const batchMintQuoteClaims = new BatchMintQuoteClaims({
       mintOperations: mintOperationService,
       batchMintOperations: batchMintOperationService,
-      quoteLifecycle,
       mintService,
-      transactionRunner,
       logger: this.getChildLogger('BatchMintQuoteClaims'),
     });
     const mintOperationRepository = repositories.mintOperationRepository;

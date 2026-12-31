@@ -1,5 +1,15 @@
-import { normalizeMintUrl, stringifyJson } from '@cashu/coco-core/adapter';
-import type { IdbDb, MeltQuoteRow } from './db.ts';
+import {
+  migrateLegacyMintRequests,
+  normalizeMintUrl,
+  stringifyJson,
+} from '@cashu/coco-core/adapter';
+import type {
+  IdbDb,
+  MeltQuoteRow,
+  MintOperationRow,
+  BatchMintMemberRow,
+  BatchMintOperationRow,
+} from './db.ts';
 
 function normalizeStoredAmount(value: unknown): string | null | undefined {
   if (value === null || value === undefined) return value;
@@ -1311,4 +1321,41 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
 
   // Version 37 adds an optional unindexed spendInfoJson field. Older rows need no rewrite.
   db.version(37).stores({});
+
+  // Keep the archive version stable for wallets opened by preview builds.
+  db.version(39)
+    .stores({ coco_cashu_mint_restore: '&id' })
+    .upgrade(async (tx) => {
+      const singles = tx.table<MintOperationRow>('coco_cashu_mint_operations');
+      const batches = tx.table<BatchMintOperationRow>('coco_cashu_batch_mint_operations');
+      const members = tx.table<BatchMintMemberRow>('coco_cashu_batch_mint_members');
+      await migrateLegacyMintRequests(
+        await singles.where('state').anyOf('pending', 'executing').toArray(),
+        await batches.where('state').equals('executing').toArray(),
+        {
+          async members(id) {
+            return (await members.where('operationId').equals(id).sortBy('ordinal')).map(
+              (m) => m.quoteId,
+            );
+          },
+          async isSwapChild(id) {
+            return !!(await tx
+              .table('coco_cashu_mint_swap_operations')
+              .get({ destinationOperationId: id }));
+          },
+          async markExecuting(id) {
+            await singles.update(id, { state: 'executing' });
+          },
+          async archive(outputs, batch) {
+            await tx.table('coco_cashu_mint_restore').add(outputs);
+            if (batch) {
+              await members.where('operationId').equals(outputs.id).delete();
+              await batches.delete(outputs.id);
+            } else {
+              await singles.delete(outputs.id);
+            }
+          },
+        },
+      );
+    });
 }

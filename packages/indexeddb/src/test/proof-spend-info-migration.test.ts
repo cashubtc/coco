@@ -34,7 +34,7 @@ const version36Stores = {
     '&[operationId+ordinal], &[operationId+mintUrl+quoteId], operationId, [mintUrl+quoteId]',
 };
 
-it('upgrades v36 proofs to v37 without inventing spending data or changing ownership', async () => {
+it('upgrades v36 proofs without inventing spending data or changing ownership', async () => {
   const name = `proof-migration-${crypto.randomUUID()}`;
   const legacy = new Dexie(name);
   legacy.version(36).stores(version36Stores);
@@ -91,7 +91,7 @@ it('upgrades v36 proofs to v37 without inventing spending data or changing owner
     repositories.db.close();
 
     await reopened.open();
-    expect(reopened.verno).toBe(37);
+    expect(reopened.verno).toBe(repositories.db.verno);
     const table = reopened.table('coco_cashu_proofs');
     expect(await table.get([mintUrl, old.secret])).toEqual(old);
     expect(JSON.parse((await table.get([mintUrl, script.secret])).spendInfoJson)).toEqual(

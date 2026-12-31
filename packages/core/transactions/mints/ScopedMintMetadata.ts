@@ -1,12 +1,17 @@
 import { Amount, isBlsKeyset } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import { ProofValidationError, UnknownMintError } from '@core/models/Error.ts';
-import { checkOutputKeysets, type OutputKeysetPolicy } from '@core/proofs/KeysetSelection.ts';
+import {
+  selectActiveOutputKeyset,
+  checkOutputKeysets,
+  type OutputKeysetPolicy,
+} from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadataApplyResult, MintMetadataObservation } from '@core/mints/MintMetadata.ts';
 import type { MintRepository, KeysetRepository } from '@core/repositories';
 
 /** Mint metadata reads and mutations within an existing transaction; never opens or commits one. */
 export interface ScopedMintMetadata {
+  activeOutputKeysetId(mintUrl: string, unit: string, policy: OutputKeysetPolicy): Promise<string>;
   assertCanMint(mintUrl: string, method: string, unit: string, amount: Amount): Promise<void>;
   assertCanMelt(mintUrl: string, method: string, unit: string): Promise<void>;
   assertTrusted(mintUrl: string): Promise<void>;
@@ -33,6 +38,19 @@ export class RepositoryScopedMintMetadata implements ScopedMintMetadata {
     private readonly mints: MintRepository,
     private readonly keysets: KeysetRepository,
   ) {}
+
+  async activeOutputKeysetId(
+    mintUrl: string,
+    unit: string,
+    policy: OutputKeysetPolicy,
+  ): Promise<string> {
+    return selectActiveOutputKeyset(
+      mintUrl,
+      unit,
+      await this.keysets.getKeysetsByMintUrl(mintUrl),
+      policy,
+    ).id;
+  }
 
   async assertCanMint(
     mintUrl: string,

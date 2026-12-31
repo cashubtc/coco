@@ -103,6 +103,9 @@ export class FakeBatchMint {
   /** The Ys of swap inputs, which `/v1/checkstate` reports as spent. */
   private readonly spentYs = new Set<string>();
   onBatchReceived?: () => void;
+  onMintReceived?: () => Promise<void> | void;
+  onMintIssued?: () => Promise<void> | void;
+  onQuoteChecked?: () => Promise<void> | void;
   private pendingIssuance?: Promise<unknown>;
   /** `legacy` verifies NUT-20 signatures as mints that predate the amended message do. */
   quoteSignatureFormat: 'amended' | 'legacy' = 'amended';
@@ -118,6 +121,8 @@ export class FakeBatchMint {
   droppedSwapResponses = 0;
   /** Rejections for the next single-quote mint requests, in order. */
   readonly mintRejections: MintRejection[] = [];
+  /** How many single-quote requests issue proofs and then lose the response. */
+  droppedMintResponses = 0;
   /** Direct, exact-input BOLT11 settlement for a stored test quote. */
   meltResponse?: { quote: string; request: string; amount: number; expiry: number };
   /** Rejections for the next restore requests, in order. */
@@ -134,6 +139,7 @@ export class FakeBatchMint {
   /** Whether the mint advertises NUT-20 quote locking. */
   nut20 = true;
   createQuoteResponse?: (quote: Record<string, unknown>) => Response | Promise<Response>;
+  checkQuoteResponse?: (quote: Record<string, unknown>) => Response | undefined;
   private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
@@ -247,6 +253,7 @@ export class FakeBatchMint {
       if (this.nut29?.max_batch_size && body.quotes.length > this.nut29.max_batch_size)
         return error(11017, 'batch too large');
       const quotes = (body.quotes as string[]).map((quoteId) => this.quoteResponse(quoteId));
+      await this.onQuoteChecked?.();
       return json(quotes);
     }
     const createMatch = path.match(/^\/v1\/mint\/quote\/(\w+)$/);
@@ -285,12 +292,15 @@ export class FakeBatchMint {
     const quoteMatch = path.match(/^\/v1\/mint\/quote\/(\w+)\/(.+)$/);
     if (quoteMatch) {
       if (this.quoteCheckBehavior === 'unavailable') return json({ error: 'unavailable' }, 503);
-      return json(this.quoteResponse(quoteMatch[2]!));
+      const response = this.quoteResponse(quoteMatch[2]!);
+      await this.onQuoteChecked?.();
+      return this.checkQuoteResponse?.(response) ?? json(response);
     }
     const batchMatch = path.match(/^\/v1\/mint\/(\w+)\/batch$/);
     if (batchMatch) return this.batchMint(batchMatch[1] as Method, body, json, error);
     const mintMatch = path.match(/^\/v1\/mint\/(\w+)$/);
     if (mintMatch) {
+      await this.onMintReceived?.();
       const rejection = this.mintRejections.shift();
       if (rejection) return error(rejection.code, rejection.detail ?? 'rejected');
       if (this.hasInactiveOutput(body.outputs as WireOutput[]))
@@ -301,13 +311,18 @@ export class FakeBatchMint {
         quote_amounts: [
           Number(
             body.amount ??
-              this.quotes.get(body.quote)?.amount ??
+              (mintMatch[1] === 'bolt11' ? this.quotes.get(body.quote)?.amount : undefined) ??
               (body.outputs as WireOutput[]).reduce((sum, o) => sum + Number(o.amount), 0),
           ),
         ],
         outputs: body.outputs,
         signatures: [body.signature ?? null],
       });
+      if (!('code' in result)) await this.onMintIssued?.();
+      if (!('code' in result) && this.droppedMintResponses > 0) {
+        this.droppedMintResponses--;
+        throw new TypeError('connection reset after issuing proofs');
+      }
       return 'code' in result ? error(result.code, result.detail) : json(result);
     }
     if (path === '/v1/restore') {

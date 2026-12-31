@@ -11,10 +11,9 @@ create history; history starts when an operation exists.
 
 The operation lifecycle API is exposed through `coco.ops.mint`:
 
-- `prepare({ quote, amount })` prepares a pending mint operation from an
-  existing canonical quote or quote ref. Reusable onchain quotes require
-  `amount` because one quote can fund multiple operations.
-- `execute(operationOrId)` redeems a paid quote and returns the terminal state
+- `prepare({ quote, amount })` reserves a canonical quote and saves a pending
+  operation with its exact amount and outputs.
+- `execute(operationOrId)` redeems an eligible quote and returns the latest operation state.
 - `checkPayment(operationId)` checks the remote quote state for a pending
   operation
 - `refresh(operationId)` checks or recovers an operation and returns the latest
@@ -107,27 +106,26 @@ Use `coco.on('mint-quote:updated', ...)` for live application quote state, and
 use `mint-op:finalized`, `mint-op:failed`, or `coco.ops.mint.finalize(...)` for
 issuance completion.
 
-For BOLT11 quotes, the invoice is available at `quote.request`. For reusable
-onchain quotes, the address/payment request is also available at `quote.request`
-and claimable balance is derived from `quote.amountPaid -
-quote.amountIssued`.
+The invoice, offer or address is available at `quote.request`. The difference between
+`quote.amountPaid` and `quote.amountIssued` describes the balance reported by the mint.
+Coco also checks completed local issuance and existing reservations before preparing a claim.
 
 ## Operation States
 
 Mint operations progress through the following states:
 
-| State       | Description                                                                    |
-| ----------- | ------------------------------------------------------------------------------ |
-| `init`      | Local mint intent exists before a quote snapshot is attached                   |
-| `pending`   | Quote and deterministic output data are persisted; payment may settle remotely |
-| `executing` | Quote redemption or recovery is in progress                                    |
-| `finalized` | Quote was issued and proofs were saved or recovered                            |
-| `failed`    | Quote reached a terminal non-issued state, such as expiry                      |
+| State       | Description                                                               |
+| ----------- | ------------------------------------------------------------------------- |
+| `init`      | Legacy intent without outputs, cleaned up by recovery                     |
+| `pending`   | The saved output plan reserves the quote, including before BOLT11 payment |
+| `executing` | Redemption or recovery retains the reservation                            |
+| `finalized` | Quote was issued and proofs were saved or recovered                       |
+| `failed`    | The operation ended with confirmed non-issuance                           |
 
 ```
-init -> pending -> executing -> finalized
-          ^          |
-          +----------+-> failed
+prepare -> pending -> executing -> finalized
+              |           |
+              +-----------+-----> failed
 ```
 
 ## Lifecycle Actions
@@ -136,16 +134,14 @@ init -> pending -> executing -> finalized
 | --------------------------- | ------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
 | `prepare(...)`              | canonical quote                                         | `pending`                                       | You are ready to track a quote as a mint operation.            |
 | `checkPayment(operationId)` | `pending`                                               | latest remote observation; may queue redemption | You want to update UI after the invoice may have been paid.    |
-| `execute(operationOrId)`    | `pending`                                               | `finalized` or `failed`                         | You know the quote is payable and want to redeem it now.       |
+| `execute(operationOrId)`    | `pending`, `executing` or terminal                      | latest state, possibly still `pending`          | You know the quote is payable and want to redeem it now.       |
 | `refresh(operationId)`      | any, actively checks `pending` and recovers `executing` | latest stored state                             | You are showing stale persisted state or a recovery screen.    |
 | `finalize(operationId)`     | `pending`, `executing`, or terminal                     | terminal state when possible                    | You want one explicit call to settle or recover the operation. |
 
 With the default mint watcher and processor enabled, apps usually do not need to
-poll `refresh()` in the happy path. BOLT11 mint quotes and reusable onchain mint
-quotes are watched automatically by WebSocket when available and by polling as a
-fallback. Show the payment request from the pending operation, then render the
-latest operation state from events, hook state, or a targeted `checkPayment()`
-action.
+poll `refresh()` in the happy path. Coco watches all three methods by WebSocket
+when available and by polling as a fallback. Show the payment request from the
+quote, then render the operation state from events, hook state or `refresh(id)`.
 
 ## Prepare -> Pay -> Finalize Flow
 
@@ -173,78 +169,98 @@ if (check.category === 'ready' || check.category === 'completed') {
 
 ## Reusable Quotes
 
-Onchain and BOLT12 mint quotes are canonical quote records first. Create and
-refresh them through `coco.quotes.mint`, then prepare one or more mint
-operations against the same `{ mintUrl, quoteId }` identity.
+A Wallet can have **one active operation per quote**. BOLT12 and on-chain quotes can
+receive more payments while reserved. Each withdrawal needs a positive amount covered
+by the confirmed quote balance. A fixed BOLT12 offer amount constrains each payment.
+You can withdraw a different amount once the quote is funded. BOLT11 still allows
+preparation for the invoice amount before payment.
+
+Before reserving a new BOLT12 or on-chain draw, Coco checks the balance with the mint.
+It can reuse accounting verified **less than 30 seconds ago** in the same Coco Session.
+Creation and successful checks count, even when the balance is unchanged. After restart,
+settlement or archive recovery, the mint must confirm the balance again. This applies to
+manual preparation, automatic claiming and each member of a batch.
+
+If a payment has just arrived and Coco still shows the previous balance, call
+`coco.quotes.mint.refresh({ mintUrl, quoteId })` to check immediately. A required check
+that fails leaves the quote free and allocates no outputs. Manual preparation reports the
+error and automatic claiming defers that quote.
+
+With automatic claiming enabled, Coco resumes an eligible pending operation and checks
+for remaining value after standalone or batch settlement. A payment received while
+a request is in flight can fund the next claim without another payment notification.
+To choose every withdrawal amount yourself, set
+`processors.mintOperationProcessor.autoClaimMintQuotes: false` for the session.
+
+For example, after receiving 12 sats, withdraw 7 and then 5. Wait for the first
+operation to finalize before preparing the second.
 
 ```ts
-const quote = await coco.quotes.mint.create({
-  mintUrl,
-  method: 'onchain',
-  unit: 'sat',
-});
+import { Amount } from '@cashu/cashu-ts';
 
+const quote = await coco.quotes.mint.create({ mintUrl, method: 'onchain', unit: 'sat' });
 showAddress(quote.request);
 
-const refreshed = await coco.quotes.mint.refresh({
-  mintUrl,
-  quoteId: quote.quoteId,
-});
-
-const claimable = refreshed.amountPaid.subtract(refreshed.amountIssued);
+// After the payer sends funds, refresh the canonical quote.
+const funded = await coco.quotes.mint.refresh({ mintUrl, quoteId: quote.quoteId });
+const reported = funded.amountPaid.subtract(funded.amountIssued);
+if (reported.greaterThanOrEqual(Amount.from(12))) {
+  const first = await coco.ops.mint.prepare({ quote: funded, amount: 7 });
+  const result = await coco.ops.mint.execute(first.id);
+  if (result.state === 'finalized') {
+    const second = await coco.ops.mint.prepare({ quote: funded, amount: 5 });
+    await coco.ops.mint.execute(second.id);
+  }
+}
 ```
 
-To mint part of the available balance explicitly, prepare an operation with the
-amount to withdraw from the reusable quote.
+Coco uses the canonical quote even when the object passed to `prepare` is older.
+Another wallet can spend value during the 30-second window. Standalone execution
+always checks the balance again before submitting a reusable draw.
 
-```ts
-const first = await coco.ops.mint.prepare({
-  quote,
-  amount: 25,
-});
+`MintAdmissionError` exposes a `reason` and `quoteId`. Neither rejection allocates outputs.
 
-const second = await coco.ops.mint.prepare({
-  quote,
-  amount: 10,
-});
+| Reason                 | Next step                                                                                                                                                                                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `quote_busy`           | Find the active request in `ops.mint.listByQuote({ mintUrl, quoteId })` and `ops.mint.batch.listByQuote({ mintUrl, quoteId })`. Resume the standalone operation with `ops.mint.refresh(id)` or run `ops.mint.batch.recovery.run()`. |
+| `insufficient_balance` | Refresh the quote after payment and choose an amount covered by the available balance.                                                                                                                                              |
 
-await coco.ops.mint.finalize(first.id);
-await coco.ops.mint.finalize(second.id);
-```
-
-BOLT12 uses the same quote-first flow. A fixed amount on a BOLT12 quote is
-encoded into the reusable offer and constrains each payer payment, but it does
-not constrain the later mint operation amount. Always pass the amount you want
-to mint from the currently claimable quote balance.
-
-```ts
-const quote = await coco.quotes.mint.create({
-  mintUrl,
-  method: 'bolt12',
-  unit: 'sat',
-  amount: { amount: 100, unit: 'sat' },
-  description: 'Coffee refill',
-});
-
-showOffer(quote.request);
-
-const pending = await coco.ops.mint.prepare({
-  quote,
-  amount: 10,
-});
-```
-
-When the mint watcher and processor are enabled, reusable quotes continue to be
-watched after one claim finalizes so later deposits to the same reusable quote
-can be detected. Funded reusable quotes are claimed automatically. If existing
-pending operations do not consume all currently claimable balance, Coco creates
-one additional mint operation for the remainder.
+If another wallet consumes value after preparation, the existing operation can stay
+`pending`. Its reservation, amount and outputs survive restart. Resume it after more
+funds arrive. A timeout never releases an unresolved request.
 
 ## Recovery
 
 `initializeCoco()` runs mint recovery automatically. Pending operations are
 rechecked for trusted mints, and executing operations are recovered by checking
-whether deterministic outputs were saved or can be restored.
+whether deterministic outputs were saved or can be restored. This runs even with
+automatic claiming disabled.
+
+### Upgrading wallets with outstanding requests
+
+Close older writers before upgrading core and storage together. A single outstanding
+request keeps its ID and outputs. A pending reusable draw from an older release may
+already have reached the mint. Coco recovers it as `executing` and checks its outputs
+even at zero balance. Use `ops.mint.recovery.run()` to retry an unresolved draw.
+
+If several unfinished requests share a quote, the upgrade moves their output data
+to a Restore archive. The old operations and their history entries disappear. This
+includes an entire batch if any member overlaps. A Mint Swap keeps its exact
+destination child. The upgrade preserves the quotes and never reuses output positions.
+
+Before automatic claiming starts, Coco checks the archived outputs at trusted mints.
+A complete set of unspent proofs is saved once. **A successful empty Restore deletes
+the archived data too.** If the mint signs later, targeted recovery has ended and
+[Wallet Restore](./bip39.md#restore) may be needed. Unavailable, partial or invalid
+responses leave the data for another startup.
+
+Coco never resubmits an archived request. It refreshes the affected quotes before
+claiming the remaining balance. For example, if Restore recovers 8 of 20 paid sats
+and the quote check fails, Coco waits for verification before reserving the remaining
+12 sats. This also applies after restart, even if the archive entry is gone. With
+automatic claiming off, use `ops.mint.prepare` to choose a new amount.
+
+### Resuming an operation
 
 Use `refresh(operationId)` when a screen is opened with an old operation id:
 
@@ -410,22 +426,27 @@ if (operation.state === 'executing') {
 - `recovery.run()` recovers every `executing` batch. Startup recovery also runs
   it together with mint recovery.
 
-`execute` rejects before persisting anything when the group has fewer than 2
+`execute` rejects before reserving any member or allocating outputs when the group has fewer than 2
 or duplicate members, mixes methods or units, targets an untrusted mint, uses a
 method the mint does not advertise for NUT-29 or advertises a malformed or
 single-quote `max_batch_size` for (`unsupported_method`), exceeds the mint's
 `max_batch_size` (capped at 100), or contains a member that is unclaimable,
 mismatches its BOLT11 amount, has a nonterminal standalone mint operation, is
 coordinated by an active Mint Swap, or lacks a Wallet-owned NUT-20 quote key.
-Admission failures throw `BatchMintAdmissionError` (with a `reason`),
+Admission failures can throw `BatchMintAdmissionError` (with a `reason`),
 `UnknownMintError`, `MintQuoteKeyError` or `MintSwapChildOperationError`.
+If Coco cannot verify a reusable member, it reports the transport or validation error.
+Successful checks can update individual quote balances even when the batch is rejected.
+The batch reserves all its quotes together. A standalone reservation rejects the
+group with `standalone_operation` and another batch's reservation with `unclaimable`.
+A partial draw holds the entire quote until settlement.
 
 Outcomes:
 
 - `finalized`: the complete proof set is saved, attributed to the batch.
-- `failed`: the initial submission was definitively rejected, or recovery received a qualifying
-  issuance rejection followed by an empty Restore response. Reservations are released; members
-  can be claimed again if their quotes remain claimable.
+- `failed` means the request failed before dispatch, the initial submission was definitively
+  rejected, or recovery received a qualifying issuance rejection followed by an empty Restore
+  response. Settlement releases every reservation and eligible members can be claimed again.
 - `executing`: the outcome remains unresolved and reservations are retained.
 
 Recovery first checks for complete locally saved proofs, then replays the exact original batch

@@ -48,12 +48,20 @@ describe('MintOperationProcessor', () => {
 
     mockMintOperationService = {
       canResolve: async () => true,
-      async claimMintQuote(mintUrl: string, method: string, quoteId: string) {
+      async claimMintQuote({
+        mintUrl,
+        method,
+        quoteId,
+      }: {
+        mintUrl: string;
+        method: string;
+        quoteId: string;
+      }) {
         claimCalls.push({ mintUrl, method, quoteId });
         return [];
       },
-      async getMintQuoteClaimability() {
-        return { status: 'claimable' };
+      async getMintQuoteClaim(ref: object) {
+        return { ...ref, kind: 'available' };
       },
       async getPendingOperations() {
         return [];
@@ -118,8 +126,8 @@ describe('MintOperationProcessor', () => {
   it('advances complete BOLT11 quotes from mint-quote:updated', async () => {
     mockMintOperationService = {
       ...mockMintOperationService,
-      async getMintQuoteClaimability() {
-        return { status: 'complete' };
+      async getMintQuoteClaim(ref: object) {
+        return { ...ref, kind: 'pending' };
       },
     } as unknown as MintOperationService;
     processor = new MintOperationProcessor(
@@ -186,8 +194,8 @@ describe('MintOperationProcessor', () => {
   it('skips onchain balance quotes with no locally claimable value', async () => {
     mockMintOperationService = {
       ...mockMintOperationService,
-      async getMintQuoteClaimability() {
-        return { status: 'waiting' };
+      async getMintQuoteClaim() {
+        return undefined;
       },
     } as unknown as MintOperationService;
     processor = new MintOperationProcessor(
@@ -216,7 +224,7 @@ describe('MintOperationProcessor', () => {
   it('logs and skips onchain balance quotes when claimability assessment fails', async () => {
     mockMintOperationService = {
       ...mockMintOperationService,
-      async getMintQuoteClaimability() {
+      async getMintQuoteClaim() {
         throw new Error('claimability check failed');
       },
     } as unknown as MintOperationService;
@@ -348,8 +356,8 @@ describe('MintOperationProcessor', () => {
   it('skips quote updates with no locally claimable value', async () => {
     mockMintOperationService = {
       ...mockMintOperationService,
-      async getMintQuoteClaimability() {
-        return { status: 'waiting' };
+      async getMintQuoteClaim() {
+        return undefined;
       },
     } as unknown as MintOperationService;
     processor = new MintOperationProcessor(
@@ -384,13 +392,13 @@ describe('MintOperationProcessor', () => {
     let assessmentCalls = 0;
     mockMintOperationService = {
       ...mockMintOperationService,
-      async getMintQuoteClaimability() {
+      async getMintQuoteClaim(ref: object) {
         assessmentCalls++;
         if (assessmentCalls === 1) {
           await assessmentGate;
-          return { status: 'waiting' };
+          return undefined;
         }
-        return { status: 'claimable' };
+        return { ...ref, kind: 'available' };
       },
     } as unknown as MintOperationService;
     processor = new MintOperationProcessor(

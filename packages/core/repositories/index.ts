@@ -20,6 +20,7 @@ import type { Counter } from '../models/Counter';
 import type { Keyset } from '../models/Keyset';
 import type { Mint } from '../models/Mint';
 import type { SendOperation, SendOperationState } from '../operations/send/SendOperation';
+import type { SerializedOutputData } from '../utils.ts';
 import type { CoreProof, ProofState } from '../types';
 import type { MintMethodRemoteState } from '../operations/mint/MintMethodHandler';
 import type { MintSwapPersistence } from '../operations/mintSwap/MintSwapOperationRepository.ts';
@@ -404,6 +405,15 @@ export interface AuthSessionRepository {
   getAllSessions(): Promise<AuthSession[]>;
 }
 
+/** Immutable, restore-only output set from a pre-reservation request. */
+export interface ArchivedMintOutputs {
+  id: string;
+  mintUrl: string;
+  unit: string;
+  quoteIds: string[];
+  outputData: SerializedOutputData;
+}
+
 /**
  * Persistence contract for Mint Operations.
  *
@@ -414,6 +424,12 @@ export interface AuthSessionRepository {
  * @see {@link https://github.com/cashubtc/coco/blob/master/packages/core/README.md#repository-compatibility | Repository compatibility policy}
  */
 export interface MintOperationRepository {
+  /** The upgrade is the only writer. Rows here never participate in issuance or history. */
+  listArchivedOutputs(): Promise<ArchivedMintOutputs[]>;
+
+  /** Delete once in the same transaction as proof import. Return false if already removed. */
+  deleteArchivedOutputs(id: string): Promise<boolean>;
+
   /** Create a new mint operation */
   create(operation: MintOperation): Promise<void>;
 
@@ -567,8 +583,10 @@ export interface Repositories extends RepositoriesBase {
    *
    * Successful callbacks commit atomically and failed callbacks roll back completely. Adapters
    * isolate concurrent work and either serialize conflicting writers or reject them with
-   * `RepositoryTransactionConflictError`. Callbacks must remain compatible with IndexedDB's
-   * transaction lifetime and therefore must not perform remote or unrelated asynchronous work.
+   * `RepositoryTransactionConflictError`. This includes two writers that both check for an
+   * active claim on a Mint Quote and then insert distinct standalone or batch operation rows.
+   * To stay within IndexedDB's transaction lifetime, callbacks must not perform remote or
+   * unrelated asynchronous work.
    * Use only the scoped repositories passed to the callback and do not nest `withTransaction`.
    */
   withTransaction<T>(fn: (repos: RepositoryTransactionScope) => Promise<T>): Promise<T>;

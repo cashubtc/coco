@@ -208,7 +208,19 @@ more than one local mint operation:
 const operations = await manager.ops.mint.listByQuote({ mintUrl, quoteId });
 ```
 
-Decide how your app wants to handle multiple tracked operations.
+A quote can have many completed withdrawals and one active claim. Check
+`manager.ops.mint.batch.listByQuote({ mintUrl, quoteId })` for batch claims too.
+For BOLT12 and on-chain quotes, wait for a funded balance before preparing the
+next withdrawal. Handle `MintAdmissionError` by resuming an existing operation
+(`quote_busy`) or waiting for more funds (`insufficient_balance`). BOLT11 still
+supports preparation before payment.
+
+When upgrading an existing wallet, close older writers and open it with matching
+versions of core and storage. Uncontested requests keep their IDs. If several
+outstanding requests share a quote, the upgrade retires the conflicting IDs and
+archives the outputs for startup Restore. An empty response deletes the archived
+outputs. Use the canonical quote to prepare a new draw for any remaining value.
+See [Mint recovery](../pages/mint-operations.md#recovery).
 
 Mint operation prepare derives the quote method, unit, request details, and
 method data from the canonical quote. Do not pass sibling `method`, `unit`, or
@@ -353,8 +365,8 @@ available as soft-migration aliases for `SqliteRepositories` and
 
 Custom repository implementations must provide the v2 repository contract:
 
-- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
-  method-aware exact lookup
+- `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and method-aware
+  lookup
 - `MeltQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
   method-aware exact lookup
 - `LegacyMintQuoteRepository` for alpha quotes in v2 only. Remove it when migrating to v3.
@@ -366,6 +378,19 @@ Custom repository implementations must provide the v2 repository contract:
 - `PaymentRequestReceiveAttemptRepository`
 - `HistoryProjectionRepository` read methods only; history is projected from
   operation repositories instead of mutated through an activity table
+
+When upgrading to v3, add `listArchivedOutputs()` and `deleteArchivedOutputs(id)`
+to `MintOperationRepository`. Active Mint Operations and Batch Mint Operations
+reserve their quotes. Make sure
+`withTransaction` serializes two writers checking the same free quote or raises
+`RepositoryTransactionConflictError`, even when they insert into different tables.
+Run `runRepositoryTransactionContract` from `@cashu/coco-adapter-tests` with
+`createSharedRepositories` to exercise this across two repositories over one store.
+
+Follow SQL migration 049 or IndexedDB version 39. Run `migrateLegacyMintRequests`
+from `@cashu/coco-core/adapter` in the upgrade transaction to preserve uncontested
+requests and archive overlapping output sets. Delete each immutable archive row in
+the same transaction as proof import, returning false if already removed.
 
 Incoming payment-request receive state is now persisted under
 `manager.paymentRequests.incoming`. If your app constructs APIs directly or

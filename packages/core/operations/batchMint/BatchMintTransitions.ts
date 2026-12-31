@@ -9,14 +9,14 @@ import { assertOutputProofs } from '../../proofs/OutputProofs.ts';
 import { assertUniformMintOutputKeysets, mintOutputPolicy } from '../../proofs/KeysetSelection.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
-import { assessMintQuoteClaim } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
+import { assessMintQuoteClaimability } from '../../models/MintQuoteClaimability.ts';
 import type { CoreProof } from '../../types.ts';
 import {
   getSecretsFromSerializedOutputData,
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '../../utils.ts';
-import { isTerminalOperation } from '../mint/MintOperation.ts';
+import { hasCurrentMintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type {
   BatchMintMember,
@@ -36,9 +36,8 @@ import type {
 } from './BatchMintTransitionTypes.ts';
 
 /**
- * Admission, Output Allocation and Mint Quote Reservations commit together as `executing`, in exact
- * caller order. Every check reads the caller's scope, so a
- * concurrent standalone claim or batch for the same quote cannot both commit.
+ * Check every member and commit the exact ordered request with its output allocation in one
+ * transaction. The executing batch reserves every member until settlement.
  */
 export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMintResult>(
   async (tx, input) => {
@@ -83,22 +82,31 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
           `Mint quote ${quoteId} uses unit ${quote.unit}, not ${unit}`,
           quoteId,
         );
-      const facts = await tx.mintQuoteClaims.getFacts({ mintUrl, method, quoteId });
-      const standalone = facts.standaloneOperations.find((op) => !isTerminalOperation(op));
-      if (standalone)
+      const facts = await tx.mintQuoteClaims.getFacts(quote);
+      const { active } = facts;
+      if (active && 'quoteId' in active)
         throw new BatchMintAdmissionError(
           'standalone_operation',
-          `Mint quote ${quoteId} is claimed by Mint Operation ${standalone.id} in state ${standalone.state}`,
+          `Mint quote ${quoteId} is claimed by Mint Operation ${active.id} in state ${active.state}`,
           quoteId,
         );
-      const assessment = assessMintQuoteClaim(quote, facts, member.amount);
+      const assessment = assessMintQuoteClaimability(quote, {
+        finalizedAmount: facts.finalizedAmount,
+        requestedAmount: member.amount,
+      });
       if (assessment.status === 'invalid' && method === 'bolt11' && member.amount)
         throw new BatchMintAdmissionError(
           'amount_mismatch',
           `Mint quote ${quoteId} amount does not match requested amount ${member.amount}`,
           quoteId,
         );
-      if (assessment.status !== 'claimable' || !assessment.claimAmount)
+      if (
+        assessment.status !== 'claimable' ||
+        !assessment.claimAmount ||
+        active ||
+        facts.fixedClaimId ||
+        !hasCurrentMintQuoteCheck(quote, facts, input.checks?.get(quoteId))
+      )
         throw new BatchMintAdmissionError(
           'unclaimable',
           `Mint quote ${quoteId} is not claimable${member.amount ? ` for ${member.amount}` : ''}`,
@@ -139,6 +147,21 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
     return { operation, counter: allocation.counter };
   },
 );
+
+/** The exact persisted request is enough for recovery even if a member quote is missing. */
+export const authorizeBatchMintRecovery = defineTransition<
+  { operation: ExecutingBatchMintOperation; saved: boolean },
+  boolean
+>(async (tx, { operation, saved }) => {
+  const current = await requireOperation(tx, operation.id);
+  if (current.state !== 'executing' || !sameRequest(current, operation)) return false;
+  if (!saved) await tx.mintMetadata.assertTrusted(current.mintUrl);
+  for (const { quoteId } of current.members) {
+    const ref = { mintUrl: current.mintUrl, method: current.method, quoteId };
+    await tx.perform(assertOrdinaryChildWork, { kind: 'mint', target: ref, authority: 'resolve' });
+  }
+  return true;
+});
 
 /**
  * Save the complete validated proof set, attributed only to the batch, and finalize atomically.

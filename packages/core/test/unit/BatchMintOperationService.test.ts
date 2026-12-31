@@ -348,6 +348,29 @@ describe('Batch Mint Operations', () => {
       expect(h.mint.batchRequests).toHaveLength(2);
     });
 
+    it('retains the original reservations if key storage fails before a replay', async () => {
+      h.mint.batchBehaviors.push('network');
+      const original = await executePair();
+      const keys = h.repo.keyRingRepository;
+      const readKey = keys.getPersistedKeyPair.bind(keys);
+      keys.getPersistedKeyPair = async () => {
+        keys.getPersistedKeyPair = readKey;
+        throw new Error('Key storage unavailable');
+      };
+      await h.coco.ops.mint.batch.recovery.run();
+      expect(h.mint.batchRequests).toHaveLength(1);
+      expect((await h.coco.ops.mint.batch.get(original.id))?.state).toBe('executing');
+      for (const { quoteId, amount } of original.members) {
+        const quote = { mintUrl: original.mintUrl, method: original.method, quoteId };
+        await expect(h.coco.ops.mint.prepare({ quote, amount })).rejects.toMatchObject({
+          reason: 'quote_busy',
+        });
+      }
+      await h.coco.ops.mint.batch.recovery.run();
+      expect((await h.coco.ops.mint.batch.get(original.id))?.state).toBe('finalized');
+      expect(h.mint.batchRequests).toHaveLength(2);
+    });
+
     it('marks a definitive rejection failed and releases its reservations without fallback', async () => {
       h.mint.batchBehaviors.push({ code: 20007, detail: 'quote expired' });
 
@@ -404,7 +427,7 @@ describe('Batch Mint Operations', () => {
             quote: { mintUrl: h.mint.mintUrl, method: 'bolt11', quoteId: 'a' },
             amount: 10,
           }),
-        ).rejects.toThrow(`already claimed by Batch Mint Operation ${operation.id}`);
+        ).rejects.toMatchObject({ reason: 'quote_busy' });
       });
     }
 
@@ -437,7 +460,7 @@ describe('Batch Mint Operations', () => {
           quote: { mintUrl: h.mint.mintUrl, method: 'bolt11', quoteId: 'b' },
           amount: 20,
         }),
-      ).rejects.toThrow(`already claimed by Batch Mint Operation ${id}`);
+      ).rejects.toMatchObject({ reason: 'quote_busy' });
     };
 
     for (const code of [10002, 11003, 20002, 20006]) {

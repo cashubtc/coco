@@ -23,6 +23,8 @@ export interface MintQuotePoll {
   poll(quoteIds: readonly string[]): Promise<MintQuotePollResult>;
 }
 
+export type BeginMintQuotePoll = () => (snapshot: MintMethodQuoteSnapshot) => void;
+
 export type MintQuotePollFailureCategory =
   | 'network'
   | 'authentication'
@@ -64,6 +66,7 @@ export class MintQuoteBatchPoller {
     private readonly mintAdapter: MintAdapter,
     private readonly capabilities?: MintQuoteBatchCapabilities,
     private readonly logger?: Logger,
+    private readonly beginPoll?: BeginMintQuotePoll,
   ) {}
 
   /** Resolve the endpoint and size together, before the scheduler selects live interests. */
@@ -140,6 +143,7 @@ export class MintQuoteBatchPoller {
     }
 
     let response: MintMethodQuoteSnapshot[];
+    const polled = method !== 'bolt11' ? this.beginPoll?.() : undefined;
     try {
       response = useBatch
         ? await this.mintAdapter.checkMintQuoteBatch(url, method, [...quoteIds])
@@ -160,6 +164,9 @@ export class MintQuoteBatchPoller {
     }
 
     const result = attributeResponse(method, selected, response);
+    for (const outcome of result.outcomes) {
+      if (outcome.status === 'updated') polled?.(outcome.snapshot);
+    }
     const hasDefinitiveBatchFailure =
       result.responseFailures.length > 0 ||
       result.outcomes.some(({ status }) => status === 'failed');
