@@ -354,8 +354,6 @@ export function v2MintWallet() {
     expect: (value: unknown) => { toEqual(expected: unknown): void },
   ) {
     expect(await repo.mintRepository.isTrustedMint(mintUrl)).toEqual(true);
-    const legacy = await repo.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
-    expect(legacy.map((quote) => quote.quoteId)).toEqual(['unpaid']);
     const key = await repo.keyRingRepository.getPersistedKeyPair(pubkey, 'nut20_mint_quote');
     expect(key?.publicKeyHex).toEqual(reusable.pubkey);
     expect(await repo.counterRepository.getCounter(mintUrl, keysetId)).toEqual({

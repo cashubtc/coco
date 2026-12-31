@@ -34,7 +34,6 @@ export {
   SqliteProofRepository,
   SqliteMeltQuoteRepository,
   SqliteMintQuoteRepository,
-  SqliteLegacyMintQuoteRepository,
   SqliteHistoryRepository,
   SqliteSendOperationRepository,
   SqliteMeltOperationRepository,

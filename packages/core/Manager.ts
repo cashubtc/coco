@@ -4,7 +4,6 @@ import { StoredBalanceQueries, type BalanceQueries } from './proofs/BalanceQueri
 import { CashuSendRemote } from './infra/handlers/send/CashuSendRemote.ts';
 import type {
   Repositories,
-  LegacyMintQuoteRepository,
   MintOperationRepository,
   SendOperationRepository,
   MeltOperationRepository,
@@ -85,8 +84,6 @@ import {
 import { PluginHost } from './plugins/PluginHost.ts';
 import type { Plugin, PluginExtensions } from './plugin.ts';
 import { QuoteLifecycle } from './quotes/QuoteLifecycle.ts';
-import { isStatefulMintQuote } from './models/MintQuote.ts';
-import { assessMintQuoteClaimability } from './models/MintQuoteClaimability.ts';
 import {
   RepositoryCoreTransactionRunner,
   type CoreTransactionRunner,
@@ -268,7 +265,6 @@ export class Manager {
   private readonly mintSwapDisposal = new AbortController();
   private readonly meltQuoteWatcher?: MeltQuoteWatcherService;
   private readonly meltSettlementProcessor?: MeltSettlementProcessor;
-  private legacyMintQuoteRepository: LegacyMintQuoteRepository;
   private quoteLifecycle: QuoteLifecycle;
   private readonly proofStateWatcher?: ProofStateWatcherService;
   private historyService: HistoryService;
@@ -374,7 +370,6 @@ export class Manager {
     this.walletService = core.walletService;
     this.walletRestoreService = core.walletRestoreService;
     this.keyRingService = core.keyRingService;
-    this.legacyMintQuoteRepository = core.legacyMintQuoteRepository;
     this.historyService = core.historyService;
     this.paymentRequestService = core.paymentRequestService;
     this.sendOperationService = core.sendOperationService;
@@ -641,8 +636,7 @@ export class Manager {
     // Initialize plugin system (must complete before watchers for extensions to be available)
     await this.initPlugins(plugins);
 
-    // Make legacy quotes visible to startup discovery before any background owner starts.
-    await this.reconcileLegacyMintQuotes();
+    // Restore archived outputs before automatic claiming starts.
     await this.mintOperationService.restoreArchivedOutputs();
 
     // Activate the selected owners once, in the established startup order.
@@ -677,59 +671,6 @@ export class Manager {
 
   async recoverPendingPaymentRequestReceiveAttempts(): Promise<void> {
     await this.paymentRequestReceiveService.recoverPendingAttempts();
-  }
-
-  /**
-   * Import missing canonical BOLT11 quotes without preparing Mint Operations.
-   * Only newly stored quote IDs appear in `reconciled`. Existing quotes are `skipped`.
-   */
-  async reconcileLegacyMintQuotes(
-    mintUrl?: string,
-  ): Promise<{ reconciled: string[]; skipped: string[] }> {
-    const reconciled: string[] = [];
-    const skipped: string[] = [];
-    const quotes = await this.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
-
-    for (const quote of quotes) {
-      const { quoteId } = quote;
-      if (!isStatefulMintQuote(quote) || assessMintQuoteClaimability(quote).status === 'complete') {
-        skipped.push(quoteId);
-        continue;
-      }
-
-      const trusted = await this.mintService.isTrustedMint(quote.mintUrl);
-      if (!trusted) {
-        this.logger.debug('Skipping legacy mint quote reconciliation for untrusted mint', {
-          mintUrl: quote.mintUrl,
-          quoteId,
-        });
-        skipped.push(quoteId);
-        continue;
-      }
-
-      try {
-        if (await this.quoteLifecycle.importLegacyMintQuote(quote)) {
-          reconciled.push(quoteId);
-        } else {
-          skipped.push(quoteId);
-        }
-      } catch (err) {
-        this.logger.warn('Failed to reconcile legacy mint quote', {
-          mintUrl: quote.mintUrl,
-          quoteId,
-          err,
-        });
-        skipped.push(quoteId);
-      }
-    }
-
-    this.logger.info('Legacy mint quote reconciliation completed', {
-      mintUrl,
-      reconciled: reconciled.length,
-      skipped: skipped.length,
-    });
-
-    return { reconciled, skipped };
   }
 
   /**
@@ -796,7 +737,6 @@ export class Manager {
     tokenService: TokenService;
     walletRestoreService: WalletRestoreService;
     keyRingService: KeyRingService;
-    legacyMintQuoteRepository: LegacyMintQuoteRepository;
     quoteLifecycle: QuoteLifecycle;
     historyService: HistoryService;
     paymentRequestService: PaymentRequestService;
@@ -1032,8 +972,6 @@ export class Manager {
 
     const historyService = new HistoryService(repositories.historyRepository, this.eventBus);
 
-    const legacyMintQuoteRepository = repositories.legacyMintQuoteRepository;
-
     const paymentRequestLogger = this.getChildLogger('PaymentRequestService');
     const paymentRequestService = new PaymentRequestService(
       sendOperationService,
@@ -1071,7 +1009,6 @@ export class Manager {
       tokenService,
       walletRestoreService,
       keyRingService,
-      legacyMintQuoteRepository,
       quoteLifecycle,
       historyService,
       paymentRequestService,

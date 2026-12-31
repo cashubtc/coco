@@ -218,19 +218,6 @@ export interface MintQuoteRepository {
 }
 
 /**
- * Persistence contract for legacy mint quotes.
- *
- * @remarks
- * Unstable repository contract starting with v3: minor or major releases may introduce
- * breaking changes with adapter migration notes. Patch releases preserve compatibility.
- *
- * @see {@link https://github.com/cashubtc/coco/blob/master/packages/core/README.md#repository-compatibility | Repository compatibility policy}
- */
-export interface LegacyMintQuoteRepository {
-  getPendingLegacyMintQuotes(mintUrl?: string): Promise<MintQuote[]>;
-}
-
-/**
  * Stores canonical melt quotes.
  *
  * Public melt quote identity is methodless: `{ mintUrl, quoteId }` after mint URL normalization.
@@ -564,7 +551,6 @@ interface RepositoriesBase {
   keysetRepository: KeysetRepository;
   proofRepository: ProofRepository;
   mintQuoteRepository: MintQuoteRepository;
-  legacyMintQuoteRepository: LegacyMintQuoteRepository;
   meltQuoteRepository: MeltQuoteRepository;
   historyRepository: HistoryProjectionRepository;
   sendOperationRepository: SendOperationRepository;

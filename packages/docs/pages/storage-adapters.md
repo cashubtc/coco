@@ -28,6 +28,13 @@ Normal setup and use of the supplied adapters retain semantic versioning guarant
 or upgrading a custom adapter, read the
 [repository compatibility policy](https://github.com/cashubtc/coco/blob/master/packages/core/README.md#repository-compatibility).
 
+### Upgrading mint quote storage to Coco v3
+
+Remove `legacyMintQuoteRepository` from the root repositories and transaction scopes.
+Keep `mintQuoteRepository` for canonical Mint Quotes. No schema change is required.
+If you still have [outstanding alpha quotes](../starting/migrating-from-alpha.md#existing-wallet-data-and-migrations),
+resolve them in Coco v2 before upgrading.
+
 ### Preserving spending authority
 
 For a Cashu v3 proof (keyset prefix `02`), `secret` is a public point. The Wallet also needs

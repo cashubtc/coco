@@ -39,7 +39,7 @@ create history by itself; history starts when an operation exists.
 - Replace removed quote waiters and old quote events with canonical quote events
   plus operation events.
 - Update React hook calls that used quote lookup helpers or import helpers.
-- If you use a custom repository implementation, implement the current
+- If you use a custom repository implementation, implement the v2
   repository aggregate before opening existing wallet data with v2.
 - If your app needs v1-style manual settlement, disable the default melt watcher
   and settlement processor in `initializeCoco()`. This stops ongoing background
@@ -343,9 +343,13 @@ manager.on('send:pending', ({ mintUrl, operationId, operation, token }) => {
 The bundled adapters migrate existing data automatically:
 
 - canonical mint quote rows are backfilled from mint operations
-- old mint quote rows remain readable through the legacy reconciliation path
 - melt quote rows become method-aware canonical quote rows
 - operation quote lookups become method-aware
+
+Coco v2 imports standalone BOLT11 quotes inherited from the alpha releases.
+This import was removed in v3. If your wallet still depends on those rows, follow the
+[alpha migration steps](./migrating-from-alpha.md#existing-wallet-data-and-migrations)
+before opening it with v3.
 
 The SQLite adapter packages now expose a narrower public surface for the major
 release. Import `SqliteRepositories` from the runtime-specific package
@@ -359,15 +363,14 @@ For Expo, `ExpoSqliteRepositories` and `ExpoSqliteRepositoriesOptions` remain
 available as soft-migration aliases for `SqliteRepositories` and
 `SqliteRepositoriesOptions`.
 
-Custom repository implementations must provide the current repository contract:
+Custom repository implementations must provide the v2 repository contract:
 
 - `MintQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and method-aware
   lookup
 - `MeltQuoteRepository` with `{ mintUrl, quoteId }` identity helpers and
   method-aware exact lookup
-- `LegacyMintQuoteRepository` for startup reconciliation of old mint quote rows
-- `MintOperationRepository` with method-aware `getByQuoteId(...)`,
-  `listArchivedOutputs()` and `deleteArchivedOutputs(id)`
+- `LegacyMintQuoteRepository` for alpha quotes in v2 only. Remove it when migrating to v3.
+- method-aware `MintOperationRepository.getByQuoteId(...)`
 - `ProofRepository` methods that accept `ProofUnitFilter`, plus stored
   `CoreProof.unit`
 - `ReceiveOperationRepository.getByPaymentRequestAttemptId(...)`
@@ -376,7 +379,9 @@ Custom repository implementations must provide the current repository contract:
 - `HistoryProjectionRepository` read methods only; history is projected from
   operation repositories instead of mutated through an activity table
 
-Active Mint Operations and Batch Mint Operations reserve their quotes. Make sure
+When upgrading to v3, add `listArchivedOutputs()` and `deleteArchivedOutputs(id)`
+to `MintOperationRepository`. Active Mint Operations and Batch Mint Operations
+reserve their quotes. Make sure
 `withTransaction` serializes two writers checking the same free quote or raises
 `RepositoryTransactionConflictError`, even when they insert into different tables.
 Run `runRepositoryTransactionContract` from `@cashu/coco-adapter-tests` with

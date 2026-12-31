@@ -26,7 +26,7 @@ import type { Plugin, PluginContext } from '../../plugin';
 import type { CoreProof, MintInfo } from '../../types';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 
-const retiredControls = [
+const retiredManagerMethods = [
   'enableMintOperationWatcher',
   'disableMintOperationWatcher',
   'enableMeltQuoteWatcher',
@@ -40,9 +40,12 @@ const retiredControls = [
   'enableMintSwapOperationProcessor',
   'disableMintSwapOperationProcessor',
   'requeuePaidMintQuotes',
+  'reconcileLegacyMintQuotes',
 ] as const;
 type AssertNever<T extends never> = T;
-type NoPublicOwnerControls = AssertNever<Extract<keyof Manager, (typeof retiredControls)[number]>>;
+type NoRetiredManagerMethods = AssertNever<
+  Extract<keyof Manager, (typeof retiredManagerMethods)[number]>
+>;
 type NoManualActivation = AssertNever<Extract<keyof Manager, 'initPlugins'>>;
 type NoMintRequeueEvent = AssertNever<Extract<keyof CoreEvents, 'mint-op:requeue'>>;
 type NoMintRequeueOptions = AssertNever<
@@ -287,99 +290,60 @@ describe('initializeCoco', () => {
       expect(initSpy).toHaveBeenCalled();
     });
 
-    it('should dispose a partially initialized Manager when startup fails', async () => {
-      const originalReconcile = repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes;
-      const startupError = new Error('legacy quote reconciliation failed');
-      const onDispose = mock(async () => {});
-      repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = mock(async () => {
-        throw startupError;
+    describe('startup recovery failure', () => {
+      const startupError = new Error('Failed to read Send Operations');
+
+      beforeEach(() => {
+        repositories.sendOperationRepository.getByState = async () => {
+          throw startupError;
+        };
       });
 
-      try {
-        await createManager({
-          ...baseConfig,
-          ...disabledRuntime,
-          plugins: [
-            {
-              name: 'cleanup-observer',
-              onDispose,
-            },
-          ],
-        });
-        throw new Error('expected initialization to fail');
-      } catch (error) {
-        expect(error).toBeInstanceOf(CocoInitializationError);
-        expect((error as CocoInitializationError).cleanupState).toBe('confirmed');
-        expect((error as CocoInitializationError).cause).toBe(startupError);
-      } finally {
-        repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = originalReconcile;
+      async function getInitializationError(plugin: Plugin): Promise<CocoInitializationError> {
+        try {
+          await createManager({ ...baseConfig, ...disabledRuntime, plugins: [plugin] });
+        } catch (error) {
+          if (error instanceof CocoInitializationError) return error;
+          throw error;
+        }
+        throw new Error('Expected initialization to fail');
       }
 
-      expect(onDispose).toHaveBeenCalledTimes(1);
-    });
-
-    it('should report when partial initialization cleanup fails', async () => {
-      const originalDispose = Manager.prototype.dispose;
-      const cleanupError = new Error('cleanup failed');
-      const originalReconcile = repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes;
-      const dispose = mock(async () => {
-        throw cleanupError;
-      });
-      repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = mock(async () => {
-        throw new Error('legacy quote reconciliation failed');
-      });
-      Manager.prototype.dispose = dispose;
-
-      try {
-        await createManager({
-          ...baseConfig,
-          ...disabledRuntime,
-        });
-        throw new Error('expected initialization to fail');
-      } catch (error) {
-        expect(error).toBeInstanceOf(CocoInitializationError);
-        expect((error as CocoInitializationError).cleanupState).toBe('unconfirmed');
-        expect((error as CocoInitializationError).cause).toBeInstanceOf(AggregateError);
-      } finally {
-        repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = originalReconcile;
-        Manager.prototype.dispose = originalDispose;
-      }
-
-      expect(dispose).toHaveBeenCalledTimes(1);
-    });
-
-    it('should report plugin cleanup failures as unconfirmed initialization cleanup', async () => {
-      const originalReconcile = repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes;
-      const originalConsoleError = console.error;
-      const startupError = new Error('legacy quote reconciliation failed');
-      const cleanupError = new Error('plugin cleanup failed');
-      console.error = mock(() => {});
-      repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = mock(async () => {
-        throw startupError;
+      it('disposes the partially initialized Manager and preserves the startup error', async () => {
+        const onDispose = mock(async () => {});
+        const error = await getInitializationError({ name: 'cleanup-observer', onDispose });
+        expect(error.cleanupState).toBe('confirmed');
+        expect(error.cause).toBe(startupError);
+        expect(onDispose).toHaveBeenCalledTimes(1);
       });
 
-      try {
-        await createManager({
-          ...baseConfig,
-          ...disabledRuntime,
-          plugins: [
-            {
+      it.each(['onDispose', 'onReady cleanup'] as const)(
+        'reports unconfirmed cleanup when the plugin %s fails',
+        async (hook) => {
+          const cleanupError = new Error('Plugin cleanup failed');
+          const failCleanup = () => {
+            throw cleanupError;
+          };
+          const originalConsoleError = console.error;
+          console.error = mock(() => {});
+          try {
+            const error = await getInitializationError({
               name: 'failing-cleanup',
-              onDispose: () => {
-                throw cleanupError;
-              },
-            },
-          ],
-        });
-        throw new Error('expected initialization to fail');
-      } catch (error) {
-        expect(error).toBeInstanceOf(CocoInitializationError);
-        expect((error as CocoInitializationError).cleanupState).toBe('unconfirmed');
-        expect((error as CocoInitializationError).cause).toBeInstanceOf(AggregateError);
-      } finally {
-        repositories.legacyMintQuoteRepository.getPendingLegacyMintQuotes = originalReconcile;
-        console.error = originalConsoleError;
-      }
+              ...(hook === 'onDispose'
+                ? { onDispose: failCleanup }
+                : { onReady: () => failCleanup }),
+            });
+            expect(error.cleanupState).toBe('unconfirmed');
+            expect(error.cause).toBeInstanceOf(AggregateError);
+            const [startup, cleanup] = (error.cause as AggregateError).errors;
+            expect(startup).toBe(startupError);
+            expect(cleanup).toBeInstanceOf(AggregateError);
+            expect(cleanup.errors).toContain(cleanupError);
+          } finally {
+            console.error = originalConsoleError;
+          }
+        },
+      );
     });
 
     it('should expose the dedicated payment requests api', async () => {
@@ -1060,14 +1024,14 @@ describe('initializeCoco', () => {
   }
 
   describe('watchers and processors configuration', () => {
-    it('retires runtime owner controls and direct construction', async () => {
+    it('excludes retired Manager methods and direct construction', async () => {
       // @ts-expect-error Managers are created through Manager.create() or initializeCoco().
       const construct = () => new Manager(baseConfig);
       void construct;
 
       const manager = await Manager.create(baseConfig);
       managers.push(manager);
-      for (const control of retiredControls) expect(control in manager).toBe(false);
+      for (const method of retiredManagerMethods) expect(method in manager).toBe(false);
     });
     it.each([...components])('does not start %s when it is disabled', async (name) => {
       const manager = await createManager({ ...baseConfig, ...disabling(name) });

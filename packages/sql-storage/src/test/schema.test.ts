@@ -1421,6 +1421,12 @@ async function insertMintRows(db: SqlDatabase, tables: Record<string, object[]>)
   }
 }
 
+async function checkLegacyMintQuotes(db: SqlDatabase, wallet: ReturnType<typeof v2MintWallet>) {
+  expect(await db.all('SELECT * FROM coco_cashu_mint_quotes')).toEqual(
+    wallet.tables.coco_cashu_mint_quotes,
+  );
+}
+
 it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () => {
   const legacy = new Database(':memory:');
   let reopened: Database | undefined;
@@ -1432,6 +1438,7 @@ it('reopens the v2.0.1 Mint Operation fixture at SQL migration 037', async () =>
     expect(await db.all('SELECT * FROM coco_cashu_proofs')).toMatchObject(
       wallet.tables.coco_cashu_proofs,
     );
+    await checkLegacyMintQuotes(db, wallet);
     const rows = await db.all<V2MintRow>('SELECT * FROM coco_cashu_mint_operations');
     await wallet.check(rows, new SqlStorageRepositories({ database: db }), expect);
   } finally {
@@ -1449,6 +1456,7 @@ it('upgrades SQL 037 and preserves uncontested requests and archives overlaps ac
     const upgrade = async (storage: SqlDatabase) => {
       const repo = new SqlStorageRepositories({ database: storage });
       await repo.init();
+      await checkLegacyMintQuotes(storage, wallet);
       await wallet.checkUpgrade(repo, expect);
     };
     await upgrade(db);
@@ -1475,6 +1483,7 @@ itWithDatabase(
       expect((await repo.mintOperationRepository.getById(id))?.state).toBe('pending');
     await db.exec('DROP TRIGGER interrupt_archive');
     await repo.init();
+    await checkLegacyMintQuotes(db, wallet);
     await wallet.checkUpgrade(repo, expect);
   },
 );
