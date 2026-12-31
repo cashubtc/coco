@@ -249,7 +249,7 @@ export class MintAdmissionError extends Error {
 }
 
 /**
- * Why `ops.mint.batch.execute` rejected a group before persisting anything. Untrusted mints reject
+ * Why `ops.mint.batch.execute` rejected a group before reserving any member. Untrusted mints reject
  * with `UnknownMintError`, missing or non-owned quote keys with `MintQuoteKeyError`, and quotes
  * coordinated by an active Mint Swap with `MintSwapChildOperationError`.
  */
@@ -265,7 +265,7 @@ export type BatchMintAdmissionReason =
   | 'unclaimable'
   | 'standalone_operation';
 
-/** A Batch Mint group failed admission; nothing was persisted and nothing was sent. */
+/** A Batch Mint group failed admission before allocation or submission of the issuance request. */
 export class BatchMintAdmissionError extends Error {
   constructor(
     readonly reason: BatchMintAdmissionReason,

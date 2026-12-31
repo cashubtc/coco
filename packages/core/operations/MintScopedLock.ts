@@ -15,6 +15,15 @@ type LockQueue = {
 export class MintScopedLock {
   private readonly queues = new Map<string, LockQueue>();
 
+  async run<T>(mintUrl: string, work: () => Promise<T>): Promise<T> {
+    const release = await this.acquire(mintUrl);
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
   async acquire(mintUrl: string): Promise<() => void> {
     let queue = this.queues.get(mintUrl);
     if (!queue) {

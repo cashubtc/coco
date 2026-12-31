@@ -30,9 +30,9 @@ import {
   getSecretsFromSerializedOutputData,
   normalizeMintUrl,
 } from '../../utils.ts';
-import { MintScopedLock } from '../MintScopedLock.ts';
+import type { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
-import { checkMintQuoteRemainder, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
+import { MintQuoteAdmission, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import type { MintMethod } from '../mint/MintMethodHandler.ts';
 import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { BatchMintOperation, ExecutingBatchMintOperation } from './BatchMintOperation.ts';
@@ -94,7 +94,7 @@ export interface BatchMintOperationServiceDependencies {
   transactionRunner: CoreTransactionRunner;
   batchMintQueries: Pick<BatchMintOperationRepository, 'getById' | 'listByQuote' | 'listInFlight'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
-  quoteLifecycle: Pick<QuoteLifecycle, 'refreshMintQuoteForClaim'>;
+  quoteLifecycle: Pick<QuoteLifecycle, 'getMintQuoteForAdmission' | 'mintQuoteFreshness'>;
   mintService: Pick<
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
@@ -115,20 +115,23 @@ export interface BatchMintOperationServiceDependencies {
  * only ever send that persisted request, and never fall back to standalone Mint Operations.
  */
 export class BatchMintOperationService {
-  private readonly mintScopedLock: MintScopedLock;
+  private readonly quoteAdmission: MintQuoteAdmission;
   private readonly operationIdLock: OperationIdLock;
   private recoveryInProgress = false;
   /** Mint-and-method groups whose batch endpoint proved incompatible during this Coco Session. */
   private readonly unavailableMethodsByMint = new Map<string, Set<MintMethod>>();
 
   constructor(private readonly dependencies: BatchMintOperationServiceDependencies) {
-    this.mintScopedLock = dependencies.mintScopedLock ?? new MintScopedLock();
+    this.quoteAdmission = new MintQuoteAdmission(
+      dependencies.quoteLifecycle,
+      dependencies.mintScopedLock,
+    );
     this.operationIdLock = dependencies.operationIdLock ?? new OperationIdLock();
   }
 
   /**
-   * Admit, prepare and submit one exact NUT-29 request. Admission failures reject before anything
-   * is persisted. An ambiguous outcome returns the operation still `executing`.
+   * Admit, prepare and submit one exact NUT-29 request. Quote checks can update accounting, but
+   * failed admission leaves no reservation or allocation. An ambiguous outcome stays `executing`.
    */
   async execute(
     input: ExecuteBatchMintInput,
@@ -310,39 +313,43 @@ export class BatchMintOperationService {
     const checks = new Map(checked);
     for (const { quote, facts } of snapshot) {
       if (!facts) continue;
-      const check = await checkMintQuoteRemainder(this.dependencies.quoteLifecycle, quote, facts);
+      const check = await this.quoteAdmission.check(quote, facts);
       if (check) checks.set(quote.quoteId, check);
     }
     const quotes = snapshot.map((member) => member.quote);
     const unit = quotes[0]!.unit;
-    // Serializes same-mint preparation, as Mint preparation does. Not required for correctness.
-    const release = await this.mintScopedLock.acquire(mintUrl);
-    try {
-      const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(mintUrl);
-      const activeKeys = selectActiveOutputKeyset(
-        mintUrl,
-        unit,
-        metadata.keysets,
-        mintOutputPolicy(quotes),
-      );
-      const seed = await this.dependencies.loadSeed();
-      const now = Date.now();
-      return await this.dependencies.transactionRunner.run((tx) =>
-        tx.perform(admitBatchMint, {
-          operationId,
+    return this.quoteAdmission.admit(
+      mintUrl,
+      checks,
+      async () => {
+        const metadata = await this.dependencies.mintService.refreshAndCommitIfStale(mintUrl);
+        const activeKeys = selectActiveOutputKeyset(
           mintUrl,
-          method,
           unit,
-          members: input.members,
-          checks,
-          activeKeys,
-          seed,
-          now,
-        }),
-      );
-    } finally {
-      release();
-    }
+          metadata.keysets,
+          mintOutputPolicy(quotes),
+        );
+        const seed = await this.dependencies.loadSeed();
+        return { activeKeys, seed };
+      },
+      ({ activeKeys, seed }) => {
+        const now = Date.now();
+        return this.dependencies.transactionRunner.run((tx) =>
+          tx.perform(admitBatchMint, {
+            operationId,
+            mintUrl,
+            method,
+            unit,
+            members: input.members,
+            checks,
+            activeKeys,
+            seed,
+            now,
+          }),
+        );
+      },
+      checked ? 'automatic-batch' : 'ordinary',
+    );
   }
 
   /** Send exactly the persisted request through cashu-ts and settle its outcome. */
@@ -426,8 +433,10 @@ export class BatchMintOperationService {
     let result;
     try {
       const now = Date.now();
-      result = await this.dependencies.transactionRunner.run((tx) =>
-        tx.perform(applyBatchMintResult, { operation, proofs, now }),
+      result = await this.quoteAdmission.commit(operation, () =>
+        this.dependencies.transactionRunner.run((tx) =>
+          tx.perform(applyBatchMintResult, { operation, proofs, now }),
+        ),
       );
     } catch (error) {
       return this.defer(operation, message(error));
@@ -455,12 +464,14 @@ export class BatchMintOperationService {
     code?: string,
   ): Promise<BatchMintOperation> {
     const now = Date.now();
-    const result = await this.dependencies.transactionRunner.run((tx) =>
-      tx.perform(failBatchMint, {
-        operationId: operation.id,
-        failure: { reason, ...(code ? { code } : {}), observedAt: now },
-        now,
-      }),
+    const result = await this.quoteAdmission.commit(operation, () =>
+      this.dependencies.transactionRunner.run((tx) =>
+        tx.perform(failBatchMint, {
+          operationId: operation.id,
+          failure: { reason, ...(code ? { code } : {}), observedAt: now },
+          now,
+        }),
+      ),
     );
     if (result.changed && result.operation.state === 'failed')
       this.dependencies.eventBus.emit('batch-mint-op:failed', {

@@ -68,8 +68,9 @@ export class MintOpsApi<TSupported extends MintMethod = DefaultSupportedMintMeth
   /**
    * Reserves a canonical quote and persists its output plan as a pending Mint Operation.
    * BOLT11 allows exact-amount preparation before payment. Reusable quotes require enough
-   * confirmed value for this draw. A MintAdmissionError with reason `quote_busy` or
-   * `insufficient_balance` leaves the operation history and allocation counter unchanged.
+   * confirmed value for this draw. Coco contacts the mint unless it verified the accounting
+   * less than 30 seconds ago in this session and no settlement has intervened. A failed
+   * check, `quote_busy` or `insufficient_balance` leaves operation history and counters unchanged.
    */
   async prepare(input: PrepareMintInput<TSupported>): Promise<PendingMintOperation> {
     return this.mintOperationService.prepare(input.quote, Amount.from(input.amount));

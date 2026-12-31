@@ -153,7 +153,7 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
     expect(checked('sibling-b')).toHaveLength(1);
   });
 
-  it('refreshes an archived quote with no local issuance history before preparing a replacement', async () => {
+  function archiveWithoutHistory() {
     onlyReusableQuote();
     database.run("DELETE FROM coco_cashu_mint_operations WHERE id='finalized'");
     database.run('DELETE FROM coco_cashu_proofs');
@@ -161,10 +161,61 @@ describe('Upgrading outstanding v2 Mint Operations', () => {
       "UPDATE coco_cashu_canonical_mint_quotes SET amountIssued = '0' WHERE quoteId='reusable'",
     );
     wallet.sign('sibling-a');
+  }
+
+  it('refreshes an archived quote with no local issuance history before preparing a replacement', async () => {
+    archiveWithoutHistory();
     const h = await open();
+    const submit = mint.requests.findIndex(({ path }) => path === '/v1/mint/bolt12');
+    // The successful post-Restore observation covers preparation. Execution still checks again.
+    expect(
+      mint.requests
+        .slice(0, submit)
+        .filter(({ path }) => path === '/v1/mint/quote/bolt12/reusable'),
+    ).toHaveLength(2);
     expect(mint.quotes.get('reusable')!.amountIssued).toBe(20);
     expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
     expect(await h.coco.ops.mint.listInFlight()).toHaveLength(0);
+  });
+
+  it('claims only 12 sats after restoring 8 when the first quote check returns 503', async () => {
+    archiveWithoutHistory();
+    mint.checkQuoteResponse = () => {
+      mint.checkQuoteResponse = undefined;
+      return Response.json({ error: 'unavailable' }, { status: 503 });
+    };
+    const h = await open();
+    expect(await h.coco.ops.mint.listByQuote(reusable)).toMatchObject([
+      { amount: Amount.from(12), state: 'finalized' },
+    ]);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
+    expect(submissions()).toHaveLength(1);
+    expect(checked('sibling-a')).toHaveLength(1);
+  });
+
+  it('leaves the quote free across restarts while the mint cannot confirm the restored draw', async () => {
+    archiveWithoutHistory();
+    mint.quoteCheckBehavior = 'unavailable';
+    for (let session = 0; session < 2; session++) {
+      const h = await open();
+      expect(await archived(h)).toEqual([]);
+      expect(await h.coco.ops.mint.listByQuote(reusable)).toEqual([]);
+      expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(8);
+      expect((await h.repo.counterRepository.getCounter(mintUrl, mint.keysetId()))?.counter).toBe(
+        9,
+      );
+      expect(submissions()).toEqual([]);
+      expect(checked('sibling-a')).toHaveLength(1);
+    }
+
+    mint.quoteCheckBehavior = 'ok';
+    const h = await open();
+    expect(await h.coco.ops.mint.listByQuote(reusable)).toMatchObject([
+      { amount: Amount.from(12), state: 'finalized' },
+    ]);
+    expect((await h.coco.wallet.balances.total()).spendable.toNumber()).toBe(20);
+    expect(submissions()).toHaveLength(1);
+    expect(checked('sibling-a')).toHaveLength(1);
   });
 
   async function seedIssuedBatch() {

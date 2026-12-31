@@ -27,9 +27,9 @@ export interface BatchMintRecoveryApi {
  * Explicit Batch Mint Operations: one atomic NUT-29 issuance for an exact ordered group of Mint
  * Quotes from one trusted mint, method and unit.
  *
- * `execute` rejects every admission failure before persisting anything and never falls back to
- * standalone Mint Operations. Members keep their own `type: 'mint'` history entries; the batch
- * publishes `batch-mint-op:*` events instead of `mint-op:*` events.
+ * `execute` rejects admission failures before reserving quotes or allocating outputs. It never
+ * falls back to standalone Mint Operations. Members keep their own `type: 'mint'` history entries.
+ * The batch publishes `batch-mint-op:*` events instead of `mint-op:*` events.
  */
 export class BatchMintOpsApi {
   readonly recovery: BatchMintRecoveryApi = {
@@ -39,8 +39,9 @@ export class BatchMintOpsApi {
   constructor(private readonly service: BatchMintOperationService) {}
 
   /**
-   * Reserve every member together and submit one exact NUT-29 request. A busy member
-   * rejects the whole group before output allocation. Resolves `finalized` on issuance,
+   * Reserve every member together and submit one exact NUT-29 request. Coco verifies reusable
+   * balances before choosing amounts, reusing checks for less than 30 seconds in this session.
+   * A busy member or failed check rejects the group before allocation. Resolves `finalized` on issuance,
    * `failed` on confirmed non-issuance, or `executing` with all reservations intact while the
    * outcome is ambiguous. Use `recovery.run()` to resume it.
    */

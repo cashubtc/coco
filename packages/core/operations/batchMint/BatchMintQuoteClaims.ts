@@ -1,6 +1,7 @@
 import type { Logger } from '../../logging/Logger.ts';
 import type { MintService } from '../../services/MintService.ts';
 import type { AvailableMintClaim, MintOperationService } from '../mint/MintOperationService.ts';
+import { DeferredMintQuoteClaim } from '../mint/MintQuoteAdmission.ts';
 import type { BatchMintOperationService } from './BatchMintOperationService.ts';
 
 export interface BatchMintQuoteClaimsDependencies {
@@ -53,6 +54,7 @@ export class BatchMintQuoteClaims {
           continue;
         }
         const checks = new Map(chunk.map(({ quoteId, check }) => [quoteId, check]));
+        let deferred: string | undefined;
         try {
           const operation = await batchMintOperations.execute(
             {
@@ -64,6 +66,7 @@ export class BatchMintQuoteClaims {
           );
           if (operation.state !== 'failed') continue;
         } catch (error) {
+          if (error instanceof DeferredMintQuoteClaim) deferred = error.quoteId;
           this.dependencies.logger?.warn('Automatic Batch Mint claim was not admitted', {
             mintUrl,
             method,
@@ -71,7 +74,9 @@ export class BatchMintQuoteClaims {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        for (const claim of chunk) fallback(claim);
+        for (const claim of chunk) {
+          if (claim.quoteId !== deferred) fallback(claim);
+        }
       }
     }
   }

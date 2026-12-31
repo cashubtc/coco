@@ -142,6 +142,8 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     // The locally finalized amount changes even though the canonical observation does not.
     h.mint.onQuoteChecked = async () => {
       h.mint.onQuoteChecked = undefined;
+      // An explicit check can complete independently of the outstanding admission poll.
+      await h.coco.quotes.mint.refresh(ref());
       await h.coco.ops.mint.execute(await prepare(10));
     };
     await expect(prepare(10)).rejects.toMatchObject({ reason: 'insufficient_balance' });

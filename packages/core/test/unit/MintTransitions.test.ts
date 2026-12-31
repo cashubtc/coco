@@ -41,12 +41,37 @@ const quoteKey = {
   purpose: 'nut20_mint_quote' as const,
 };
 const methods = ['bolt11', 'bolt12', 'onchain'] as const;
+const reusableQuotes = {
+  bolt12: mintQuoteFromBolt12Fixture(mintUrl, {
+    quote: 'bolt12',
+    request: 'lno1test',
+    amount: Amount.from(20),
+    unit: 'sat',
+    pubkey: quoteKey.publicKeyHex,
+    amount_paid: Amount.from(8),
+    amount_issued: Amount.zero(),
+    expiry: 1,
+  }),
+  onchain: mintQuoteFromOnchainFixture(mintUrl, {
+    quote: 'onchain',
+    request: 'bc1qtest',
+    unit: 'sat',
+    pubkey: quoteKey.publicKeyHex,
+    amount_paid: Amount.from(8),
+    amount_issued: Amount.zero(),
+    expiry: 1,
+  }),
+};
 function input(
   operationId = 'mint-1',
   method: PrepareMintInput['method'] = 'bolt11',
 ): PrepareMintInput {
   return {
     operationId,
+    check:
+      method === 'bolt11'
+        ? undefined
+        : { quote: reusableQuotes[method], finalizedAmount: Amount.zero() },
     mintUrl,
     method,
     quoteId: method,
@@ -118,32 +143,31 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
         expiry: 1,
       }),
     );
-    await repositories.mintQuoteRepository.upsertMintQuote(
-      mintQuoteFromBolt12Fixture(mintUrl, {
-        quote: 'bolt12',
-        request: 'lno1test',
-        amount: Amount.from(20),
-        unit: 'sat',
-        pubkey: quoteKey.publicKeyHex,
-        amount_paid: Amount.from(8),
-        amount_issued: Amount.zero(),
-        expiry: 1,
-      }),
-    );
-    await repositories.mintQuoteRepository.upsertMintQuote(
-      mintQuoteFromOnchainFixture(mintUrl, {
-        quote: 'onchain',
-        request: 'bc1qtest',
-        unit: 'sat',
-        pubkey: quoteKey.publicKeyHex,
-        amount_paid: Amount.from(8),
-        amount_issued: Amount.zero(),
-        expiry: 1,
-      }),
-    );
+    for (const quote of Object.values(reusableQuotes))
+      await repositories.mintQuoteRepository.upsertMintQuote(quote);
     runner = new RepositoryCoreTransactionRunner(repositories);
   });
   afterEach(() => database?.close());
+
+  it('requires matching accounting and local issuance even on the first reusable draw', async () => {
+    const plan = input('first', 'bolt12');
+    const quote = reusableQuotes.bolt12;
+    for (const check of [
+      undefined,
+      { quote: { ...quote, amountPaid: Amount.from(10) }, finalizedAmount: Amount.zero() },
+      { quote, finalizedAmount: Amount.from(1) },
+    ]) {
+      await expect(
+        runner.run((tx) => tx.perform(prepareMint, { ...plan, check })),
+      ).rejects.toMatchObject({
+        reason: 'insufficient_balance',
+      });
+    }
+    expect(await repositories.mintOperationRepository.getById(plan.operationId)).toBeNull();
+    expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter ?? 0).toBe(
+      0,
+    );
+  });
 
   async function executing(method: PrepareMintInput['method'] = 'bolt11', id = 'mint-1') {
     await runner.run((tx) => tx.perform(prepareMint, input(id, method)));

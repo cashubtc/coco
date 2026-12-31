@@ -21,6 +21,29 @@ export interface MintQuoteObservationResolution {
   disposition: MintQuoteObservationDisposition;
 }
 
+/** Unversioned repeats are stale for writes but still confirm the same accounting on a poll. */
+export function confirmsMintQuoteAccounting(
+  incoming: MintQuote,
+  canonical: MintQuote,
+  disposition: MintQuoteObservationDisposition,
+): boolean {
+  if (
+    disposition === 'ignored-invalid-background' ||
+    disposition === 'ignored-conflicting-accounting'
+  )
+    return false;
+  if (
+    disposition === 'ignored-stale' &&
+    incoming.remoteUpdatedAt !== null &&
+    canonical.remoteUpdatedAt !== null
+  )
+    return false;
+  return (
+    incoming.amountPaid.equals(canonical.amountPaid) &&
+    incoming.amountIssued.equals(canonical.amountIssued)
+  );
+}
+
 function equalOptionalAmount(
   left: AmountLike | null | undefined,
   right: AmountLike | null | undefined,

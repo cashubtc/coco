@@ -52,7 +52,12 @@ import type {
 } from '../operations/mint/MintMethodHandler';
 import type { MeltQuoteRef, MintQuoteRef, QuoteIdentity } from '../models/QuoteIdentity';
 import { normalizeBolt11MintQuoteAccounting } from './Bolt11MintQuoteAccounting.ts';
-import { matchesMintQuoteIdentity, resolveMintQuoteObservation } from './MintQuoteObservation.ts';
+import {
+  confirmsMintQuoteAccounting,
+  matchesMintQuoteIdentity,
+  resolveMintQuoteObservation,
+} from './MintQuoteObservation.ts';
+import { MintQuoteFreshness } from './MintQuoteFreshness.ts';
 import { assessMintQuoteClaimability } from '../models/MintQuoteClaimability.ts';
 
 function serializeMeltChange(change: MeltQuote['change']): NonNullable<MeltQuote['change']> {
@@ -154,6 +159,7 @@ export interface QuoteLifecycleDeps {
 }
 
 export class QuoteLifecycle {
+  readonly mintQuoteFreshness = new MintQuoteFreshness();
   private readonly mintHandlerProvider: MintHandlerProvider;
   private readonly meltHandlerProvider: MeltHandlerProvider;
   private readonly mintQuoteRepository: MintQuoteRepository;
@@ -197,55 +203,67 @@ export class QuoteLifecycle {
   }
 
   private async refreshResolvedMintQuote(
-    existingQuote: MintQuote,
+    existing: MintQuote,
     defer?: DeferPublication,
+    purpose: 'observe' | 'claim' = 'observe',
   ): Promise<MintQuote> {
-    const handler = this.mintHandlerProvider.get(existingQuote.method);
-    const refreshed = await handler.fetchRemoteQuote({
-      ...this.buildDeps(),
-      quote: existingQuote,
-    });
-
-    const { quote, remoteStateChanged } =
-      await this.resolveAndPersistMintQuoteObservation(refreshed);
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
-    return quote;
-  }
-
-  /** Fresh evidence for issuance must be attributable and at least as recent as the canonical row. */
-  async refreshMintQuoteForClaim(existing: MintQuote): Promise<MintQuote> {
+    const order = this.mintQuoteFreshness.begin();
     const remote = await this.mintHandlerProvider.get(existing.method).fetchRemoteQuote({
       ...this.buildDeps(),
       quote: existing,
     });
-    const snapshot = mintQuoteToMethodSnapshot(remote);
-    if (remote.method !== existing.method || !matchesMintQuoteIdentity(existing, snapshot))
+    if (!existing.reusable) {
+      const { quote, remoteStateChanged } =
+        await this.resolveAndPersistMintQuoteObservation(remote);
+      this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
+      return quote;
+    }
+    if (
+      normalizeMintUrl(remote.mintUrl) !== normalizeMintUrl(existing.mintUrl) ||
+      remote.method !== existing.method ||
+      !matchesMintQuoteIdentity(existing, mintQuoteToMethodSnapshot(remote))
+    )
       throw new MintQuoteValidationError(
         `Mint quote ${existing.quoteId} changed identity during issuance`,
       );
+    return this.acceptReusableMintQuote(remote, order, purpose, defer);
+  }
+
+  /** Attribute a direct reply to the canonical row before publishing or reusing its accounting. */
+  private async acceptReusableMintQuote(
+    remote: MintQuote,
+    order: number,
+    purpose: 'create' | 'observe' | 'claim',
+    defer?: DeferPublication,
+  ): Promise<MintQuote> {
+    const observation = this.mintQuoteFreshness.received(order);
+    const snapshot = mintQuoteToMethodSnapshot(remote);
     const { quote, remoteStateChanged, disposition } =
-      await this.resolveAndPersistMintQuoteObservationUnderLock(existing, (current) => {
-        if (!current || !matchesMintQuoteIdentity(current, snapshot))
+      await this.resolveAndPersistMintQuoteObservationUnderLock(remote, (current) => {
+        if (current ? !matchesMintQuoteIdentity(current, snapshot) : purpose !== 'create')
           throw new MintQuoteValidationError(
-            `Mint quote ${existing.quoteId} changed during issuance`,
+            `Mint quote ${remote.quoteId} changed identity during ${purpose}`,
           );
         return remote;
       });
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
-    // An identical unversioned poll is classified as stale by normal observation ordering.
-    const identical =
-      (remote.remoteUpdatedAt === null || quote.remoteUpdatedAt === null) &&
-      remote.amountPaid.equals(quote.amountPaid) &&
-      remote.amountIssued.equals(quote.amountIssued);
-    if (
-      (disposition === 'ignored-stale' && !identical) ||
-      disposition === 'ignored-invalid-background' ||
-      disposition === 'ignored-conflicting-accounting'
-    )
+    if (confirmsMintQuoteAccounting(remote, quote, disposition)) {
+      this.mintQuoteFreshness.record(quote, observation);
+    } else if (purpose !== 'observe') {
       throw new MintQuoteValidationError(
-        `Mint quote ${existing.quoteId} has stale or conflicting accounting`,
+        `Mint quote ${remote.quoteId} has stale or conflicting accounting`,
       );
+    }
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
+  }
+
+  getMintQuoteForAdmission(quote: MintQuote): Promise<MintQuote> {
+    return this.mintQuoteFreshness.forAdmission(quote, () => this.refreshMintQuoteForClaim(quote));
+  }
+
+  /** Execution always checks the mint, even immediately after preparation. */
+  refreshMintQuoteForClaim(existing: MintQuote): Promise<MintQuote> {
+    return this.refreshResolvedMintQuote(existing, undefined, 'claim');
   }
 
   private async refreshResolvedMeltQuote(
@@ -312,6 +330,7 @@ export class QuoteLifecycle {
     const { wallet } = await this.walletService.getWalletWithActiveKeysetId(mintUrl, unit, defer);
 
     const handler = this.mintHandlerProvider.get(method);
+    const order = this.mintQuoteFreshness.begin();
     const quote = await handler.createQuote({
       ...this.buildDeps(),
       mintUrl,
@@ -320,9 +339,9 @@ export class QuoteLifecycle {
       wallet,
     } as any);
 
-    await this.mintQuoteRepository.upsertMintQuote(quote);
-    const persistedQuote =
-      (await this.mintQuoteRepository.getMintQuote(mintUrl, method, quote.quoteId)) ?? quote;
+    const persistedQuote = quote.reusable
+      ? await this.acceptReusableMintQuote(quote, order, 'create', defer)
+      : await this.persistCanonicalMintQuote(this.mintQuoteRepository, quote);
     this.logger?.info('Mint quote created', {
       mintUrl: persistedQuote.mintUrl,
       quoteId: persistedQuote.quoteId,
@@ -330,16 +349,7 @@ export class QuoteLifecycle {
       amount: getMintQuoteAmount(persistedQuote)?.toString(),
       unit: persistedQuote.unit,
     });
-    publishOrDefer(
-      () =>
-        this.eventBus.emit('mint-quote:updated', {
-          mintUrl: persistedQuote.mintUrl,
-          method: persistedQuote.method,
-          quoteId: persistedQuote.quoteId,
-          quote: persistedQuote,
-        }),
-      defer,
-    );
+    if (!quote.reusable) this.emitMintQuoteUpdatedIfNeeded(persistedQuote, true, defer);
     return persistedQuote;
   }
 
@@ -668,11 +678,7 @@ export class QuoteLifecycle {
     snapshot: MintMethodQuoteSnapshot,
     defer?: DeferPublication,
   ): Promise<MintQuote> {
-    const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
-    const { quote, remoteStateChanged } =
-      await this.resolveAndPersistMintQuoteObservation(candidate);
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
-    return quote;
+    return this.applyMintQuoteSnapshot(mintUrl, method, snapshot, 'operation', defer);
   }
 
   /** Apply a watched notification only to the quote whose immutable fields it describes. */
@@ -681,11 +687,29 @@ export class QuoteLifecycle {
     method: MintMethod,
     snapshot: MintMethodQuoteSnapshot,
   ): Promise<MintQuote> {
+    return this.applyMintQuoteSnapshot(mintUrl, method, snapshot, 'watch');
+  }
+
+  private async applyMintQuoteSnapshot(
+    mintUrl: string,
+    method: MintMethod,
+    snapshot: MintMethodQuoteSnapshot,
+    source: 'operation' | 'watch',
+    defer?: DeferPublication,
+  ): Promise<MintQuote> {
     const candidate = this.mintQuoteFromSnapshot(mintUrl, method, snapshot, false);
-    const { quote, remoteStateChanged } = await this.resolveAndPersistMintQuoteObservationUnderLock(
+    const observation = this.mintQuoteFreshness.observationFor(
       candidate,
-      (existing) => {
-        if (existing && !matchesMintQuoteIdentity(existing, snapshot)) {
+      snapshot,
+      source === 'watch',
+    );
+    const { quote, remoteStateChanged, existingQuote, disposition } =
+      await this.resolveAndPersistMintQuoteObservationUnderLock(candidate, (existing) => {
+        if (
+          (source === 'watch' || candidate.reusable) &&
+          existing &&
+          !matchesMintQuoteIdentity(existing, snapshot)
+        ) {
           this.logger?.warn('Ignoring mint quote observation with conflicting identity', {
             mintUrl,
             method,
@@ -694,9 +718,19 @@ export class QuoteLifecycle {
           return existing;
         }
         return candidate;
-      },
-    );
-    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged);
+      });
+    if (
+      observation &&
+      existingQuote &&
+      matchesMintQuoteIdentity(existingQuote, snapshot) &&
+      (observation.source === 'http' ||
+        quote.amountPaid.greaterThan(existingQuote.amountPaid) ||
+        quote.amountIssued.greaterThan(existingQuote.amountIssued)) &&
+      confirmsMintQuoteAccounting(candidate, quote, disposition)
+    ) {
+      this.mintQuoteFreshness.record(quote, observation);
+    }
+    this.emitMintQuoteUpdatedIfNeeded(quote, remoteStateChanged, defer);
     return quote;
   }
 
