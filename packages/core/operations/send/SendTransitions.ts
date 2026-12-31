@@ -1,4 +1,4 @@
-import { Amount, sumProofs, type Token } from '@cashu/cashu-ts';
+import { Amount, isBlsKeyset, sumProofs, type Token } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import {
   OutputKeysetInactiveError,
@@ -7,7 +7,8 @@ import {
 } from '@core/models/Error.ts';
 import { getOutputKeysetIds } from '@core/proofs/KeysetSelection.ts';
 import { assertOutputProofs } from '@core/proofs/OutputProofs.ts';
-import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
+import { assertBearerAuthority, sameSpendInfo } from '@core/proofs/SpendInfo.ts';
+import { bearerTokenProof } from '@core/tokens/BearerToken.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
@@ -52,6 +53,13 @@ import type {
   RecoverLegacyExactSendResult,
 } from './SendTransitionTypes.ts';
 import {
+  assertSameSendRequest,
+  authorizedSendInputs,
+  authorizeSendPlan,
+  sendSwapPlan,
+  type SendAuthorization,
+} from './SendSwap.ts';
+import {
   canCompleteWithInput,
   sameProofSet,
   assertExactInputs,
@@ -90,6 +98,7 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
           }
         : undefined,
     });
+    selected.proofs.forEach(assertBearerAuthority);
     const inputAmount = sumProofs(selected.proofs);
     const inputProofSecrets = selected.proofs.map((proof) => proof.secret);
 
@@ -106,7 +115,7 @@ export const prepareSend = defineTransition<PrepareSendInput, PrepareSendResult>
         sendAmount: selected.sendAmount,
         fixedSendOutputs: input.fixedSendOutputs,
       });
-      outputData = allocation.outputData;
+      outputData = sendSwapPlan(allocation.outputData, selected.proofs);
       counterUpdate = allocation.counter;
     } else {
       await tx.outputs.assertActiveKeys(
@@ -177,7 +186,7 @@ export const executeExactSend = defineTransition<ExecuteExactSendInput, ExecuteE
     const normalizedMemo = normalizeMemo(input.memo);
     const token: Token = {
       mint: current.mintUrl,
-      proofs,
+      proofs: proofs.map(bearerTokenProof),
       unit: current.unit,
       ...(normalizedMemo ? { memo: normalizedMemo } : {}),
     };
@@ -242,11 +251,24 @@ export const beginSendExecution = defineTransition<
     throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactiveKeysetIds);
   }
 
-  const inputProofs = await getOwnedReadyInputs(tx, current);
+  if (current.outputData.authorization && !input.authorization)
+    throw new SendOperationConflictError(current.id, 'Missing fresh Send authorization');
+  const owned = await getOwnedReadyInputs(tx, current);
+  const outputData = input.authorization
+    ? authorizeSendPlan(
+        current,
+        current.outputData,
+        input.authorization,
+        await tx.proofs.getFee(current.mintUrl, current.unit, owned),
+        owned,
+      )
+    : current.outputData;
+  const inputProofs = authorizedSendInputs(outputData, owned);
   const revision = current.revision ?? 0;
   const executing: ExecutingSendOperation = {
     ...current,
     state: 'executing',
+    outputData,
     revision: revision + 1,
     updatedAt: input.updatedAt,
     executionMemo: input.memo,
@@ -271,7 +293,7 @@ export const beginSendExecution = defineTransition<
       unit: executing.unit,
       amount: executing.amount,
       inputProofs,
-      outputData: current.outputData,
+      outputData,
     },
   };
 });
@@ -318,6 +340,7 @@ export const applySendResult = defineTransition<ApplySendResultInput, ApplySendR
         `Cannot apply Send result in state ${current.state}`,
       );
     }
+    if (input.expected) assertSameSendRequest(current, input.expected);
     const revision = current.revision ?? 0;
     assertSwapResult(current, input);
     const outputs = [...input.keepProofs, ...input.sendProofs];
@@ -456,7 +479,7 @@ export const completePendingSend = defineTransition<
     (!current.token ||
       current.token.mint !== current.mintUrl ||
       normalizeUnit(current.token.unit) !== normalizeUnit(current.unit) ||
-      !sameProofSet(current.token.proofs, sendProofs))
+      !sameProofSet(current.token.proofs, sendProofs.map(bearerTokenProof)))
   ) {
     throw new ProofValidationError('Send proofs do not match the persisted token');
   }
@@ -637,6 +660,7 @@ export const failSendExecution = defineTransition<FailSendExecutionInput, FailSe
         'Send failure lost an executing revision conflict',
       );
     }
+    if (input.expected) assertSameSendRequest(current, input.expected);
     await getOwnedReadyInputs(tx, current);
     await tx.proofs.releaseOwned(current.mintUrl, current.id, current.inputProofSecrets);
     const failed: RolledBackSendOperation = {
@@ -678,9 +702,21 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
     }
     const sendSecrets = getSendProofSecrets(current);
     const associated = await tx.proofs.getProofsByOperationId(current.mintUrl, current.id);
-    const secrets = associated
-      .filter((proof) => sendSecrets.includes(proof.secret) && proof.state === 'inflight')
-      .map((proof) => proof.secret);
+    const sent = associated.filter((proof) => sendSecrets.includes(proof.secret));
+    // Legacy pending rows can lack proof metadata. New v3 Sends always commit the entire token.
+    if (
+      current.token?.proofs.some(({ id }) => isBlsKeyset(id)) ||
+      sent.some(({ id }) => isBlsKeyset(id))
+    ) {
+      if (
+        !current.token ||
+        !sameProofSet(current.token.proofs, sent.map(bearerTokenProof)) ||
+        sent.length !== sendSecrets.length ||
+        sent.some((proof) => proof.state !== 'inflight' && proof.state !== 'spent')
+      )
+        throw new ProofValidationError('Cannot reclaim Send with inconsistent token proofs');
+    }
+    const secrets = sent.filter((proof) => proof.state === 'inflight').map((proof) => proof.secret);
     const inputProofs = await tx.proofs.getOwned({
       mintUrl: current.mintUrl,
       unit: current.unit,
@@ -712,7 +748,10 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
       updatedAt: input.updatedAt,
       // Keep the original Send request intact. Reclaim has a separate Output Allocation.
       reclaimData: allocation
-        ? { inputProofSecrets: secrets, outputData: allocation.outputData }
+        ? {
+            inputProofSecrets: secrets,
+            outputData: sendSwapPlan(allocation.outputData, inputProofs),
+          }
         : undefined,
     };
     const transitioned = await tx.sendOperations.transition({
@@ -731,6 +770,79 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
   },
 );
 
+/**
+ * Only an unsigned allocation may advance to signed. Claim the revision on replay too, so
+ * two recovery workers acting on the same UNSPENT observation cannot both submit it.
+ */
+export const authorizeSendReclaim = defineTransition(
+  async (
+    tx,
+    input: {
+      expected: RollingBackSendOperation;
+      authorization?: SendAuthorization;
+      updatedAt: number;
+    },
+  ) => {
+    const { expected, authorization } = input;
+    const current = await tx.sendOperations.getById(expected.id);
+    if (
+      !current ||
+      current.state !== 'rolling_back' ||
+      !current.reclaimData ||
+      (current.revision ?? 0) !== (expected.revision ?? 0)
+    )
+      throw new SendOperationConflictError(expected.id);
+    const plan = current.reclaimData;
+    const owned = await tx.proofs.getOwned({
+      mintUrl: current.mintUrl,
+      unit: current.unit,
+      operationId: current.id,
+      secrets: plan.inputProofSecrets,
+      state: 'inflight',
+      ownership: current.needsSwap ? 'created' : 'used',
+    });
+    if (
+      owned.some(
+        (proof) => proof.usedByOperationId != null && proof.usedByOperationId !== current.id,
+      )
+    )
+      throw new SendOperationConflictError(current.id);
+    let outputData = plan.outputData;
+    if (authorization) {
+      const inactive = await tx.mintMetadata.findInactiveKeysets(
+        current.mintUrl,
+        current.unit,
+        getOutputKeysetIds(outputData),
+        sendOutputPolicy(current.method),
+      );
+      if (inactive.length)
+        throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactive);
+      const fee = await tx.proofs.getFee(current.mintUrl, current.unit, owned);
+      outputData = authorizeSendPlan(current, outputData, authorization, fee, owned);
+    } else {
+      assertSameSendRequest(current, expected);
+    }
+    const inputProofs = authorizedSendInputs(outputData, owned);
+    const revision = current.revision ?? 0;
+    const operation: RollingBackSendOperation = {
+      ...current,
+      reclaimData: { ...plan, outputData },
+      revision: revision + 1,
+      updatedAt: input.updatedAt,
+    };
+    if (
+      !(await tx.sendOperations.transition({
+        operationId: current.id,
+        expectedState: 'rolling_back',
+        expectedRevision: revision,
+        next: operation,
+      }))
+    )
+      throw new SendOperationConflictError(current.id);
+    return { operation, inputProofs };
+  },
+);
+
 export const completeSendReclaim = defineTransition<
   CompleteSendReclaimInput,
   CompleteSendReclaimResult
@@ -742,7 +854,10 @@ export const completeSendReclaim = defineTransition<
       'Pending Send reclaim completion lost a state or revision conflict',
     );
   }
+  if (input.expected) assertSameSendRequest(current, input.expected);
   const allocation = current.reclaimData;
+  if (allocation?.outputData.authorization === 'required')
+    throw new ProofValidationError('Cannot settle an unsigned reclaim');
   const spentProofSecrets = allocation?.inputProofSecrets ?? [];
   let savedProofs: CoreProof[] = [];
   if (allocation) {
@@ -852,6 +967,7 @@ export const abandonSendReclaim = defineTransition<
       'Send reclaim abandonment lost a state or revision conflict',
     );
   }
+  if (input.expected) assertSameSendRequest(current, input.expected);
   const pending: PendingSendOperation = {
     ...current,
     state: 'pending',
@@ -889,6 +1005,7 @@ export const claimSendRecovery = defineTransition<ClaimSendRecoveryInput, ClaimS
         'Send recovery lost an executing-state or revision conflict',
       );
     }
+    if (input.expected) assertSameSendRequest(current, input.expected);
     // Legacy handlers spent inputs before persisting pending. A recovery claim never releases them.
     const inputProofs = await tx.proofs.getOwned({
       mintUrl: current.mintUrl,
@@ -920,8 +1037,8 @@ export const claimSendRecovery = defineTransition<ClaimSendRecoveryInput, ClaimS
         mintUrl: claimed.mintUrl,
         unit: claimed.unit,
         amount: claimed.amount,
-        inputProofs,
-        outputData: claimed.outputData!,
+        inputProofs: authorizedSendInputs(current.outputData, inputProofs),
+        outputData: current.outputData,
       },
     };
   },

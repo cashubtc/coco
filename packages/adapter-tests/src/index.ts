@@ -2741,6 +2741,65 @@ export async function runSendOperationRepositoryContract(
       }
     });
 
+    it('keeps independent Swap authorizations across the reclaim signing transition', async () => {
+      const { repositories, reopen, dispose } = await options.createRepositories();
+      try {
+        const { bearer } = v3Proofs();
+        const send = OutputData.createSingleDeterministicData(8, v3Seed, 1, v3Id);
+        const reclaim = OutputData.createSingleDeterministicData(8, v3Seed, 2, v3Id);
+        const tokenProof = send.toProof(v3Signature(send.blindedMessage.B_), v3Keys);
+        const signed = ({ id, amount, secret, C }: typeof tokenProof, witness: string) => ({
+          inputs: [{ id, amount: amount.toString(), secret, C, witness }],
+        });
+        const operation: SendOperation = {
+          ...createDummyPreparedSendOperation({
+            id: 'signed-send',
+            amount: bearer.amount,
+            inputAmount: bearer.amount,
+            inputProofSecrets: [bearer.secret],
+            needsSwap: true,
+          }),
+          state: 'rolling_back',
+          token: { mint: bearer.mintUrl, unit: bearer.unit, proofs: [tokenProof] },
+          outputData: {
+            keep: [],
+            send: [serializeOutput(send)],
+            authorization: signed(bearer, 'send'),
+          },
+          reclaimData: {
+            inputProofSecrets: [tokenProof.secret],
+            outputData: { keep: [serializeOutput(reclaim)], send: [], authorization: 'required' },
+          },
+        };
+        const repo = repositories.sendOperationRepository;
+        await repo.create(operation);
+        const stored = await repo.getById(operation.id);
+        if (stored?.state !== 'rolling_back' || !stored.reclaimData)
+          throw new Error('Missing reclaim');
+        expect(stored.reclaimData.outputData.authorization).toBe('required');
+        stored.reclaimData.outputData.authorization = signed(tokenProof, 'reclaim');
+        expect(
+          await repo.transition({
+            operationId: stored.id,
+            expectedState: 'rolling_back',
+            expectedRevision: stored.revision ?? 0,
+            next: stored,
+          }),
+        ).toBe(true);
+        const resumed = reopen ? await reopen() : repositories;
+        const saved = await resumed.sendOperationRepository.getById(operation.id);
+        if (saved?.state !== 'rolling_back') throw new Error('Missing signed reclaim');
+        expect(JSON.stringify(saved.outputData?.authorization)).toBe(
+          JSON.stringify(signed(bearer, 'send')),
+        );
+        expect(JSON.stringify(saved.reclaimData?.outputData.authorization)).toBe(
+          JSON.stringify(signed(tokenProof, 'reclaim')),
+        );
+      } finally {
+        await dispose();
+      }
+    });
+
     it('normalizes legacy revisions and allows only one conditional transition winner', async () => {
       const { repositories, dispose } = await options.createRepositories();
       try {

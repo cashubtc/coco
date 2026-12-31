@@ -1,45 +1,21 @@
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { getEncodedToken, sumProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { getEncodedToken, sumProofs, type Proof } from '@cashu/cashu-ts';
 import { expect, it } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
 import { MintRequestProvider, type MintRequestFn } from '../../infra/MintRequestProvider.ts';
-import { fromMintKeyset } from '../../proofs/KeysetValidation.ts';
-import type { Repositories } from '../../repositories';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { mintEight } from '../fixtures/MintEight.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
+import { rotate, seedV3Mint } from '../fixtures/V3Mint.ts';
 import { v3ReceiveSession } from '../fixtures/V3Receive.ts';
 
 const profile = process.env.MINT_PROFILE;
 const mintUrl = process.env.MINT_URL!;
-
-function rotate(version: 'v2' | 'v3') {
-  execFileSync(process.env.MINT_ROTATE_CMD!, [version], {
-    env: { ...process.env, CUSTOM_UNIT: 'sat' },
-  });
-}
-
-async function seedV3Mint(repo: Repositories, adapter: MintAdapter, wallet: Wallet) {
-  const { mintInfo, keysets } = await adapter.fetchMintMetadata(mintUrl, []);
-  await repo.mintRepository.addNewMint({
-    mintUrl,
-    name: 'CDK',
-    trusted: true,
-    mintInfo,
-    createdAt: 1,
-    updatedAt: Math.floor(Date.now() / 1000),
-  });
-  const keyset = wallet.getKeyset();
-  const active = fromMintKeyset(mintUrl, keyset.toMintKeyset(), keyset.keys);
-  await repo.keysetRepository.addKeyset(active);
-  return { active, keysets };
-}
 
 if (profile === 'mixed' || profile === 'v3') {
   it('Coco v3 Receive recovers a lost CDK Swap response without a second spend', async () => {
