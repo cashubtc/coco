@@ -17,7 +17,8 @@ export type CreateMintQuoteInput =
       unit?: string;
       /**
        * By default, lock the quote to a fresh, persisted Wallet key when the mint advertises
-       * NUT-20. Set true to require support or false to request an unlocked quote.
+       * NUT-20 or the selected output keyset is v3. Set true to require a lock.
+       * An explicit false requires eligible legacy outputs before requesting a quote.
        */
       locked?: boolean;
     }
@@ -104,6 +105,7 @@ export class MintQuoteApi {
     return this.quoteLifecycle.getPendingMintQuotes(input.method);
   }
 
+  /** Always contact the mint. A valid reply can verify reusable accounting even if nothing changed. */
   refresh(input: QuoteIdentity): Promise<MintQuote> {
     return this.quoteLifecycle.refreshMintQuoteById(input);
   }

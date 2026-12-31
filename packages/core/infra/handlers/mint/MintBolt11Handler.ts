@@ -25,7 +25,6 @@ import { mintQuoteFromBolt11Response, type MintQuote } from '../../../models/Min
 import { mintQuoteObservationFromBolt11Response } from '../../../models/MintQuoteObservationFactory';
 import { assessMintQuoteClaimability } from '../../../models/MintQuoteClaimability.ts';
 import { hasSameMintQuoteOwnership } from '../../../quotes/MintQuoteOwnership.ts';
-import { isAlreadyIssuedError, shouldRestoreAfterMintRetry } from './MintIssuanceErrors.ts';
 
 /**
  * The quote argument for a mint submission. Zero accounting tells cashu-ts to use it as given, so
@@ -131,7 +130,7 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
 
       return { status: 'ISSUED', proofs };
     } catch (err) {
-      if (isAlreadyIssuedError(err)) {
+      if (err instanceof MintOperationError && err.code === 20002) {
         return { status: 'ALREADY_ISSUED' };
       }
       if (ctx.operation.pubkey) {
@@ -220,13 +219,21 @@ export class MintBolt11Handler implements MintMethodHandler<'bolt11'> {
 
         return { status: 'ISSUED', proofs };
       } catch (err) {
-        if (err instanceof MintOperationError && err.code === 20007) {
-          return {
-            status: 'REJECTED',
-            error: `Recovered: quote ${quoteId} expired while executing mint`,
-          };
-        }
-        if (!shouldRestoreAfterMintRetry(err)) {
+        if (err instanceof MintOperationError) {
+          if (err.code === 20002) {
+            // Quote already issued; fall through to proof recovery
+          } else if (err.code === 20007) {
+            return {
+              status: 'REJECTED',
+              error: `Recovered: quote ${quoteId} expired while executing mint`,
+            };
+          } else {
+            return {
+              status: 'UNRESOLVED',
+              error: err.message,
+            };
+          }
+        } else {
           return {
             status: 'UNRESOLVED',
             error: err instanceof Error ? err.message : String(err),

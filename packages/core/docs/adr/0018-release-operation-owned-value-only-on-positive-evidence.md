@@ -35,3 +35,8 @@ the Wallet holds; it never invents the mint's accounting.
 
 An operation can stay unresolved indefinitely when a mint never provides conclusive evidence.
 Resolving it is explicit Operation Recovery or Restore, never automatic failure.
+
+[ADR-0023](0023-reserve-each-mint-quote-for-one-operation.md#upgrade-and-consequences) records a
+one-time exception for overlapping Mint Operations from older stores. Their outputs are checked
+through Restore alone. A successful empty response retires the archived set even if an old
+request could still complete.

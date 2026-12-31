@@ -1,18 +1,19 @@
 /**
  * State machine for mint operations:
  *
- * init -> pending -> executing -> finalized
- *                    +-> failed
+ * prepare -> pending -> executing -> finalized
+ *               |           |
+ *               +-----------+-----> failed
  *
  * - init: Legacy quote-bound intent without outputs, cleaned up during recovery
- * - pending: Output allocation and intent persisted atomically; quote may now settle remotely
- * - executing: Exact issuance authorized; quote balance reserved until its outcome is known
+ * - pending: The output plan, counter allocation and exclusive quote reservation are committed
+ * - executing: Exact issuance authorized, retaining the reservation through recovery
  * - finalized: Exact output proofs and local issuance committed atomically
  * - failed: Operation reached a terminal non-issued state (for example, invalid quote data)
  */
 export type MintOperationState = 'init' | 'pending' | 'executing' | 'finalized' | 'failed';
 
-import type { Amount } from '@cashu/cashu-ts';
+import { MintOperationError, type Amount } from '@cashu/cashu-ts';
 import type { SerializedOutputData } from '../../utils';
 import { getSecretsFromSerializedOutputData } from '../../utils';
 import type { MintMethod, MintMethodMeta } from './MintMethodHandler';
@@ -51,7 +52,7 @@ interface PendingData {
 }
 
 interface MintExecutionData extends PendingData {
-  /** Issuance position authorized for this reusable draw. Absent for BOLT11 and older records. */
+  /** Starting issuance position signed by a reusable v3 draw, including zero. */
   startingAmountIssued?: Amount;
 }
 
@@ -137,6 +138,18 @@ export function createMintOperation<M extends MintMethod>(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+/** Only a reusable v3 draw signs its starting issuance position. */
+export function isV3DrawSignatureRejection(
+  operation: ExecutingMintOperation,
+  error: unknown,
+): boolean {
+  return (
+    operation.startingAmountIssued !== undefined &&
+    error instanceof MintOperationError &&
+    error.code === 20008
+  );
 }
 
 /** Only the first submission can establish non-issuance from these NUT-00 codes (ADR-0018). */

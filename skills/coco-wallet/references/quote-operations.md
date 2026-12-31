@@ -34,18 +34,18 @@ unclaimable. Continue reconciling paid work through Coco.
 
 ## Reusable quote claims
 
-BOLT12 and onchain mint quotes can receive multiple payments and support multiple Mint Operations.
-Use `amountPaid` and `amountIssued` for cumulative quote accounting; these quotes have no BOLT11
-`state` field. Their difference is remote accounting, not necessarily locally claimable value:
-Coco also accounts for finalized operations and active reservations.
+BOLT12 and onchain quotes accept multiple payments and sequential withdrawals. Each quote
+allows one active operation, including a pending standalone plan or an executing batch.
+The difference between `amountPaid` and `amountIssued` describes remote accounting.
+Coco checks local issuance and the quote reservation before admitting a new draw.
 
 With the default `processors.mintOperationProcessor.autoClaimMintQuotes: true`, Coco creates
 claims for available quote value automatically. With the default `batchMintQuotes: true`, quotes
 paid together may be claimed by one Batch Mint Operation. After a payment, discover the associated
 operations with `ops.mint.listByQuote({ mintUrl, quoteId })` and
 `ops.mint.batch.listByQuote({ mintUrl, quoteId })`, and track `mint-op:*` and `batch-mint-op:*`
-events. Keep the quote
-available for later payments after an individual operation finalizes.
+events. The processor checks released quotes for remaining value after settlement.
+Keep the quote available for later payments.
 
 If the app must choose each claim amount, set
 `processors.mintOperationProcessor.autoClaimMintQuotes: false` in the session config. This setting
@@ -59,14 +59,13 @@ const pendingMint = await coco.ops.mint.prepare({ quote, amount: claimAmount });
 const result = await coco.ops.mint.execute(pendingMint.id);
 ```
 
-`claimAmount` is a positive `AmountLike` in the stored quote's unit. Coco evaluates claimability
-when executing; a stale UI calculation cannot authorize issuance. An operation can remain pending
-while insufficient unreserved value is available. Resume that operation rather than preparing a
-replacement for every quote update. With auto-claim disabled, call `ops.mint.checkPayment(id)` or
-`ops.mint.refresh(id)` after later payments or quote updates to reconcile and advance the original
-pending operation. Apply this explicit reconciliation to other pending Mint Operations in the
-session too. Choose one session-wide claim policy so automatic claims and app-controlled partial
-claims do not compete for the same value.
+`claimAmount` must be positive and covered by the stored quote balance. If preparation throws
+`MintAdmissionError` with reason `insufficient_balance`, refresh after payment or choose a smaller
+amount. On `quote_busy`, look up both standalone and batch claims and resume the existing work.
+A draw can remain pending if the balance decreases before execution. Preserve its ID and use
+`ops.mint.refresh(id)` after funding. An ambiguous batch retains every member until recovery.
+With automatic claiming disabled the session still recovers existing requests on startup.
+BOLT11 continues to allow preparation for the invoice amount before payment.
 
 ## Melt review and settlement
 

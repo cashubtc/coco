@@ -94,6 +94,8 @@ export function outputKeysetServices(
   const swaps = { ...common, mintQueries: repo.mintRepository, mintMetadataRefresh: mintService };
   return {
     runner: transactionRunner,
+    eventBus,
+    mintService,
     quoteLifecycle,
     wallet: walletService,
     mint: new MintOperationService({

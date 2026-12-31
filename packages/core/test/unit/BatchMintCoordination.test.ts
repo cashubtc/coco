@@ -188,7 +188,64 @@ describe('Batch Mint admission races', () => {
     expect(h.mint.batchRequests).toHaveLength(1);
   });
 
-  it('admits overlapping reusable batches only within the available amount', async () => {
+  for (const method of ['bolt12', 'onchain'] as const) {
+    it(`reserves a funded ${method} quote at preparation even when both draws fit`, async () => {
+      const remote = await h.quote({
+        quote: 'q',
+        method,
+        amountPaid: 0,
+        pubkey: ownedKey.publicKeyHex,
+      });
+      const quote = { mintUrl: h.mint.mintUrl, method, quoteId: 'q' };
+      const prepare = (amount: number) => h.coco.ops.mint.prepare({ quote, amount });
+
+      await expect(prepare(6)).rejects.toMatchObject({ reason: 'insufficient_balance' });
+      expect(h.eventNames()).toEqual([]);
+      remote.amountPaid = 10;
+      await h.coco.quotes.mint.refresh(quote);
+
+      const results = await Promise.allSettled([prepare(6), prepare(4)]);
+      expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(results.find((r) => r.status === 'rejected')?.reason).toMatchObject({
+        reason: 'quote_busy',
+      });
+      expect(h.eventNames()).toEqual(['mint-op:pending']);
+      const [owner] = await h.coco.ops.mint.listByQuote(quote);
+      expect(owner?.state).toBe('pending');
+      await h.coco.ops.mint.execute(owner!.id);
+      await h.coco.ops.mint.execute((await prepare(10 - owner!.amount.toNumber())).id);
+      expect(remote.amountIssued).toBe(10);
+      expect((await h.coco.ops.mint.listByQuote(quote)).map((op) => op.state)).toEqual([
+        'finalized',
+        'finalized',
+      ]);
+    });
+
+    it(`holds every ${method} batch member through an unresolved outcome`, async () => {
+      for (const quote of ['a', 'b', 'c'])
+        await h.quote({ quote, method, amountPaid: 10, pubkey: ownedKey.publicKeyHex });
+      const mintUrl = h.mint.mintUrl;
+      const batch = (quoteId: string, amount: number) =>
+        h.coco.ops.mint.batch.execute({
+          mintUrl,
+          method,
+          members: [{ quoteId }, { quoteId: 'b', amount }],
+        });
+      h.mint.batchBehaviors.push('network');
+      expect((await batch('a', 6)).state).toBe('executing');
+      await expect(batch('c', 4)).rejects.toMatchObject({ reason: 'unclaimable', quoteId: 'b' });
+      await expect(
+        h.coco.ops.mint.prepare({ quote: { mintUrl, method, quoteId: 'b' }, amount: 4 }),
+      ).rejects.toMatchObject({ reason: 'quote_busy' });
+      expect(h.mint.batchRequests).toHaveLength(1);
+      expect(
+        (await h.coco.ops.mint.prepare({ quote: { mintUrl, method, quoteId: 'c' }, amount: 10 }))
+          .state,
+      ).toBe('pending');
+    });
+  }
+
+  it('admits only one of two concurrent reusable batches even when both draws fit', async () => {
     for (const quote of ['a', 'b', 'c'])
       await h.quote({ quote, method: 'onchain', amountPaid: 10, pubkey: ownedKey.publicKeyHex });
 
@@ -201,12 +258,12 @@ describe('Batch Mint admission races', () => {
       h.coco.ops.mint.batch.execute({
         mintUrl: h.mint.mintUrl,
         method: 'onchain',
-        members: [{ quoteId: 'c' }, { quoteId: 'b', amount: 6 }],
+        members: [{ quoteId: 'c' }, { quoteId: 'b', amount: 4 }],
       }),
     ]);
 
     expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
-    expect(h.mint.quotes.get('b')!.amountIssued).toBe(6);
+    expect([4, 6]).toContain(h.mint.quotes.get('b')!.amountIssued);
   });
 
   for (const batchMintQuotes of [true, false]) {

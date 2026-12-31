@@ -1,3 +1,4 @@
+import type { OutputData } from '@cashu/cashu-ts';
 import { bytesToHex } from '@noble/curves/utils.js';
 import {
   MintOperationError,
@@ -16,79 +17,60 @@ import type {
   RecoverExecutingContext,
   RecoverExecutingResult,
 } from '@core/operations/mint';
+import { isV3DrawSignatureRejection } from '@core/operations/mint/MintOperation.ts';
 import { hasV3MintOutputs } from '@core/proofs/KeysetSelection.ts';
 import type { KeyRingService } from '@core/services/KeyRingService.ts';
 import { deserializeOutputData } from '@core/utils.ts';
-import { isAlreadyIssuedError, shouldRestoreAfterMintRetry } from './MintIssuanceErrors.ts';
-import {
-  getReusableMintQuoteValidationError,
-  reusableMintSubmissionQuote,
-} from './ReusableMintQuoteValidation.ts';
+import { getReusableMintQuoteValidationError } from './ReusableMintQuoteValidation.ts';
 
 type ReusableMethod = 'bolt12' | 'onchain';
 type QuoteKeys = Pick<KeyRingService, 'getMintQuoteKeyPair'>;
 
-async function checkQuote({
-  operation,
-  mintAdapter,
-  observedQuote,
-}: ExecuteContext<ReusableMethod>) {
+async function checkQuote({ operation, mintAdapter }: ExecuteContext<ReusableMethod>) {
   const { mintUrl, method, quoteId } = operation;
-  let checked;
-  if (method === 'bolt12') {
-    const snapshot =
-      observedQuote?.method === 'bolt12'
-        ? mintQuoteToMethodSnapshot<'bolt12'>(observedQuote)
-        : await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
-    const observation = mintQuoteObservationFromBolt12Response(mintUrl, snapshot);
-    checked = { method, snapshot, observation } as const;
-  } else {
-    const snapshot =
-      observedQuote?.method === 'onchain'
-        ? mintQuoteToMethodSnapshot<'onchain'>(observedQuote)
-        : await mintAdapter.checkMintQuote(mintUrl, method, quoteId);
-    const observation = mintQuoteObservationFromOnchainResponse(mintUrl, snapshot);
-    checked = { method, snapshot, observation } as const;
-  }
-  const error = getReusableMintQuoteValidationError(checked.snapshot, operation);
-  if (error) throw error;
-  return checked;
+  // The SDK types snapshot.method as a string. Keep the requested method tied to its response.
+  return method === 'bolt12'
+    ? { method, snapshot: await mintAdapter.checkMintQuote(mintUrl, 'bolt12', quoteId) }
+    : { method, snapshot: await mintAdapter.checkMintQuote(mintUrl, 'onchain', quoteId) };
 }
 
 type CheckedQuote = Awaited<ReturnType<typeof checkQuote>>;
 
-async function submitDraw(
+function quoteObservation(mintUrl: string, checked: CheckedQuote) {
+  return checked.method === 'bolt12'
+    ? mintQuoteObservationFromBolt12Response(mintUrl, checked.snapshot)
+    : mintQuoteObservationFromOnchainResponse(mintUrl, checked.snapshot);
+}
+
+function submitDraw(
   { operation, wallet }: ExecuteContext<ReusableMethod>,
   checked: CheckedQuote,
   secretKey: Uint8Array,
+  keep: OutputData[],
 ) {
-  const { keep } = deserializeOutputData(operation.outputData);
+  // cashu-ts signs amount_issued from the supplied snapshot. Never retarget an
+  // authorized draw, even when a later deposit would cover the same outputs.
+  if (
+    hasV3MintOutputs(operation.outputData) &&
+    !operation.startingAmountIssued?.equals(checked.snapshot.amount_issued)
+  )
+    throw new MintQuoteValidationError(
+      'Mint quote does not match the authorized issuance position',
+    );
+  const key = bytesToHex(secretKey);
   const options = { keysetId: keep[0]!.blindedMessage.id };
   const outputs = { type: 'custom' as const, data: keep };
-  const key = bytesToHex(secretKey);
   return checked.method === 'bolt12'
-    ? wallet.mintProofsBolt12(
-        operation.amount,
-        reusableMintSubmissionQuote(operation, checked.snapshot),
-        key,
-        options,
-        outputs,
-      )
-    : wallet.mintProofsOnchain(
-        operation.amount,
-        reusableMintSubmissionQuote(operation, checked.snapshot),
-        key,
-        options,
-        outputs,
-      );
+    ? wallet.mintProofsBolt12(operation.amount, checked.snapshot, key, options, outputs)
+    : wallet.mintProofsOnchain(operation.amount, checked.snapshot, key, options, outputs);
 }
 
-/** Compatibility with older reusable-quote endpoints that omit the NUT error code. */
-function reportsSignedOutputs(error: unknown): boolean {
-  if (error instanceof MintOperationError) return false;
-  return /already (issued|signed)|outputs? already/i.test(
-    error instanceof Error ? error.message : String(error),
-  );
+function isAlreadyIssuedError(error: unknown): boolean {
+  if (error instanceof MintOperationError && (error.code === 20002 || error.code === 11003)) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /already (issued|signed)|outputs? already/i.test(message);
 }
 
 export async function executeReusableMint(
@@ -96,26 +78,42 @@ export async function executeReusableMint(
   keys: QuoteKeys,
 ): Promise<MintExecutionResult> {
   const { operation } = ctx;
-  const key = operation.pubkey && (await keys.getMintQuoteKeyPair(operation.pubkey));
-  if (!key)
+  const key = await keys.getMintQuoteKeyPair(operation.pubkey ?? '');
+  if (!key) {
     throw new MintQuoteKeyError(
       `Missing NUT-20 mint quote key for pubkey ${operation.pubkey ?? '(missing)'}`,
     );
-  const checked = await checkQuote(ctx);
-  const assessment = assessMintQuoteClaimability(checked.observation, {
+  }
+
+  const { keep } = deserializeOutputData(operation.outputData);
+  const observed = ctx.observedQuote;
+  const checked: CheckedQuote =
+    observed?.method === 'bolt12'
+      ? { method: 'bolt12', snapshot: mintQuoteToMethodSnapshot<'bolt12'>(observed) }
+      : observed?.method === 'onchain'
+        ? { method: 'onchain', snapshot: mintQuoteToMethodSnapshot<'onchain'>(observed) }
+        : await checkQuote(ctx);
+  const validationError = getReusableMintQuoteValidationError(checked.snapshot, operation);
+  if (validationError) throw validationError;
+  const assessment = assessMintQuoteClaimability(quoteObservation(operation.mintUrl, checked), {
     requestedAmount: operation.amount,
   });
-  if (assessment.status === 'invalid') {
+  if (assessment.status !== 'claimable') {
     const method = operation.method === 'bolt12' ? 'BOLT12' : 'Onchain';
     throw new MintQuoteValidationError(
-      `${method} mint quote ${operation.quoteId} is not claimable: invalid`,
+      `${method} mint quote ${operation.quoteId} is not claimable: ${assessment.status}`,
     );
   }
+
   try {
-    return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey) };
+    return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey, keep) };
   } catch (error) {
-    if (isAlreadyIssuedError(error) || reportsSignedOutputs(error))
+    // A v3 signature rejection takes precedence over legacy duplicate-message matching.
+    if (isV3DrawSignatureRejection(operation, error)) throw error;
+    // On-chain initial errors go directly to the coordinator's recovery path.
+    if (operation.method === 'bolt12' && isAlreadyIssuedError(error)) {
       return { status: 'ALREADY_ISSUED' };
+    }
     throw error;
   }
 }
@@ -125,82 +123,90 @@ async function restore(
 ): Promise<RecoverExecutingResult | null> {
   try {
     const proofs = await ctx.restoreOutputs();
-    return proofs.length ? { status: 'ISSUED', proofs } : null;
+    return proofs.length > 0 ? { status: 'ISSUED', proofs } : null;
   } catch (error) {
+    const { operation } = ctx;
+    const method = operation.method === 'bolt12' ? 'BOLT12' : 'onchain';
     const message = error instanceof Error ? error.message : String(error);
-    ctx.logger?.warn('Failed to recover mint outputs', {
-      operationId: ctx.operation.id,
-      mintUrl: ctx.operation.mintUrl,
-      quoteId: ctx.operation.quoteId,
+    ctx.logger?.warn(`Failed to recover ${method} mint outputs from output data`, {
+      mintUrl: operation.mintUrl,
+      quoteId: operation.quoteId,
+      operationId: operation.id,
       error: message,
     });
     return { status: 'UNRESOLVED', error: message };
   }
 }
 
-/** Restore first. Legacy draws can replay their exact outputs after a sibling issues. */
+/** Restore signed outputs first. Only an empty Restore permits checking the balance for replay. */
 export async function recoverReusableMint(
   ctx: RecoverExecutingContext<ReusableMethod>,
   keys: QuoteKeys,
 ): Promise<RecoverExecutingResult> {
   const restored = await restore(ctx);
   if (restored) return restored;
+
   const { operation } = ctx;
-  const { pubkey, quoteId, startingAmountIssued } = operation;
+  const { pubkey, quoteId } = operation;
   const method = operation.method === 'bolt12' ? 'BOLT12' : 'onchain';
-  if (!pubkey)
+  if (!pubkey) {
     return {
       status: 'UNRESOLVED',
       error: `Recovered: ${method} mint operation ${operation.id} is missing NUT-20 quote pubkey`,
     };
+  }
 
   let checked: CheckedQuote;
   try {
     checked = await checkQuote(ctx);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    ctx.logger?.warn('Failed to check mint quote during recovery', {
-      operationId: operation.id,
+    ctx.logger?.warn(`Failed to check ${method} mint quote during recovery`, {
       mintUrl: operation.mintUrl,
       quoteId,
+      operationId: operation.id,
       error: message,
     });
     return { status: 'UNRESOLVED', error: message };
   }
+  const validationError = getReusableMintQuoteValidationError(checked.snapshot, operation);
+  if (validationError) return { status: 'UNRESOLVED', error: validationError.message };
+
+  const key = await keys.getMintQuoteKeyPair(pubkey);
+  if (!key) {
+    return { status: 'UNRESOLVED', error: `Missing NUT-20 mint quote key for pubkey ${pubkey}` };
+  }
+
   const canonical = await ctx.recordQuoteSnapshot(checked.snapshot);
-  const assessment = assessMintQuoteClaimability(checked.observation, {
+  // A stale poll may match the original position after the canonical quote has advanced.
+  if (
+    hasV3MintOutputs(operation.outputData) &&
+    (!canonical || !operation.startingAmountIssued?.equals(canonical.amountIssued))
+  )
+    return { status: 'UNRESOLVED', error: 'Cannot confirm the original issuance position' };
+  const assessment = assessMintQuoteClaimability(quoteObservation(operation.mintUrl, checked), {
     ...ctx.localClaimabilityFacts,
     requestedAmount: operation.amount,
   });
+  if (assessment.status === 'invalid') {
+    return {
+      status: 'UNRESOLVED',
+      error: `Recovered: ${method} quote ${quoteId} has invalid claimability accounting`,
+    };
+  }
   if (assessment.status !== 'claimable') {
     return {
       status: 'UNRESOLVED',
-      error: `Recovered: ${method} quote ${quoteId} is not claimable: ${assessment.status}`,
+      error: `Recovered: ${method} quote ${quoteId} has ${assessment.remoteAvailable} remotely available, requested ${operation.amount}`,
     };
   }
-  const v3 = hasV3MintOutputs(operation.outputData);
-  // A stale check can match the v3 signing position after the canonical quote has advanced.
-  if (
-    v3 &&
-    startingAmountIssued !== undefined &&
-    (!checked.snapshot.amount_issued.equals(startingAmountIssued) ||
-      (canonical && !canonical.amountIssued.equals(startingAmountIssued)))
-  ) {
-    return {
-      status: 'UNRESOLVED',
-      error: `Recovered: ${method} quote ${quoteId} issuance position changed`,
-    };
-  }
-  const key = await keys.getMintQuoteKeyPair(pubkey);
-  if (!key)
-    return { status: 'UNRESOLVED', error: `Missing NUT-20 mint quote key for pubkey ${pubkey}` };
+
+  const { keep } = deserializeOutputData(operation.outputData);
   try {
-    return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey) };
+    return { status: 'ISSUED', proofs: await submitDraw(ctx, checked, key.secretKey, keep) };
   } catch (error) {
-    // CDK 0.17 also returns 20006 for duplicate legacy outputs. This warrants another
-    // Restore on a reusable retry, but cannot establish issuance or release a reservation.
-    const legacyConflict = !v3 && error instanceof MintOperationError && error.code === 20006;
-    if (legacyConflict || shouldRestoreAfterMintRetry(error) || reportsSignedOutputs(error)) {
+    // A replay rejection can follow a successful submission whose response was lost.
+    if (isAlreadyIssuedError(error) || isV3DrawSignatureRejection(operation, error)) {
       return (
         (await restore(ctx)) ?? {
           status: 'UNRESOLVED',

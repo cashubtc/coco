@@ -8,7 +8,6 @@ import type {
   ProofRepository,
   MeltQuoteRepository,
   MintQuoteRepository,
-  LegacyMintQuoteRepository,
   HistoryProjectionRepository,
   SendOperationRepository,
   MeltOperationRepository,
@@ -34,7 +33,6 @@ import { SqliteCounterRepository } from './repositories/CounterRepository.ts';
 import { SqliteProofRepository } from './repositories/ProofRepository.ts';
 import { SqliteMeltQuoteRepository } from './repositories/MeltQuoteRepository.ts';
 import { SqliteMintQuoteRepository } from './repositories/MintQuoteRepository.ts';
-import { SqliteLegacyMintQuoteRepository } from './repositories/LegacyMintQuoteRepository.ts';
 import { SqliteHistoryRepository } from './repositories/HistoryRepository.ts';
 import { SqliteSendOperationRepository } from './repositories/SendOperationRepository.ts';
 import { SqliteMeltOperationRepository } from './repositories/MeltOperationRepository.ts';
@@ -69,7 +67,6 @@ function createRepositoryScope(database: SqlDatabase): RepositoryTransactionScop
     proofRepository: new SqliteProofRepository(database),
     meltQuoteRepository: new SqliteMeltQuoteRepository(database),
     mintQuoteRepository: new SqliteMintQuoteRepository(database),
-    legacyMintQuoteRepository: new SqliteLegacyMintQuoteRepository(database),
     historyRepository: new SqliteHistoryRepository(database),
     sendOperationRepository: new SqliteSendOperationRepository(database),
     meltOperationRepository: new SqliteMeltOperationRepository(database),
@@ -95,7 +92,6 @@ export class SqlStorageRepositories implements Repositories {
   readonly proofRepository: ProofRepository;
   readonly meltQuoteRepository: MeltQuoteRepository;
   readonly mintQuoteRepository: MintQuoteRepository;
-  readonly legacyMintQuoteRepository: LegacyMintQuoteRepository;
   readonly historyRepository: HistoryProjectionRepository;
   readonly sendOperationRepository: SendOperationRepository;
   readonly meltOperationRepository: MeltOperationRepository;
@@ -118,7 +114,6 @@ export class SqlStorageRepositories implements Repositories {
     this.proofRepository = repositories.proofRepository;
     this.meltQuoteRepository = repositories.meltQuoteRepository;
     this.mintQuoteRepository = repositories.mintQuoteRepository;
-    this.legacyMintQuoteRepository = repositories.legacyMintQuoteRepository;
     this.historyRepository = repositories.historyRepository;
     this.sendOperationRepository = repositories.sendOperationRepository;
     this.meltOperationRepository = repositories.meltOperationRepository;
@@ -172,7 +167,6 @@ export {
   SqliteProofRepository,
   SqliteMeltQuoteRepository,
   SqliteMintQuoteRepository,
-  SqliteLegacyMintQuoteRepository,
   SqliteHistoryRepository,
   SqliteSendOperationRepository,
   SqliteMeltOperationRepository,

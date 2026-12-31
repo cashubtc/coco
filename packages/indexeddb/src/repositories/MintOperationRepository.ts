@@ -1,4 +1,4 @@
-import type { MintOperationRepository } from '@cashu/coco-core/adapter';
+import type { ArchivedMintOutputs, MintOperationRepository } from '@cashu/coco-core/adapter';
 import { deserializeAmount, serializeAmount, stringifyJson } from '@cashu/coco-core/adapter';
 import type { IdbDb, MintOperationRow } from '../lib/db.ts';
 
@@ -171,6 +171,14 @@ export class IdbMintOperationRepository implements MintOperationRepository {
       .anyOf([state])
       .toArray()) as MintOperationRow[];
     return rows.map(rowToOperation);
+  }
+
+  async listArchivedOutputs(): Promise<ArchivedMintOutputs[]> {
+    return this.db.table<ArchivedMintOutputs>('coco_cashu_mint_restore').toArray();
+  }
+
+  async deleteArchivedOutputs(id: string): Promise<boolean> {
+    return (await this.db.table('coco_cashu_mint_restore').where('id').equals(id).delete()) === 1;
   }
 
   async getPending(): Promise<MintOperation[]> {

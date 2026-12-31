@@ -10,15 +10,41 @@ export function decodeTokenWithKeysets(
   keysets: Keyset[],
   expectedUnit?: string,
 ): Token {
+  const decoded = resolveTokenWithKeysets(token, keysets, expectedUnit);
+  if (decoded.proofs.some((proof) => isBlsKeyset(proof.id))) {
+    throw new ProofValidationError('BLS v3 keysets are not supported');
+  }
+  return decoded;
+}
+
+/** Resolve token format, identifiers and unit independently of Coco's admission policy. */
+export function resolveTokenWithKeysets(
+  token: Token | string,
+  keysets: Keyset[],
+  expectedUnit?: string,
+): Token {
   const keysetIds = keysets.map((keyset) => keyset.id);
-  const decoded = typeof token === 'string' ? getDecodedToken(token, keysetIds) : token;
+  const decoded =
+    typeof token === 'string'
+      ? getDecodedToken(token, keysetIds)
+      : {
+          ...token,
+          proofs: token.proofs.map((proof) => {
+            // cashu-ts expands short IDs for encoded tokens only. Full IDs are authoritative,
+            // including when another keyset shares their prefix.
+            if (!/^0[12][0-9a-f]{14}$/i.test(proof.id)) return proof;
+            const matches = new Set(
+              keysetIds.filter((id) => id.startsWith(proof.id.toLowerCase())),
+            );
+            if (matches.size !== 1)
+              throw new ProofValidationError('Unknown or ambiguous short keyset ID');
+            return { ...proof, id: [...matches][0]! };
+          }),
+        };
   const decodedForUnitResolution =
     typeof token === 'string' && !encodedTokenMetadataHasExplicitUnit(token)
       ? { ...decoded, unit: undefined }
       : decoded;
-  if (decoded.proofs.some((proof) => isBlsKeyset(proof.id))) {
-    throw new ProofValidationError('BLS v3 keysets are not supported');
-  }
   const unit = resolveTokenUnit(decodedForUnitResolution, keysets, expectedUnit);
   return { ...decoded, unit };
 }

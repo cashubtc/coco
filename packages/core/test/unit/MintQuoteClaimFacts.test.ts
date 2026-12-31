@@ -34,12 +34,12 @@ describe('Mint Quote claim facts with Batch Mint Operations', () => {
     });
 
     await expect(prepare('bolt11', 'a', 10)).rejects.toThrow(
-      `already claimed by Batch Mint Operation ${batch.id}`,
+      `already tracked by operation ${batch.id}`,
     );
   });
 
   describe('reusable quotes', () => {
-    /** Claims 5 in a finalized batch, 10 in an executing one, and 7 in a failed one. */
+    /** A failed request releases its quote without increasing local issuance. */
     const arrange = async (paid: number) => {
       const onchain = (quote: string, amountPaid: number) =>
         h.quote({ quote, method: 'onchain', amountPaid, pubkey: ownedKey.publicKeyHex });
@@ -53,38 +53,30 @@ describe('Mint Quote claim facts with Batch Mint Operations', () => {
         });
       };
       expect((await batchWith('finalized', 5)).state).toBe('finalized');
-      h.mint.batchBehaviors.push('network');
-      expect((await batchWith('executing', 10)).state).toBe('executing');
       h.mint.batchBehaviors.push({ code: 20008 });
       expect((await batchWith('failed', 7)).state).toBe('failed');
+      return batchWith;
     };
 
-    it('claims exactly the remainder batches leave', async () => {
+    it('can claim the exact remaining balance after finalization and a definitive rejection', async () => {
       await arrange(30);
-
-      const operation = await prepare('onchain', 'reusable', 15);
-
+      await expect(prepare('onchain', 'reusable', 26)).rejects.toMatchObject({
+        reason: 'insufficient_balance',
+      });
+      const operation = await prepare('onchain', 'reusable', 25);
       expect((await h.coco.ops.mint.execute(operation.id)).state).toBe('finalized');
     });
 
-    it('keeps a standalone operation pending when batches leave too little', async () => {
-      await arrange(30);
-
-      const operation = await prepare('onchain', 'reusable', 16);
-
-      expect((await h.coco.ops.mint.execute(operation.id)).state).toBe('pending');
-    });
-
-    it('does not replay a standalone recovery into value batches hold', async () => {
-      await arrange(22);
-      const pending = await prepare('onchain', 'reusable', 8);
-      // An interrupted issuance: the mint reports 17 free, but the batches leave only 7.
-      await h.repo.mintOperationRepository.update({ ...pending, state: 'executing' });
-
-      await h.coco.ops.mint.recovery.run();
-
-      expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('executing');
-      expect(h.mint.requests.filter(({ path }) => path === '/v1/mint/onchain')).toEqual([]);
+    it('blocks every new draw while a batch still owns the quote', async () => {
+      const batchWith = await arrange(30);
+      h.mint.batchBehaviors.push('network');
+      const batch = await batchWith('executing', 10);
+      await expect(prepare('onchain', 'reusable', 1)).rejects.toMatchObject({
+        reason: 'quote_busy',
+      });
+      await h.coco.ops.mint.batch.recovery.run();
+      expect((await h.coco.ops.mint.batch.get(batch.id))?.state).toBe('finalized');
+      expect((await prepare('onchain', 'reusable', 15)).state).toBe('pending');
     });
   });
 });

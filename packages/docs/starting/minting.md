@@ -116,11 +116,15 @@ await coco.ops.mint.finalize(pendingMint.id);
 
 Reusable onchain and BOLT12 mint quotes are created through the same quote API.
 The quote request is the address, offer, or payment request to fund. Refresh the
-quote to observe new incoming amount, then prepare one or more mint operations
-against the same quote ID. Apps that need live updates can listen for
-`mint-quote:updated` and filter by `{ mintUrl, quoteId }`.
+quote to observe payments. Coco claims available value automatically by default.
+To choose withdrawal amounts as shown below, set
+`processors.mintOperationProcessor.autoClaimMintQuotes: false` for the session.
+Wait for funding before preparing a reusable draw and finish it before preparing
+the next one. Apps can listen for `mint-quote:updated` by `{ mintUrl, quoteId }`.
 
 ```ts
+import { Amount } from '@cashu/cashu-ts';
+
 const quote = await coco.quotes.mint.create({
   mintUrl: 'https://minturl.com',
   method: 'onchain',
@@ -134,9 +138,9 @@ const refreshed = await coco.quotes.mint.refresh({
   quoteId: quote.quoteId,
 });
 
-const claimable = refreshed.amountPaid.subtract(refreshed.amountIssued);
+const reported = refreshed.amountPaid.subtract(refreshed.amountIssued);
 
-if (!claimable.isZero()) {
+if (reported.greaterThanOrEqual(Amount.from(5))) {
   const pendingOnchainMint = await coco.ops.mint.prepare({
     quote,
     amount: 5,
@@ -166,13 +170,18 @@ const refreshedOffer = await coco.quotes.mint.refresh({
   quoteId: offerQuote.quoteId,
 });
 
-const pendingOfferMint = await coco.ops.mint.prepare({
-  quote: refreshedOffer,
-  amount: 10,
-});
+const reported = refreshedOffer.amountPaid.subtract(refreshedOffer.amountIssued);
+if (reported.greaterThanOrEqual(Amount.from(10))) {
+  const pendingOfferMint = await coco.ops.mint.prepare({ quote: refreshedOffer, amount: 10 });
+  await coco.ops.mint.execute(pendingOfferMint.id);
+}
 ```
 
-`quoteId` identifies the remote quote, not a local mint operation. Store
+Coco rechecks the available balance and reservation at preparation. If you get
+`MintAdmissionError` with reason `quote_busy`, resume the existing claim. With
+`insufficient_balance`, refresh after more funding or choose a smaller amount.
+
+`quoteId` identifies the remote quote. Store
 `pendingMint.id`, `pendingOnchainMint.id`, or `pendingOfferMint.id` when you
 need to resume a specific operation later.
 

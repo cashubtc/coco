@@ -39,7 +39,6 @@ import type { ExecutingMintOperation, MintOperation } from '../mint/MintOperatio
 import type { MeltQuote } from '../../models/MeltQuote.ts';
 import type { CoreProof } from '../../types.ts';
 import type { Counter } from '../../models/Counter.ts';
-import { claimabilityFacts } from '../../transactions/mintQuoteClaims/ScopedMintQuoteClaims.ts';
 import {
   assertMintSwapIntent,
   initialMintSwapRetry,
@@ -732,10 +731,11 @@ export class MintSwapOperationService {
             : await this.restoreDestination(parent, operation);
       } else {
         const facts = await this.dependencies.transactionRunner.run((tx) =>
-          tx.mintQuoteClaims.getFacts(
-            { mintUrl: operation.mintUrl, method: 'bolt11', quoteId: operation.quoteId },
-            { excludeOperationId: operation.id },
-          ),
+          tx.mintQuoteClaims.getFacts({
+            mintUrl: operation.mintUrl,
+            method: 'bolt11',
+            quoteId: operation.quoteId,
+          }),
         );
         const result = await handler.recoverExecuting({
           ...context,
@@ -749,7 +749,7 @@ export class MintSwapOperationService {
               this.deferPublication(parent.id),
             );
           },
-          localClaimabilityFacts: claimabilityFacts(facts),
+          localClaimabilityFacts: { finalizedAmount: facts.finalizedAmount },
         });
         if (result.status === 'REJECTED')
           throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');

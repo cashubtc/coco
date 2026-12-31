@@ -148,11 +148,12 @@ export function v2MintWallet() {
   // A signed v2 request could return to pending with no error and a stale PAID observation.
   // Only the finalized sibling has a local proof. The other signatures belong to the mint.
   const signed = new Map<string, { id: string; amount: number; C_: string }>();
-  for (const id of ['pending-issued', 'pending-stale', 'finalized']) {
+  function sign(id: string) {
     const { B_ } = outputs.get(id)!.blindedMessage;
     const signature = createBlindSignature(pointFromHex(B_), privKeys['8']!, keysetId);
     signed.set(B_, { id: keysetId, amount: 8, C_: signature.C_.toHex(true) });
   }
+  for (const id of ['pending-issued', 'pending-stale', 'finalized']) sign(id);
   const finalized = outputs.get('finalized')!;
   const proof = finalized.toProof(
     {
@@ -247,7 +248,53 @@ export function v2MintWallet() {
       },
     ],
   };
-  return { tables, seed, signed, check };
+  return { tables, seed, signed, sign, check, checkUpgrade };
+
+  async function checkUpgrade(
+    repo: Repositories,
+    expect: (value: unknown) => { toEqual(expected: unknown): void },
+  ) {
+    const archived = await repo.mintOperationRepository.listArchivedOutputs();
+    expect(archived.map((row) => row.id).sort()).toEqual(['sibling-a', 'sibling-b']);
+    for (const quote of tables.coco_cashu_canonical_mint_quotes) {
+      const stored = await repo.mintQuoteRepository.getMintQuoteById(quote);
+      if (!stored) throw new Error('Missing canonical quote after upgrade');
+      expect(stored.amountPaid.toString()).toEqual(quote.amountPaid);
+      expect(stored.amountIssued.toString()).toEqual(quote.amountIssued);
+    }
+    for (const row of operations) {
+      if (!row.outputDataJson) continue;
+      const operation = await repo.mintOperationRepository.getById(row.id);
+      if (row.id === 'sibling-a' || row.id === 'sibling-b') {
+        expect(operation).toEqual(null);
+        expect(archived.find((entry) => entry.id === row.id)).toEqual({
+          id: row.id,
+          mintUrl,
+          unit,
+          quoteIds: ['reusable'],
+          outputData: JSON.parse(row.outputDataJson),
+        });
+        continue;
+      }
+      if (!operation || operation.state === 'init') throw new Error('Lost original mint plan');
+      expect(operation.state).toEqual(row.state);
+      expect('startingAmountIssued' in operation).toEqual(false);
+      expect(operation.outputData).toEqual(JSON.parse(row.outputDataJson));
+    }
+    await checkMaterial(repo, expect);
+    // A failed proof import must roll the archive deletion back as well.
+    const rollback = new Error('abort import');
+    try {
+      await repo.withTransaction(async (tx) => {
+        expect(await tx.mintOperationRepository.deleteArchivedOutputs('sibling-a')).toEqual(true);
+        expect(await tx.mintOperationRepository.deleteArchivedOutputs('sibling-a')).toEqual(false);
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
+    expect((await repo.mintOperationRepository.listArchivedOutputs()).length).toEqual(2);
+  }
 
   async function check(
     rows: V2MintRow[],
@@ -300,9 +347,14 @@ export function v2MintWallet() {
     expect(requests.get('failed')?.state).toEqual('failed');
     expect(requests.get('finalized')?.state).toEqual('finalized');
     expect(secrets.size).toEqual(9);
+    await checkMaterial(repo, expect);
+  }
+
+  async function checkMaterial(
+    repo: Repositories,
+    expect: (value: unknown) => { toEqual(expected: unknown): void },
+  ) {
     expect(await repo.mintRepository.isTrustedMint(mintUrl)).toEqual(true);
-    const legacy = await repo.legacyMintQuoteRepository.getPendingLegacyMintQuotes(mintUrl);
-    expect(legacy.map((quote) => quote.quoteId)).toEqual(['unpaid']);
     const key = await repo.keyRingRepository.getPersistedKeyPair(pubkey, 'nut20_mint_quote');
     expect(key?.publicKeyHex).toEqual(reusable.pubkey);
     expect(await repo.counterRepository.getCounter(mintUrl, keysetId)).toEqual({
@@ -311,4 +363,71 @@ export function v2MintWallet() {
       counter: 9,
     });
   }
+}
+
+/** Raw rows at SQL 047 / Dexie 37. Disjoint requests survive even if a quote is missing. */
+export function overlappingMintRequests() {
+  const groups = [
+    ['alone', ['a', 'b']],
+    ['left', ['c', 'd']],
+    ['right', ['d', 'e']],
+    ['mixed', ['f', 'g']],
+    ['missing', ['h', 'absent']],
+  ] as const;
+  const quotes = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'].map((id) => ({
+    ...fixedQuote(id, 'PAID'),
+    method: 'onchain',
+    reusable: 1,
+    state: null,
+    amount: null,
+  }));
+  const mint = {
+    mintUrl,
+    method: 'onchain',
+    unit,
+    state: 'executing',
+    createdAt: seconds,
+    updatedAt: seconds,
+    outputDataJson: JSON.stringify({ keep: [], send: [] }),
+  };
+  const single = { ...mint, amount: '8', methodDataJson: '{}', request: 'request' };
+  const tables = {
+    coco_cashu_canonical_mint_quotes: quotes,
+    coco_cashu_mint_operations: [
+      { ...single, id: 'single', quoteId: 'g' },
+      { ...single, id: 'lone', quoteId: 'i', state: 'pending' },
+    ],
+    coco_cashu_batch_mint_operations: groups.map(([id]) => ({ ...mint, id })),
+    coco_cashu_batch_mint_members: groups.flatMap(([operationId, ids]) =>
+      ids.map((quoteId, ordinal) => ({
+        operationId,
+        ordinal,
+        mintUrl,
+        quoteId,
+        request: 'request',
+        amount: '8',
+      })),
+    ),
+  };
+  async function check(
+    repo: Repositories,
+    expect: (value: unknown) => { toEqual(expected: unknown): void },
+  ) {
+    const archive = await repo.mintOperationRepository.listArchivedOutputs();
+    expect(archive.map(({ id, quoteIds }) => [id, ...quoteIds]).sort()).toEqual([
+      ['left', 'c', 'd'],
+      ['mixed', 'f', 'g'],
+      ['right', 'd', 'e'],
+      ['single', 'g'],
+    ]);
+    expect(await repo.mintOperationRepository.getById('single')).toEqual(null);
+    expect((await repo.mintOperationRepository.getById('lone'))?.state).toEqual('executing');
+    const active = await repo.batchMint.operationRepository.listInFlight();
+    expect(active.map((op) => op.id).sort()).toEqual(['alone', 'missing']);
+    for (const [id, quoteIds] of groups) {
+      const batch = active.find((op) => op.id === id);
+      if (batch) expect(batch.members.map((member) => member.quoteId)).toEqual(quoteIds);
+    }
+  }
+  return { tables, check };
 }

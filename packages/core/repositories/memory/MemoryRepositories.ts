@@ -4,7 +4,6 @@ import type {
   HistoryProjectionRepository,
   KeyRingRepository,
   KeysetRepository,
-  LegacyMintQuoteRepository,
   MeltQuoteRepository,
   MeltOperationRepository,
   MintQuoteRepository,
@@ -25,7 +24,6 @@ import { MemoryKeyRingRepository } from './MemoryKeyRingRepository';
 import { MemoryKeysetRepository } from './MemoryKeysetRepository';
 import { MemoryMeltOperationRepository } from './MemoryMeltOperationRepository';
 import { MemoryMeltQuoteRepository } from './MemoryMeltQuoteRepository';
-import { MemoryLegacyMintQuoteRepository } from './MemoryLegacyMintQuoteRepository';
 import { MemoryMintQuoteRepository } from './MemoryMintQuoteRepository';
 import { MemoryMintRepository } from './MemoryMintRepository';
 import { MemoryProofRepository } from './MemoryProofRepository';
@@ -52,7 +50,6 @@ export class MemoryRepositories implements Repositories {
   keysetRepository: KeysetRepository;
   proofRepository: ProofRepository;
   mintQuoteRepository: MintQuoteRepository;
-  legacyMintQuoteRepository: LegacyMintQuoteRepository;
   meltQuoteRepository: MeltQuoteRepository;
   historyRepository: HistoryProjectionRepository;
   sendOperationRepository: SendOperationRepository;
@@ -86,7 +83,6 @@ export class MemoryRepositories implements Repositories {
     this.keysetRepository = this.wrapRootRepository(this.state.keysetRepository);
     this.proofRepository = this.wrapRootRepository(this.state.proofRepository);
     this.mintQuoteRepository = this.wrapRootRepository(this.state.mintQuoteRepository);
-    this.legacyMintQuoteRepository = this.wrapRootRepository(this.state.legacyMintQuoteRepository);
     this.meltQuoteRepository = this.wrapRootRepository(this.state.meltQuoteRepository);
     this.historyRepository = this.wrapRootRepository(this.state.historyRepository);
     this.sendOperationRepository = this.wrapRootRepository(this.state.sendOperationRepository);
@@ -188,7 +184,6 @@ function createMemoryRepositoryState() {
     keysetRepository: new MemoryKeysetRepository(),
     proofRepository: new MemoryProofRepository(),
     mintQuoteRepository,
-    legacyMintQuoteRepository: new MemoryLegacyMintQuoteRepository(),
     meltQuoteRepository: new MemoryMeltQuoteRepository(),
     historyRepository: new MemoryHistoryRepository({
       sendOperationRepository,

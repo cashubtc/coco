@@ -269,6 +269,21 @@ describe('MintOperationService', () => {
     state: 'executing',
   });
 
+  async function persistActive(op: PendingMintOperation | ExecutingMintOperation) {
+    if (!(await quoteRepo.getMintQuoteById(op))) {
+      if (op.method === 'onchain') await persistOnchainQuote(op.quoteId);
+      else await quoteLifecycle.ensureMintQuoteRecordForOperation(op);
+    }
+    await operationRepo.create(op);
+  }
+
+  async function claim(method: 'bolt11' | 'onchain', quoteId: string) {
+    const decision = await service.getMintQuoteClaim({ mintUrl, method, quoteId });
+    if (!decision) throw new Error('Expected a claim');
+    await service.claimMintQuote(decision);
+    return operationRepo.getByQuoteId(mintUrl, method, quoteId);
+  }
+
   beforeEach(async () => {
     repositories = new MemoryRepositories();
     operationRepo = repositories.mintOperationRepository;
@@ -357,16 +372,17 @@ describe('MintOperationService', () => {
           state: 'UNPAID',
         }),
       ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromBolt11Response(quote.mintUrl, {
+      fetchRemoteQuote: mock(async ({ quote }) => {
+        if (quote.reusable) return quote;
+        return mintQuoteFromBolt11Response(quote.mintUrl, {
           quote: quote.quoteId,
           request: 'lnbc1paid',
           amount: quote.amount,
           unit: quote.unit,
           expiry: Math.floor(Date.now() / 1000) + 3600,
           state: 'PAID',
-        }),
-      ),
+        });
+      }),
       execute: mockExecute,
       recoverExecuting: mockRecoverExecuting,
       checkPending: mockCheckPending,
@@ -503,7 +519,7 @@ describe('MintOperationService', () => {
 
   it('prepare accepts reusable onchain quotes with an explicit amount', async () => {
     const onchainQuoteId = 'onchain-quote-1';
-    await persistOnchainQuote(onchainQuoteId);
+    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10) });
     const onchainHandler = {
       ...handler,
       validateQuoteForPrepare: mock(async () => {}),
@@ -572,27 +588,8 @@ describe('MintOperationService', () => {
     expect(await operationRepo.getByMintUrl(mintUrl)).toHaveLength(0);
   });
 
-  it('prepare allows sibling onchain operations for one reusable quote', async () => {
-    const onchainQuoteId = 'onchain-quote-1';
-    await persistOnchainQuote(onchainQuoteId);
-    const onchainHandler = {
-      ...handler,
-      validateQuoteForPrepare: mock(async () => {}),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    await service.prepare({ mintUrl, method: 'onchain', quoteId: onchainQuoteId }, Amount.from(10));
-    await service.prepare({ mintUrl, method: 'onchain', quoteId: onchainQuoteId }, Amount.from(5));
-
-    const operations = await operationRepo.getByMintUrl(mintUrl);
-
-    expect(operations).toHaveLength(2);
-    expect(operations.every((operation) => operation.quoteId === onchainQuoteId)).toBe(true);
-    expect(new Set(operations.map((operation) => operation.id)).size).toBe(2);
-  });
-
   it('prepare rolls counters and operation back when persistence fails', async () => {
-    await persistOnchainQuote();
+    await persistOnchainQuote(undefined, { paid: Amount.from(10) });
     const withTransaction = repositories.withTransaction.bind(repositories);
     repositories.withTransaction = (work) =>
       withTransaction((scope) => {
@@ -778,12 +775,16 @@ describe('MintOperationService', () => {
     );
 
     const stored = await quoteRepo.getMintQuote(mintUrl, 'onchain', onchainQuoteId);
-    const assessment = await service.getMintQuoteClaimability(mintUrl, 'onchain', onchainQuoteId);
+    const assessment = await service.getMintQuoteClaim({
+      mintUrl,
+      method: 'onchain',
+      quoteId: onchainQuoteId,
+    });
 
     expect(stored?.amountPaid.equals(Amount.from(10))).toBe(true);
     expect(stored?.amountIssued.equals(Amount.zero())).toBe(true);
     expect(stored?.remoteUpdatedAt).toBe(11);
-    expect(assessment?.status).toBe('claimable');
+    expect(assessment?.kind).toBe('available');
   });
 
   it('refreshMintQuote updates reusable onchain quote data before emitting', async () => {
@@ -1470,12 +1471,11 @@ describe('MintOperationService', () => {
 
     const first = await service.prepare(quote, Amount.from(10));
 
-    await expect(service.prepare(quote, Amount.from(10))).rejects.toThrow(
-      `Mint quote ${quote.quoteId} is already tracked by operation ${first.id} in state pending`,
-    );
-
+    await expect(service.prepare(quote, Amount.from(10))).rejects.toMatchObject({
+      reason: 'quote_busy',
+    });
     const operations = await operationRepo.getByQuoteId(mintUrl, 'bolt11', quote.quoteId);
-    expect(operations).toHaveLength(1);
+    expect(operations).toEqual([first]);
   });
 
   it('prepare can redeem a quote imported through QuoteLifecycle', async () => {
@@ -1750,9 +1750,7 @@ describe('MintOperationService', () => {
     await quoteRepo.upsertMintQuote({ ...canonical, state: 'UNPAID' });
     const operation = await service.prepare(canonical, canonical.amount);
 
-    const claimed = await service.claimMintQuote(mintUrl, 'bolt11', quoteId, {
-      autoClaimRemaining: false,
-    });
+    const claimed = await claim('bolt11', quoteId);
 
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.id).toBe(operation.id);
@@ -1779,7 +1777,7 @@ describe('MintOperationService', () => {
     });
 
     await proofRepo.saveProofs(mintUrl, [toCoreProof('out-1', operation.id)]);
-    const claimed = await service.claimMintQuote(mintUrl, 'bolt11', quoteId);
+    const claimed = await claim('bolt11', quoteId);
 
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.id).toBe(operation.id);
@@ -1804,15 +1802,13 @@ describe('MintOperationService', () => {
       Amount.from(10),
     );
 
-    const firstClaim = await service.claimMintQuote(mintUrl, 'bolt11', quoteId);
-    const repeatedClaim = await service.claimMintQuote(mintUrl, 'bolt11', quoteId);
-    const startupClaims = await service.claimPendingMintQuotes();
+    const firstClaim = await claim('bolt11', quoteId);
+    const repeatedClaim = await service.getMintQuoteClaim(operation);
 
     expect(firstClaim).toHaveLength(1);
     expect(firstClaim[0]?.id).toBe(operation.id);
     expect(firstClaim[0]?.state).toBe('finalized');
-    expect(repeatedClaim).toEqual([]);
-    expect(startupClaims).toEqual([]);
+    expect(repeatedClaim).toBeUndefined();
     expect(handler.execute).toHaveBeenCalledTimes(1);
   });
 
@@ -1824,12 +1820,11 @@ describe('MintOperationService', () => {
     );
     (mintService.isTrustedMint as Mock<any>).mockResolvedValue(false);
 
-    const automaticClaims = await service.claimPendingMintQuotes();
-
-    expect(automaticClaims).toEqual([]);
-    await expect(service.claimMintQuote(mintUrl, 'bolt11', quoteId)).rejects.toThrow(
+    await repositories.mintRepository.setMintTrusted(mintUrl, false);
+    await expect(service.getMintQuoteClaim(operation)).rejects.toThrow(
       `Mint ${mintUrl} is not trusted`,
     );
+    await expect(service.execute(operation.id)).rejects.toThrow(`Mint ${mintUrl} is not trusted`);
     expect(handler.execute).not.toHaveBeenCalled();
     expect((await operationRepo.getById(operation.id))?.state).toBe('pending');
   });
@@ -1860,9 +1855,7 @@ describe('MintOperationService', () => {
       return { status: 'ISSUED', proofs: [makeProof('out-1')] };
     });
 
-    const backgroundClaim = service.claimMintQuote(mintUrl, 'bolt11', quoteId, {
-      autoClaimRemaining: false,
-    });
+    const backgroundClaim = claim('bolt11', quoteId);
     await executionStarted.promise;
     const explicitExecution = api.execute(pending.id);
     releaseExecution.resolve();
@@ -1884,7 +1877,7 @@ describe('MintOperationService', () => {
   it('execute recovers an orphaned executing operation', async () => {
     await persistQuote();
     const executing = makeExecutingOp('orphaned-executing');
-    await operationRepo.create(executing);
+    await persistActive(executing);
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({
       status: 'ISSUED',
       proofs: [makeProof('out-1')],
@@ -1935,332 +1928,12 @@ describe('MintOperationService', () => {
     expect(handler.recoverExecuting).not.toHaveBeenCalled();
   });
 
-  it('finalize leaves underfunded reusable onchain operations pending', async () => {
-    const onchainQuoteId = 'onchain-quote-underfunded';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(4), issued: Amount.zero() });
-    const pendingOp: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-underfunded'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(10),
-      outputData: makeSerializedOutputData('out-1', Amount.from(10)),
-    };
-    await operationRepo.create(pendingOp);
-
-    const result = await service.finalize(pendingOp.id);
-    const stored = await operationRepo.getById(pendingOp.id);
-
-    expect(result.state).toBe('pending');
-    expect(stored?.state).toBe('pending');
-    expect(handler.execute).not.toHaveBeenCalled();
-  });
-
-  it('finalize executes funded reusable onchain withdrawals without refreshing quote issuance', async () => {
-    const onchainQuoteId = 'onchain-quote-funded';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const pendingOp: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-funded'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      outputData: makeSerializedOutputData('out-1', Amount.from(5)),
-    };
-    await operationRepo.create(pendingOp);
-
-    const onchainHandler = {
-      ...handler,
-      execute: mock(
-        async ({ operation }): Promise<MintExecutionResult> => ({
-          status: 'ISSUED',
-          proofs: outputProofs(operation),
-        }),
-      ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromOnchainResponse(quote.mintUrl, {
-          quote: quote.quoteId,
-          request: quote.request,
-          unit: quote.unit,
-          expiry: quote.expiry,
-          pubkey: quote.quoteData.pubkey,
-          amount_paid: Amount.from(10),
-          amount_issued: Amount.from(5),
-        }),
-      ),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    const result = await service.finalize(pendingOp.id);
-    const stored = await operationRepo.getById(pendingOp.id);
-    const quote = await quoteRepo.getMintQuote(mintUrl, 'onchain', onchainQuoteId);
-
-    expect(result.state).toBe('finalized');
-    expect(stored?.state).toBe('finalized');
-    expect(onchainHandler.execute).toHaveBeenCalled();
-    expect(onchainHandler.fetchRemoteQuote).not.toHaveBeenCalled();
-    expect(quote?.method).toBe('onchain');
-    if (quote?.method !== 'onchain') throw new Error('Expected onchain quote');
-    expect(quote.amountIssued.equals(Amount.zero())).toBe(true);
-  });
-
-  it('finalize subtracts executing reusable onchain siblings from claimable balance', async () => {
-    const onchainQuoteId = 'onchain-quote-reserved';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    await operationRepo.create({
-      ...makeExecutingOp('onchain-executing-sibling'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-    });
-    const pendingOp: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-reserved-pending'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      outputData: makeSerializedOutputData('out-1', Amount.from(5)),
-    };
-    await operationRepo.create(pendingOp);
-
-    const result = await service.finalize(pendingOp.id);
-    const stored = await operationRepo.getById(pendingOp.id);
-
-    expect(result.state).toBe('pending');
-    expect(stored?.state).toBe('pending');
-    expect(handler.execute).not.toHaveBeenCalled();
-  });
-
-  it('finalize treats finalized reusable onchain siblings as issued when quote data is stale', async () => {
-    const onchainQuoteId = 'onchain-quote-local-issued';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const finalized: FinalizedMintOperation<'onchain'> = {
-      ...makeExecutingOp('onchain-local-issued-finalized'),
-      method: 'onchain',
-      state: 'finalized',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-    };
-    await operationRepo.create(finalized);
-    const pendingOp: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-local-issued-pending'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      outputData: makeSerializedOutputData('out-1', Amount.from(5)),
-    };
-    await operationRepo.create(pendingOp);
-
-    const onchainHandler = {
-      ...handler,
-      execute: mock(
-        async ({ operation }): Promise<MintExecutionResult> => ({
-          status: 'ISSUED',
-          proofs: outputProofs(operation),
-        }),
-      ),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation((method: string) =>
-      method === 'onchain' ? onchainHandler : handler,
-    );
-
-    const result = await service.finalize(pendingOp.id);
-    const stored = await operationRepo.getById(pendingOp.id);
-
-    expect(result.state).toBe('pending');
-    expect(stored?.state).toBe('pending');
-    expect(onchainHandler.execute).not.toHaveBeenCalled();
-  });
-
-  it('claimMintQuote executes the ordered funded prefix of reusable onchain siblings', async () => {
-    const onchainQuoteId = 'onchain-quote-prefix';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const first: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-prefix-a', 'onchain-prefix-a'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 1,
-      outputData: makeSerializedOutputData('onchain-prefix-a', Amount.from(7)),
-    };
-    const second: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-prefix-b', 'onchain-prefix-b'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 2,
-      outputData: makeSerializedOutputData('onchain-prefix-b', Amount.from(5)),
-    };
-    await operationRepo.create(first);
-    await operationRepo.create(second);
-
-    const onchainHandler = {
-      ...handler,
-      execute: mock(
-        async ({ operation }: any): Promise<MintExecutionResult> => ({
-          status: 'ISSUED',
-          proofs: outputProofs(operation),
-        }),
-      ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromOnchainResponse(quote.mintUrl, {
-          quote: quote.quoteId,
-          request: quote.request,
-          unit: quote.unit,
-          expiry: quote.expiry,
-          pubkey: quote.quoteData.pubkey,
-          amount_paid: Amount.from(10),
-          amount_issued: Amount.from(7),
-        }),
-      ),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-    const storedFirst = await operationRepo.getById(first.id);
-    const storedSecond = await operationRepo.getById(second.id);
-
-    expect(claimed.map((operation) => operation.id)).toEqual([first.id]);
-    expect(storedFirst?.state).toBe('finalized');
-    expect(storedSecond?.state).toBe('pending');
-  });
-
-  it('claimMintQuote ignores duplicate unchanged reusable quote snapshots', async () => {
-    const onchainQuoteId = 'onchain-quote-duplicate';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const first: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-duplicate-a', 'onchain-duplicate-a'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 1,
-      outputData: makeSerializedOutputData('onchain-duplicate-a', Amount.from(7)),
-    };
-    const second: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-duplicate-b', 'onchain-duplicate-b'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 2,
-      outputData: makeSerializedOutputData('onchain-duplicate-b', Amount.from(5)),
-    };
-    await operationRepo.create(first);
-    await operationRepo.create(second);
-
-    const onchainHandler = {
-      ...handler,
-      execute: mock(
-        async ({ operation }: any): Promise<MintExecutionResult> => ({
-          status: 'ISSUED',
-          proofs: outputProofs(operation),
-        }),
-      ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromOnchainResponse(quote.mintUrl, {
-          quote: quote.quoteId,
-          request: quote.request,
-          unit: quote.unit,
-          expiry: quote.expiry,
-          pubkey: quote.quoteData.pubkey,
-          amount_paid: Amount.from(10),
-          amount_issued: Amount.from(7),
-        }),
-      ),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    const firstClaim = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-    const secondClaim = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-    const storedSecond = await operationRepo.getById(second.id);
-
-    expect(firstClaim.map((operation) => operation.id)).toEqual([first.id]);
-    expect(secondClaim).toEqual([]);
-    expect(onchainHandler.execute).toHaveBeenCalledTimes(1);
-    expect(storedSecond?.state).toBe('pending');
-  });
-
-  it('claimMintQuote supports multiple partial withdrawals from one reusable quote', async () => {
-    const onchainQuoteId = 'onchain-quote-partials';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const first: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-partial-a', 'onchain-partial-a'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 1,
-      outputData: makeSerializedOutputData('onchain-partial-a', Amount.from(7)),
-    };
-    const second: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-partial-b', 'onchain-partial-b'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 2,
-      outputData: makeSerializedOutputData('onchain-partial-b', Amount.from(5)),
-    };
-    await operationRepo.create(first);
-    await operationRepo.create(second);
-
-    const issuedSnapshots = [Amount.from(7), Amount.from(12)];
-    const paidSnapshots = [Amount.from(10), Amount.from(12)];
-    const onchainHandler = {
-      ...handler,
-      execute: mock(
-        async ({ operation }: any): Promise<MintExecutionResult> => ({
-          status: 'ISSUED',
-          proofs: outputProofs(operation),
-        }),
-      ),
-      fetchRemoteQuote: mock(async ({ quote }) => {
-        const issued = issuedSnapshots.shift() ?? Amount.from(12);
-        const paid = paidSnapshots.shift() ?? Amount.from(12);
-        return mintQuoteFromOnchainResponse(quote.mintUrl, {
-          quote: quote.quoteId,
-          request: quote.request,
-          unit: quote.unit,
-          expiry: quote.expiry,
-          pubkey: quote.quoteData.pubkey,
-          amount_paid: paid,
-          amount_issued: issued,
-        });
-      }),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    const firstClaim = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(12), issued: Amount.from(7) });
-    const secondClaim = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-
-    expect(firstClaim.map((operation) => operation.id)).toEqual([first.id]);
-    expect(secondClaim.map((operation) => operation.id)).toEqual([second.id]);
-    expect((await operationRepo.getById(first.id))?.state).toBe('finalized');
-    expect((await operationRepo.getById(second.id))?.state).toBe('finalized');
-  });
-
   it('claimMintQuote creates one auto-claim operation when a reusable quote has no pending siblings', async () => {
     const onchainQuoteId = 'onchain-quote-auto-empty';
     await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
     const { executedAmounts } = useAutoClaimOnchainHandler(Amount.from(10));
 
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId);
+    const claimed = await claim('onchain', onchainQuoteId);
     const operations = await operationRepo.getByQuoteId(mintUrl, 'onchain', onchainQuoteId);
 
     expect(claimed).toHaveLength(1);
@@ -2279,10 +1952,14 @@ describe('MintOperationService', () => {
     });
     useAutoClaimOnchainHandler(Amount.from(10));
 
-    const assessment = await service.getMintQuoteClaimability(mintUrl, 'onchain', onchainQuoteId);
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId);
+    const assessment = await service.getMintQuoteClaim({
+      mintUrl,
+      method: 'onchain',
+      quoteId: onchainQuoteId,
+    });
+    const claimed = await claim('onchain', onchainQuoteId);
 
-    expect(assessment?.status).toBe('claimable');
+    expect(assessment?.kind).toBe('available');
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.state).toBe('finalized');
   });
@@ -2302,19 +1979,19 @@ describe('MintOperationService', () => {
       expiry,
     });
 
-    const onchainAssessment = await service.getMintQuoteClaimability(
+    const onchainAssessment = await service.getMintQuoteClaim({
       mintUrl,
-      'onchain',
-      onchainQuoteId,
-    );
-    const bolt12Assessment = await service.getMintQuoteClaimability(
+      method: 'onchain',
+      quoteId: onchainQuoteId,
+    });
+    const bolt12Assessment = await service.getMintQuoteClaim({
       mintUrl,
-      'bolt12',
-      bolt12QuoteId,
-    );
+      method: 'bolt12',
+      quoteId: bolt12QuoteId,
+    });
 
-    expect(onchainAssessment?.status).toBe('claimable');
-    expect(bolt12Assessment?.status).toBe('claimable');
+    expect(onchainAssessment?.kind).toBe('available');
+    expect(bolt12Assessment?.kind).toBe('available');
   });
 
   it('claimMintQuote prepares and issues reusable balance after expiry', async () => {
@@ -2326,132 +2003,11 @@ describe('MintOperationService', () => {
     });
     const { onchainHandler } = useAutoClaimOnchainHandler(Amount.from(10));
 
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId);
+    const claimed = await claim('onchain', onchainQuoteId);
 
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.state).toBe('finalized');
     expect(onchainHandler.execute).toHaveBeenCalled();
-  });
-
-  it('preserves finalized and reserved reusable accounting after expiry', async () => {
-    const onchainQuoteId = 'onchain-quote-local-accounting-after-expiry';
-    await persistOnchainQuote(onchainQuoteId, {
-      paid: Amount.from(20),
-      issued: Amount.zero(),
-      expiry: Math.floor(Date.now() / 1000) - 1,
-    });
-    const finalized: FinalizedMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-expired-finalized'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-      state: 'finalized',
-    };
-    const reserved: ExecutingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-expired-reserved'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(5),
-      pubkey: '02'.padEnd(66, '1'),
-      state: 'executing',
-    };
-    const pending: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-expired-pending'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(8),
-      pubkey: '02'.padEnd(66, '1'),
-      outputData: makeSerializedOutputData('out-1', Amount.from(8)),
-    };
-    await operationRepo.create(finalized);
-    await operationRepo.create(reserved);
-    await operationRepo.create(pending);
-    useAutoClaimOnchainHandler(Amount.from(20));
-
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId, {
-      autoClaimRemaining: false,
-    });
-
-    expect(claimed.map((operation) => operation.id)).toEqual([pending.id]);
-    expect((await operationRepo.getById(finalized.id))?.state).toBe('finalized');
-    expect((await operationRepo.getById(reserved.id))?.state).toBe('executing');
-    expect((await operationRepo.getById(pending.id))?.state).toBe('finalized');
-  });
-
-  it('claimMintQuote auto-claims the remaining reusable quote balance after pending siblings', async () => {
-    const onchainQuoteId = 'onchain-quote-auto-remainder';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.zero() });
-    const pending: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-auto-existing', 'onchain-auto-existing'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      amount: Amount.from(7),
-      pubkey: '02'.padEnd(66, '1'),
-      createdAt: 1,
-      outputData: makeSerializedOutputData('onchain-auto-existing', Amount.from(7)),
-    };
-    await operationRepo.create(pending);
-    const { executedAmounts } = useAutoClaimOnchainHandler(Amount.from(10));
-
-    const claimed = await service.claimMintQuote(mintUrl, 'onchain', onchainQuoteId);
-    const operations = await operationRepo.getByQuoteId(mintUrl, 'onchain', onchainQuoteId);
-
-    expect(claimed).toHaveLength(2);
-    expect(executedAmounts).toEqual(['7', '3']);
-    expect(operations).toHaveLength(2);
-    expect(operations.every((operation) => operation.state === 'finalized')).toBe(true);
-    expect(
-      operations
-        .map((operation) => operation.amount.toString())
-        .sort((a, b) => Number(a) - Number(b)),
-    ).toEqual(['3', '7']);
-  });
-
-  it('recoverExecutingOperation finalizes one reusable quote sibling without touching another', async () => {
-    const onchainQuoteId = 'onchain-quote-recover-sibling';
-    await persistOnchainQuote(onchainQuoteId, { paid: Amount.from(10), issued: Amount.from(10) });
-    const executing: ExecutingMintOperation<'onchain'> = {
-      ...makeExecutingOp('onchain-recover-executing'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      pubkey: '02'.padEnd(66, '1'),
-    };
-    const pending: PendingMintOperation<'onchain'> = {
-      ...makePendingOp('onchain-recover-pending'),
-      method: 'onchain',
-      quoteId: onchainQuoteId,
-      pubkey: '02'.padEnd(66, '1'),
-    };
-    await operationRepo.create(executing);
-    await operationRepo.create(pending);
-
-    const onchainHandler = {
-      ...handler,
-      recoverExecuting: mock(
-        async (): Promise<RecoverExecutingResult> => ({
-          status: 'ISSUED',
-          proofs: [makeProof('out-1')],
-        }),
-      ),
-      fetchRemoteQuote: mock(async ({ quote }) =>
-        mintQuoteFromOnchainResponse(quote.mintUrl, {
-          quote: quote.quoteId,
-          request: quote.request,
-          unit: quote.unit,
-          expiry: quote.expiry,
-          pubkey: quote.quoteData.pubkey,
-          amount_paid: Amount.from(10),
-          amount_issued: Amount.from(10),
-        }),
-      ),
-    } as unknown as MintMethodHandler<'onchain'>;
-    (handlerProvider.get as Mock<any>).mockImplementation(() => onchainHandler);
-
-    await service.recoverExecutingOperation(executing);
-
-    expect((await operationRepo.getById(executing.id))?.state).toBe('finalized');
-    expect((await operationRepo.getById(pending.id))?.state).toBe('pending');
   });
 
   it('recoverExecutingOperation finalizes recovered reusable outputs without quote refresh', async () => {
@@ -2463,7 +2019,7 @@ describe('MintOperationService', () => {
       quoteId: onchainQuoteId,
       pubkey: '02'.padEnd(66, '1'),
     };
-    await operationRepo.create(executing);
+    await persistActive(executing);
 
     const onchainHandler = {
       ...handler,
@@ -2487,7 +2043,7 @@ describe('MintOperationService', () => {
 
   it('recoverExecutingOperation finalizes when handler marks FINALIZED', async () => {
     const op = makeExecutingOp('exec-1');
-    await operationRepo.create(op);
+    await persistActive(op);
 
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({
       status: 'ISSUED',
@@ -2502,7 +2058,7 @@ describe('MintOperationService', () => {
 
   it('recoverExecutingOperation retains executing when recovery has no definitive issuance evidence', async () => {
     const op = makeExecutingOp('exec-2');
-    await operationRepo.create(op);
+    await persistActive(op);
 
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({
       status: 'UNRESOLVED',
@@ -2518,18 +2074,18 @@ describe('MintOperationService', () => {
 
   it('rejects incomplete recovered proofs and retains executing', async () => {
     const op = makeExecutingOp('exec-3');
-    await operationRepo.create(op);
+    await persistActive(op);
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({ status: 'ISSUED', proofs: [] });
     await expect(service.recoverExecutingOperation(op)).rejects.toThrow('allocated outputs');
     expect((await operationRepo.getById(op.id))?.state).toBe('executing');
   });
 
-  it('recoverExecutingOperation fails expired attempts without re-emitting pending', async () => {
+  it('retains a reservation when a replay is rejected after expiry', async () => {
     const op = makeExecutingOp('exec-invalid');
     const finalizedEvents: Array<CoreEvents['mint-op:finalized']> = [];
     const failedEvents: Array<CoreEvents['mint-op:failed']> = [];
     const pendingEvents: Array<CoreEvents['mint-op:pending']> = [];
-    await operationRepo.create(op);
+    await persistActive(op);
     eventBus.on('mint-op:finalized', (event) => {
       finalizedEvents.push(event);
     });
@@ -2549,21 +2105,17 @@ describe('MintOperationService', () => {
 
     const stored = await operationRepo.getById(op.id);
 
-    expect(stored?.state).toBe('failed');
+    expect(stored?.state).toBe('executing');
     expect(stored?.error).toBe(`Recovered: quote ${quoteId} expired while executing mint`);
     expect(finalizedEvents).toHaveLength(0);
     expect(pendingEvents).toHaveLength(0);
-    expect(failedEvents).toHaveLength(1);
-    expect(failedEvents[0]?.operationId).toBe(op.id);
-    expect(failedEvents[0]?.operation.state).toBe('failed');
-    expect(failedEvents[0]?.operation.terminalFailure?.reason).toBe(
-      `Recovered: quote ${quoteId} expired while executing mint`,
-    );
+    expect(failedEvents).toHaveLength(0);
+    await expect(service.prepare(op, op.amount)).rejects.toMatchObject({ reason: 'quote_busy' });
   });
 
   it('retains an ambiguous executing operation when recovery finds invalid quote data', async () => {
     const op = makeExecutingOp('exec-invalid-redeem');
-    await operationRepo.create(op);
+    await persistActive(op);
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({
       status: 'UNRESOLVED',
       error: 'Invalid accounting',
@@ -2574,7 +2126,7 @@ describe('MintOperationService', () => {
 
   it('finalize throws when executing recovery is inconclusive', async () => {
     const op = makeExecutingOp('exec-4');
-    await operationRepo.create(op);
+    await persistActive(op);
 
     (handler.recoverExecuting as Mock<any>).mockResolvedValueOnce({ status: 'UNRESOLVED' });
 
@@ -2583,14 +2135,10 @@ describe('MintOperationService', () => {
     );
   });
 
-  it('getOperationByQuote returns null when no tracked operation exists for the quote', async () => {
-    await expect(service.getOperationByQuote(mintUrl, 'bolt11', quoteId)).resolves.toBeNull();
-  });
-
   it('retains executing when an already-issued response cannot restore exact proofs', async () => {
     await persistQuote();
     const pendingOp = makePendingOp('pending-2');
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
     (handler.execute as Mock<any>).mockResolvedValueOnce({ status: 'ALREADY_ISSUED' });
     (walletService.getWallet as Mock<any>).mockResolvedValueOnce({
       mint: { restore: mock(async () => ({ outputs: [], signatures: [] })) },
@@ -2608,7 +2156,7 @@ describe('MintOperationService', () => {
     const pendingOp = makePendingOp('pending-1');
 
     await operationRepo.create(initOp);
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     (handler.checkPending as Mock<any>).mockResolvedValueOnce({
       observedAt: Date.now(),
@@ -2640,7 +2188,7 @@ describe('MintOperationService', () => {
       throw new Error('Wallet instance is unavailable');
     });
     walletService.getWallet = getWallet;
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     const result = await service.observePendingOperation(pendingOp.id);
 
@@ -2650,7 +2198,7 @@ describe('MintOperationService', () => {
 
   it('checkPendingOperation leaves unpaid operations pending', async () => {
     const pendingOp = makePendingOp('pending-3');
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     const result = await service.checkPendingOperation(pendingOp.id);
     const stored = await operationRepo.getById(pendingOp.id);
@@ -2735,7 +2283,7 @@ describe('MintOperationService', () => {
     const finalizedEvents: Array<CoreEvents['mint-op:finalized']> = [];
     const failedEvents: Array<CoreEvents['mint-op:failed']> = [];
 
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
     eventBus.on('mint-op:finalized', (event) => {
       finalizedEvents.push(event);
     });
@@ -2811,7 +2359,7 @@ describe('MintOperationService', () => {
     expect(storedOperation?.state).toBe('failed');
     expect(storedOperation?.terminalFailure?.code).toBe('invalid_quote');
     expect(storedQuote?.request).toBe('lnbc1test');
-    expect(await service.claimMintQuote(mintUrl, 'bolt11', quoteId)).toEqual([]);
+    expect(await service.getMintQuoteClaim({ mintUrl, method: 'bolt11', quoteId })).toBeUndefined();
     expect(handler.execute).not.toHaveBeenCalled();
   });
 
@@ -2866,7 +2414,7 @@ describe('MintOperationService', () => {
       quoteId: onchainQuoteId,
       pubkey: '02'.padEnd(66, '1'),
     };
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     usePendingOnchainHandler(
       cashuNormalizedOnchainFixture({
@@ -2901,7 +2449,7 @@ describe('MintOperationService', () => {
       quoteId: onchainQuoteId,
       pubkey: '02'.padEnd(66, '1'),
     };
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     usePendingOnchainHandler(
       cashuNormalizedOnchainFixture({
@@ -2941,7 +2489,7 @@ describe('MintOperationService', () => {
       request: 'bc1qtest',
       pubkey,
     };
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
     usePendingOnchainHandler(
       cashuNormalizedOnchainFixture({
         quote: onchainQuoteId,
@@ -2982,7 +2530,7 @@ describe('MintOperationService', () => {
       expiry,
       pubkey,
     };
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
     usePendingOnchainHandler(
       cashuNormalizedOnchainFixture({
         quote: onchainQuoteId,
@@ -3000,64 +2548,42 @@ describe('MintOperationService', () => {
     expect(result.category).toBe('ready');
   });
 
-  it.each([
-    ['subtracting executing sibling reservations', 'executing', 6, 5, 'waiting'],
-    ['accounting for finalized siblings', 'finalized', 4, 6, 'ready'],
-  ] as const)(
-    'classifies reusable pending work after %s',
-    async (label, siblingState, targetAmount, siblingAmount, expectedCategory) => {
-      const scenario = label.replaceAll(' ', '-');
-      const onchainQuoteId = `onchain-quote-${scenario}`;
-      const pubkey = '02'.padEnd(66, '1');
-      await persistOnchainQuote(onchainQuoteId, {
-        paid: Amount.from(10),
-        issued: Amount.zero(),
-      });
-      const pendingOp: PendingMintOperation<'onchain'> = {
-        ...makePendingOp(`onchain-target-${scenario}`),
-        method: 'onchain',
-        quoteId: onchainQuoteId,
+  it('includes earlier finalized draws when assessing a reserved pending operation', async () => {
+    const quoteId = 'reused';
+    const pubkey = '02'.padEnd(66, '1');
+    await persistOnchainQuote(quoteId, { paid: Amount.from(10) });
+    const pendingOp: PendingMintOperation<'onchain'> = {
+      ...makePendingOp('target'),
+      method: 'onchain',
+      quoteId,
+      request: 'bc1qtest',
+      pubkey,
+      amount: Amount.from(5),
+    };
+    await operationRepo.create({
+      ...pendingOp,
+      id: 'finalized',
+      state: 'finalized',
+      amount: Amount.from(6),
+    });
+    await persistActive(pendingOp);
+    usePendingOnchainHandler(
+      cashuNormalizedOnchainFixture({
+        quote: quoteId,
         request: 'bc1qtest',
+        unit: 'sat',
+        expiry: pendingOp.expiry,
         pubkey,
-        amount: Amount.from(targetAmount),
-      };
-      const sibling =
-        siblingState === 'executing'
-          ? ({
-              ...pendingOp,
-              id: `onchain-sibling-${scenario}`,
-              state: 'executing',
-              amount: Amount.from(siblingAmount),
-            } satisfies ExecutingMintOperation<'onchain'>)
-          : ({
-              ...pendingOp,
-              id: `onchain-sibling-${scenario}`,
-              state: 'finalized',
-              amount: Amount.from(siblingAmount),
-            } satisfies FinalizedMintOperation<'onchain'>);
-      await operationRepo.create(pendingOp);
-      await operationRepo.create(sibling);
-      usePendingOnchainHandler(
-        cashuNormalizedOnchainFixture({
-          quote: onchainQuoteId,
-          request: 'bc1qtest',
-          unit: 'sat',
-          expiry: pendingOp.expiry,
-          pubkey,
-          amount_paid: Amount.from(10),
-          amount_issued: Amount.zero(),
-        }),
-      );
-
-      const result = await service.observePendingOperation(pendingOp.id);
-
-      expect(result.category).toBe(expectedCategory);
-    },
-  );
+        amount_paid: Amount.from(10),
+        amount_issued: Amount.zero(),
+      }),
+    );
+    expect((await service.observePendingOperation(pendingOp.id)).category).toBe('waiting');
+  });
 
   it('recordQuoteObservation persists the canonical quote before emitting mint-quote:updated', async () => {
     const pendingOp = makePendingOp('pending-quote-event');
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     const observedAt = Date.now();
     const persistedDuringEvent: Array<Promise<string | undefined>> = [];
@@ -3158,7 +2684,7 @@ describe('MintOperationService', () => {
   it('recordQuoteObservation ignores stale compatibility-state accounting', async () => {
     await persistQuote();
     const pendingOp = makePendingOp('pending-stale-state-observation');
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
     const before = await quoteRepo.getMintQuote(mintUrl, 'bolt11', quoteId);
     const quoteUpdatedEvents: Array<CoreEvents['mint-quote:updated']> = [];
     eventBus.on('mint-quote:updated', (event) => {
@@ -3184,7 +2710,7 @@ describe('MintOperationService', () => {
     eventBus.on('mint-op:pending', (event) => {
       pendingEvents.push(event);
     });
-    await operationRepo.create(pendingOp);
+    await persistActive(pendingOp);
 
     const observedAt = Date.now();
     eventBus.emit('mint-quote:updated', {

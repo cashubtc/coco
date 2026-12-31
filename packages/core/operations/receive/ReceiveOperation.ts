@@ -1,6 +1,6 @@
 /**
  * Durable lifecycle: prepared → executing → finalized (or rolled_back after proven non-effect).
- * Preparation atomically commits signed inputs, outputs, and counter allocation.
+ * Preparation commits inputs and Output Allocation. Execution adds v3 witnesses before submission.
  * `init` is an in-memory draft; persisted legacy init rows remain readable for upgrade recovery.
  */
 export type ReceiveOperationState = 'init' | 'prepared' | 'executing' | 'finalized' | 'rolled_back';

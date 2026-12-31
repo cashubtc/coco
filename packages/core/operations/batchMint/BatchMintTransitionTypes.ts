@@ -8,8 +8,10 @@ import type {
   ExecutingBatchMintOperation,
   FinalizedBatchMintOperation,
 } from './BatchMintOperation.ts';
+import type { MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 
 export interface AdmitBatchMintInput {
+  checks?: ReadonlyMap<string, MintQuoteCheck>;
   operationId: string;
   mintUrl: string;
   method: MintMethod;

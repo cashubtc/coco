@@ -3,6 +3,9 @@
 This guide is for teams that tested Coco during the `coco-cashu-*` alpha phase
 and now want to move to the current `@cashu/*` release line.
 
+If your wallet has [outstanding alpha BOLT11 quotes](#existing-wallet-data-and-migrations),
+resolve them in Coco v2 before opening it with v3.
+
 The biggest migration is the namespace change, but this release line is also a
 clean API cut. It is not a package-name-only upgrade: several alpha-era
 compatibility aliases were intentionally removed.
@@ -339,24 +342,31 @@ await execute();
 
 ## Existing wallet data and migrations
 
-For the maintained adapters, keep using the same repository/database location
-and initialize Coco normally.
+`coco-cashu-core` versions before `1.1.2-rc.49` stored standalone BOLT11 quotes
+in `coco_cashu_mint_quotes`. Coco v3 preserves those rows and removes both the
+startup import and `manager.reconcileLegacyMintQuotes()`. Automatic claiming
+skips paid quotes stored only in that table.
+
+If you still have outstanding quotes there, open the same wallet with **Coco v2**
+first. For each outstanding quote at a trusted mint, use the v2 APIs below.
+
+1. Verify that `manager.quotes.mint.get({ mintUrl, quoteId })` finds the quote.
+2. Check the payment with `manager.quotes.mint.refresh({ mintUrl, quoteId })`.
+3. For a paid quote, find the Mint Operation with
+   `manager.ops.mint.listByQuote({ mintUrl, quoteId })`. If it is pending, call
+   `manager.ops.mint.refresh(operation.id)`. Confirm that the operation reached
+   `finalized` before upgrading.
+
+Quotes already in canonical storage and existing Mint Operations need no extra
+migration step.
+
+With the maintained adapters, keep the same database location. The adapter runs
+schema migrations during initialization.
 
 ```ts
 const repo = new IndexedDbRepositories({ name: 'coco' });
 const manager = await initializeCoco({ repo, seedGetter });
 ```
-
-On startup:
-
-- repository initialization runs schema setup or migrations through the adapter
-- `initializeCoco()` imports a legacy BOLT11 quote only if its canonical record is missing.
-  This step runs before watchers, processors and recovery. It does not prepare a Mint
-  Operation. The processor can claim paid quotes when automatic claiming is enabled.
-
-That means alpha users should generally migrate by opening the same persisted
-data with the new package names rather than exporting and re-importing wallet
-state manually.
 
 ## CI, scripts, and workspace filters
 
@@ -390,6 +400,8 @@ version strings.
 
 ## Migration checklist
 
+- Resolve [outstanding alpha BOLT11 quotes](#existing-wallet-data-and-migrations)
+  in Coco v2 before opening the wallet with v3
 - Replace all `coco-cashu-*` dependencies with `@cashu/*`
 - Rewrite imports to the new namespace
 - Move adapter-facing imports to `@cashu/coco-core/adapter`

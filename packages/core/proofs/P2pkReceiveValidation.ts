@@ -1,4 +1,9 @@
-import { getP2PKExpectedWitnessPubkeys, parseP2PKSecret, type Secret } from '@cashu/cashu-ts';
+import {
+  JSONInt,
+  getP2PKExpectedWitnessPubkeys,
+  parseP2PKSecret,
+  type Secret,
+} from '@cashu/cashu-ts';
 import { ProofValidationError } from '../models/Error.ts';
 
 /**
@@ -16,6 +21,13 @@ export function getReceiveSigningKeys(secret: string, nowSeconds: number): strin
     throw new ProofValidationError('Only P2PK locking scripts are supported');
   }
 
+  // The secret is itself JSON, even in an object token. Reject duplicate fields before
+  // parsing its conditions so the mint and Wallet cannot select different locks.
+  try {
+    JSONInt.parse(secret, undefined, { strict: true });
+  } catch {
+    throw new ProofValidationError('Invalid P2PK spending condition');
+  }
   let parsed: Secret;
   try {
     parsed = parseP2PKSecret(secret);

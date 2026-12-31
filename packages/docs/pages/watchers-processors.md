@@ -39,22 +39,34 @@ const coco = await initializeCoco({
 
 ## MintOperationProcessor
 
-This module discovers locally claimable Mint Quotes and pending Mint Operations at startup, including
-operations whose canonical quotes are already complete. It reassesses canonical accounting on quote
-updates and newly pending operation events. It supports BOLT11, BOLT12 and onchain quotes, including
-reusable quotes with remaining claimable value. Executing an eligible transition may issue proofs or
-restore previously issued outputs; those effects are separate from observing quote state.
+With automatic claiming enabled, the processor checks stored quotes and pending
+operations at startup. It checks again on quote updates, preparation and settlement.
+For each quote, it resumes an eligible pending request, waits for an executing request
+or claims available value on a free quote. Only free quotes can enter a new batch.
 
-`autoClaimMintQuotes: false` suppresses the processor's startup and runtime automatic quote claims;
-disabling the processor omits them for the whole session. Either way, explicit quote and operation
-APIs remain available. `ops.mint.refresh(id)` can contact the mint and completes an eligible pending
-Mint Operation.
+Before choosing how much to claim from a free BOLT12 or on-chain quote, Coco requires
+accounting verified less than 30 seconds ago in this Coco Session. A valid creation
+response or HTTP check counts, including an unchanged reply for one member of a
+NUT-29 poll. A WebSocket update can renew verification when paid or issued value
+increases. Because notifications can arrive late, a new session or a quote released
+by settlement or archive recovery needs HTTP verification first.
 
-Automatic claims run on processing triggers: startup discovery, a quote update and a newly pending
-Mint Operation. If a paid Quote Observation commits and its automatic claim fails before the Mint
-Operation enters execution, an identical later observation publishes no new quote update. The
-operation stays pending until the next trigger, such as a later quote change or the next Coco
-Session's startup discovery, or until the app reconciles it with `ops.mint.refresh(id)`.
+If a required check fails, the processor leaves that quote free and can still claim
+other verified quotes. A later quote update or startup can trigger another attempt.
+An unchanged reply alone creates no quote update event.
+
+After a standalone or batch operation finalizes or fails, the processor checks every
+released quote. For example, if 4 more sats arrive while a 10-sat draw is in flight,
+it can claim the remaining 4 as soon as the first draw finalizes. After a definitive
+keyset rejection, it attempts one eligible replacement with unchanged payment and
+keyset evidence. A failed automatic batch can trigger one standalone attempt per
+eligible member. An ambiguous outcome keeps the reservation through recovery.
+
+`autoClaimMintQuotes: false` suppresses automatic claims, as does disabling the processor.
+Startup recovery of existing operations still runs. For manual reconciliation, call
+`ops.mint.refresh(id)`. An identical quote observation emits no update, so after a
+transient error a pending operation may need an explicit refresh, a later quote change
+or the next session's startup recovery.
 
 `await coco.waitForMintOperationProcessor()` resolves once no automatic claim is running or
 collected for a batch. It resolves immediately when the processor is disabled. Disposal discards

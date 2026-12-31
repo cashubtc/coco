@@ -1,6 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { Database } from 'bun:sqlite';
-import { Amount, OutputData, Wallet, hashToCurveHex, sumProofs, type Proof } from '@cashu/cashu-ts';
+import {
+  Amount,
+  OutputData,
+  hashToCurveHex,
+  sumProofs,
+  type Proof,
+  type Wallet,
+} from '@cashu/cashu-ts';
 import { expect, it, spyOn } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
@@ -19,37 +26,12 @@ import { WalletService } from '../../services/WalletService.ts';
 import { decodeTokenWithKeysets } from '../../tokens/TokenDecoding.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
 import { serializeOutputData } from '../../utils.ts';
+import { mintEight } from '../fixtures/MintEight.ts';
 import { pendingSend } from '../fixtures/SendOperation.ts';
 import { waitFor } from '../waitFor.ts';
 
 const mintUrl = process.env.MINT_URL!;
 const unit = 'sat';
-
-async function mintEight(version: '01' | '02') {
-  const wallet = new Wallet(mintUrl, { unit });
-  await wallet.loadMint();
-  expect(wallet.getKeyset().id).toStartWith(version);
-  expect(wallet.getKeyset().toMintKeyset().input_fee_ppk).toBe(100);
-  const { pubkey, privkey } = await wallet.createQuoteLockKey({ random: true });
-  let quote = await wallet.createMintQuoteBolt11(8, pubkey);
-  for (let i = 0; i < 75 && quote.state !== 'PAID'; i++) {
-    await Bun.sleep(200);
-    quote = await wallet.checkMintQuoteBolt11(quote);
-  }
-  expect(quote.state).toBe('PAID');
-  const proofs = await wallet.mintProofsBolt11(
-    8,
-    quote,
-    { privkey },
-    {
-      type: 'random',
-      denominations: [8],
-    },
-  );
-  expect(proofs).toHaveLength(1);
-  expect(proofs[0]!.id).toBe(wallet.getKeyset().id);
-  return { wallet, proof: proofs[0]! };
-}
 
 async function observeSend(repo: Repositories, seed: Uint8Array, wallet: Wallet, inputs: Proof[]) {
   const id = 'mixed-send';
@@ -157,10 +139,10 @@ async function trackMixedProofs(repo: Repositories, rotate: (version: 'v2' | 'v3
   const requests = new MintRequestProvider({ disabled: true });
   const adapter = new MintAdapter(requests);
   const runner = new RepositoryCoreTransactionRunner(repo);
-  const legacy = await mintEight('01');
+  const legacy = await mintEight(mintUrl, '01');
   const before = await adapter.fetchMintMetadata(mintUrl, []);
   rotate('v3');
-  const current = await mintEight('02');
+  const current = await mintEight(mintUrl, '02');
   const after = await adapter.fetchMintMetadata(mintUrl, []);
   expect(after.keysets.find(({ id }) => id === legacy.proof.id)?.active).toBe(false);
   expect(after.advertisedKeysetIds).not.toContain(current.proof.id);

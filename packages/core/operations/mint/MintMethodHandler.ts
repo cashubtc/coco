@@ -137,7 +137,7 @@ export interface CreateMintQuoteContext<M extends MintMethod = MintMethod> exten
   createQuoteData: MintMethodCreateQuoteData<M>;
   deferPublication?: DeferPublication;
   wallet: Wallet;
-  /** Eligible output keyset selected from this Wallet's snapshot for the requested unit. */
+  /** Eligible output keyset selected for this quote and unit. */
   activeKeysetId: string;
 }
 
@@ -149,7 +149,7 @@ export interface FetchRemoteMintQuoteContext<
 
 export interface ExecuteContext<M extends MintMethod = MintMethod> {
   operation: ExecutingMintOperation<M>;
-  /** Canonical observation already committed by the owning coordinator; avoids a second poll. */
+  /** Canonical observation committed by the coordinator before authorization. */
   observedQuote?: MintQuote<M>;
   wallet: Wallet;
   mintAdapter: MintAdapter;
@@ -162,11 +162,8 @@ export interface RecoverExecutingContext<
   restoreOutputs(): Promise<Proof[]>;
   /** The coordinator persists observations before recovery advances the operation. */
   recordQuoteSnapshot(snapshot: MintMethodQuoteSnapshot<M>): Promise<MintQuote | void>;
-  /**
-   * Local claim facts for the quote across Mint Operations and Batch Mint Operations, excluding
-   * this operation's own reservation.
-   */
-  localClaimabilityFacts: { finalizedAmount: Amount; reservedAmount: Amount };
+  /** Local issuance across standalone and batch operations. */
+  localClaimabilityFacts: { finalizedAmount: Amount };
 }
 
 export interface PendingContext<M extends MintMethod = MintMethod> {

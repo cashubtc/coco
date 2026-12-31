@@ -11,8 +11,10 @@ import type {
   FinalizedMintOperation,
   TerminalMintOperation,
 } from '@core/operations/mint/MintOperation.ts';
+import type { MintQuoteCheck } from './MintQuoteAdmission.ts';
 
 export interface PrepareMintInput {
+  check?: MintQuoteCheck;
   operationId: string;
   mintUrl: string;
   method: MintMethod;
@@ -25,8 +27,6 @@ export interface PrepareMintInput {
 }
 
 export interface BeginMintExecutionInput {
-  /** Local issuance before the v3 quote check, revalidated when reserving. */
-  finalizedBeforeCheck?: Amount;
   operationId: string;
   now: number;
 }
@@ -37,13 +37,11 @@ export interface ApplyMintResultInput {
   now: number;
 }
 
-export type FailMintInput = {
+export interface FailMintInput {
+  operation: PendingMintOperation | ExecutingMintOperation;
   failure: MintOperationFailure;
   now: number;
-} & (
-  | { expectedState: 'pending'; operationId: string }
-  | { expectedState: 'executing'; operation: ExecutingMintOperation }
-);
+}
 
 export interface PrepareMintResult {
   operation: PendingMintOperation;
@@ -51,7 +49,7 @@ export interface PrepareMintResult {
   changed: boolean;
 }
 export interface BeginMintExecutionResult {
-  /** Reuse the canonical quote that supplied this draw's signing position. */
+  /** The canonical quote read in the transaction that authorized the draw. */
   submissionQuote?: MintQuote<'bolt12' | 'onchain'>;
   operation: MintOperation;
   changed: boolean;

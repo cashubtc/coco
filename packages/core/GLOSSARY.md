@@ -137,10 +137,10 @@ Claimability because reusable mint quotes can already be claimable before anothe
 _Avoid_: Mint quote paid state, payment status
 
 **Mint Quote Reservation**:
-Paid value from a Mint Quote that Coco has committed to an active issuance but the mint has not yet
-reported as issued. A pending Mint Operation does not reserve value. Several legacy reservations
-may coexist for a reusable Mint Quote within its claimable balance. An individual v3 draw requires
-an exclusive reservation and a Quote Observation covering prior local issuance.
+The exclusive right of one Mint Operation or Batch Mint Operation to use a Mint Quote in a Wallet.
+A pending or executing Mint Operation reserves its quote. An executing Batch Mint Operation
+reserves all its members together. The operation's persisted state determines the reservation.
+Settlement releases it. The quote can still receive payments while reserved.
 _Avoid_: Remote issued amount, proof reservation, quote ownership
 
 **Quote Expiry**:
@@ -186,8 +186,8 @@ _Avoid_: Unclaimed Send token, pending quote
 
 **Exact Operation Request**:
 Immutable mint request material owned by a durable operation and reused for both initial submission
-and Operation Recovery. For a reusable Mint Operation this includes the starting issued amount,
-the draw amount and the ordered outputs. Coco generates a fresh quote signature for each submission.
+and Operation Recovery. For an individual reusable v3 draw this includes the starting issued
+amount, the draw amount and the ordered outputs. The Wallet creates the signature at each submission.
 _Avoid_: Retry request, regenerated request, execution attempt
 
 **Ambiguous Operation Outcome**:

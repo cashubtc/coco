@@ -26,11 +26,7 @@ import {
   releaseMeltAfterNonPayment,
   cancelPreparedMelt,
 } from '../melt/MeltTransitions.ts';
-import {
-  prepareMint,
-  reserveMintQuoteForExecution,
-  applyMintResult,
-} from '../mint/MintTransitions.ts';
+import { prepareMint, authorizeMintExecution, applyMintResult } from '../mint/MintTransitions.ts';
 import type { PreparedOrLaterOperation, FinalizedMeltOperation } from '../melt/MeltOperation.ts';
 import type { MeltQuote } from '../../models/MeltQuote.ts';
 import type { ExecutingMintOperation, PendingOrLaterOperation } from '../mint/MintOperation.ts';
@@ -218,28 +214,9 @@ export const createMintSwap = defineTransition<PreparingMintSwapOperation, MintS
     ) {
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'source');
     }
-    if (
-      (
-        await tx.mintOperations.getByQuoteId(
-          input.destinationQuote.mintUrl,
-          input.destinationQuote.method,
-          input.destinationQuote.quoteId,
-        )
-      ).length
-    ) {
+    const destination = await tx.mintQuoteClaims.getFacts(input.destinationQuote);
+    if (destination.hasStandaloneHistory || destination.active)
       throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    }
-    // An executing Batch Mint Operation holds the quote's reservation; failed batches released it.
-    if (
-      (
-        await tx.batchMintOperations.listByQuote({
-          mintUrl: input.destinationQuote.mintUrl,
-          quoteId: input.destinationQuote.quoteId,
-        })
-      ).some((operation) => operation.state === 'executing')
-    ) {
-      throw new MintSwapInvariantError('child_identity', 'child_conflict', 'destination');
-    }
     await tx.mintSwapOperations.create(input);
     return input;
   },
@@ -432,7 +409,7 @@ export const beginMintSwapDestination = defineTransition<
   if (destination.state !== 'pending')
     return { operation: await reconcile(tx, parent, input.now), changed: false };
   const now = Math.max(input.now, parent.updatedAt);
-  const started = await tx.perform(reserveMintQuoteForExecution, {
+  const started = await tx.perform(authorizeMintExecution, {
     operationId: destination.id,
     now,
   });

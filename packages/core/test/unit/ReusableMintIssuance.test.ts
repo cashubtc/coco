@@ -37,7 +37,10 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s issuance', (method) =
     h.mint.mintRejections.push({ code: 20002, detail: 'duplicate' });
     h.mint.restoreBehavior = 'unavailable';
 
-    await expect(h.coco.ops.mint.execute(pending.id)).rejects.toMatchObject({ status: 503 });
+    // BOLT12 surfaces the Restore failure. On-chain preserves the original mint rejection.
+    await expect(h.coco.ops.mint.execute(pending.id)).rejects.toMatchObject(
+      method === 'bolt12' ? { status: 503 } : { code: 20002 },
+    );
     expect((await h.coco.ops.mint.get(pending.id))?.state).toBe('executing');
   });
 

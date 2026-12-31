@@ -145,8 +145,31 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
   });
   afterEach(() => database?.close());
 
+  async function checkedInput(id: string, method: PrepareMintInput['method']) {
+    const plan = input(id, method);
+    if (method === 'bolt11') return plan;
+    const quote = (await repositories.mintQuoteRepository.getMintQuote(mintUrl, method, method))!;
+    return { ...plan, check: { quote, finalizedAmount: Amount.zero() } };
+  }
+
+  it('rejects missing or changed accounting and local issuance before allocation', async () => {
+    const plan = await checkedInput('first', 'bolt12');
+    const { quote } = plan.check!;
+    for (const check of [
+      undefined,
+      { quote: { ...quote, amountPaid: Amount.from(10) }, finalizedAmount: Amount.zero() },
+      { quote, finalizedAmount: Amount.from(1) },
+    ]) {
+      const admit = runner.run((tx) => tx.perform(prepareMint, { ...plan, check }));
+      await expect(admit).rejects.toMatchObject({ reason: 'insufficient_balance' });
+    }
+    expect(await repositories.mintOperationRepository.getPending()).toEqual([]);
+    expect(await repositories.counterRepository.getCounter(mintUrl, keysetId)).toBeNull();
+  });
+
   async function executing(method: PrepareMintInput['method'] = 'bolt11', id = 'mint-1') {
-    await runner.run((tx) => tx.perform(prepareMint, input(id, method)));
+    const plan = await checkedInput(id, method);
+    await runner.run((tx) => tx.perform(prepareMint, plan));
     const result = await runner.run((tx) =>
       tx.perform(beginMintExecution, { operationId: id, now: 2000 }),
     );
@@ -237,6 +260,7 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     );
     expect(await repositories.counterRepository.getCounter(mintUrl, keysetId)).toBeNull();
     expect(await repositories.mintOperationRepository.getById('mint-1')).toBeNull();
+    expect((await runner.run((tx) => tx.perform(prepareMint, input()))).changed).toBe(true);
   });
 
   it('rolls back proofs with finalization and retains the executing reservation', async () => {
@@ -253,14 +277,9 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     expect((await repositories.mintOperationRepository.getById(operation.id))?.state).toBe(
       'executing',
     );
-    await runner.run((tx) => tx.perform(prepareMint, input('sibling', 'bolt12')));
-    expect(
-      (
-        await runner.run((tx) =>
-          tx.perform(beginMintExecution, { operationId: 'sibling', now: 3000 }),
-        )
-      ).operation.state,
-    ).toBe('pending');
+    await expect(
+      runner.run((tx) => tx.perform(prepareMint, input('sibling', 'bolt12'))),
+    ).rejects.toMatchObject({ reason: 'quote_busy' });
   });
 
   it('rejects mismatched output proofs and stale operation results without persisting candidates', async () => {
@@ -288,41 +307,25 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     ).toEqual([]);
   });
 
-  it('distinguishes a missing issuance position, zero and a later draw in every remote result', async () => {
-    const operation = await executing('bolt12');
-    expect(operation.startingAmountIssued?.isZero()).toBe(true);
+  it('rejects a changed or missing signature position on settlement and recovery', async () => {
+    const operation = { ...(await executing('bolt12')), startingAmountIssued: Amount.zero() };
+    await repositories.mintOperationRepository.update(operation);
     for (const startingAmountIssued of [undefined, Amount.from(3)]) {
       const stale = { ...operation, startingAmountIssued };
+      const input = { operation: stale, now: 3000 };
       await expect(
-        runner.run((tx) =>
-          tx.perform(applyMintResult, { operation: stale, proofs: proofs(operation), now: 3000 }),
-        ),
+        runner.run((tx) => tx.perform(applyMintResult, { ...input, proofs: proofs(operation) })),
       ).rejects.toThrow('persisted request');
-      await expect(
-        runner.run((tx) =>
-          tx.perform(deferMintRecovery, { operation: stale, error: 'stale', now: 3000 }),
-        ),
-      ).rejects.toThrow('persisted request');
-      await expect(
-        runner.run((tx) =>
-          tx.perform(failMint, {
-            expectedState: 'executing',
-            operation: stale,
-            failure: { reason: 'stale', observedAt: 3000 },
-            now: 3000,
-          }),
-        ),
-      ).rejects.toThrow('persisted request');
+      await expect(runner.run((tx) => tx.perform(deferMintRecovery, input))).rejects.toThrow(
+        'persisted request',
+      );
+      const failure = { reason: 'stale', observedAt: input.now };
+      await expect(runner.run((tx) => tx.perform(failMint, { ...input, failure }))).rejects.toThrow(
+        'persisted request',
+      );
     }
     expect(await repositories.proofRepository.getAllReadyProofs()).toHaveLength(0);
-    const result = await runner.run((tx) =>
-      tx.perform(applyMintResult, {
-        operation: { ...operation, startingAmountIssued: Amount.from('0') },
-        proofs: proofs(operation),
-        now: 4000,
-      }),
-    );
-    expect(result.operation.startingAmountIssued?.isZero()).toBe(true);
+    expect(await repositories.mintOperationRepository.getById(operation.id)).toEqual(operation);
   });
 
   it('enrolls the whole transition: caught validation poisons the outer transaction', async () => {
@@ -372,17 +375,52 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(1);
   });
 
-  it('chooses one winner across runners sharing reusable quote balance', async () => {
-    await runner.run((tx) => tx.perform(prepareMint, input('first', 'onchain')));
-    await runner.run((tx) => tx.perform(prepareMint, input('second', 'onchain')));
+  it('chooses one preparation across runners even when the quote could fund both', async () => {
     const otherRunner = new RepositoryCoreTransactionRunner(repositories);
-    const results = await Promise.all([
-      runner.run((tx) => tx.perform(beginMintExecution, { operationId: 'first', now: 2000 })),
-      otherRunner.run((tx) => tx.perform(beginMintExecution, { operationId: 'second', now: 2000 })),
+    const first = { ...(await checkedInput('first', 'onchain')), amount: Amount.from(4) };
+    const second = { ...first, operationId: 'second' };
+    const results = await Promise.allSettled([
+      runner.run((tx) => tx.perform(prepareMint, first)),
+      otherRunner.run((tx) => tx.perform(prepareMint, second)),
     ]);
-    expect(results.map((result) => result.operation.state).sort()).toEqual([
-      'executing',
-      'pending',
+    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(results.find((r) => r.status === 'rejected')?.reason).toMatchObject({
+      reason: 'quote_busy',
+    });
+    const winner = results.find((r) => r.status === 'fulfilled')!.value.operation;
+    expect(await repositories.mintOperationRepository.getPending()).toEqual([winner]);
+    expect((await repositories.counterRepository.getCounter(mintUrl, keysetId))?.counter).toBe(1);
+    expect(
+      (
+        await runner.run((tx) =>
+          tx.perform(prepareMint, winner.id === first.operationId ? first : second),
+        )
+      ).changed,
+    ).toBe(false);
+  });
+
+  it('ignores late duplicate settlement after a new operation takes the quote', async () => {
+    const operation = await executing('onchain');
+    const quotes = repositories.mintQuoteRepository;
+    const finalize = () =>
+      runner.run((tx) =>
+        tx.perform(applyMintResult, { operation, proofs: proofs(operation), now: 3000 }),
+      );
+    expect((await finalize()).changed).toBe(true);
+    const quote = (await quotes.getMintQuoteById(operation))!;
+    const funded = { ...quote, amountPaid: Amount.from(16), amountIssued: operation.amount };
+    await quotes.upsertMintQuote(funded);
+    const next = {
+      ...input('next', 'onchain'),
+      check: { quote: funded, finalizedAmount: operation.amount },
+    };
+    await runner.run((tx) => tx.perform(prepareMint, next));
+    expect((await finalize()).changed).toBe(false);
+    await expect(
+      runner.run((tx) => tx.perform(prepareMint, { ...next, operationId: 'third' })),
+    ).rejects.toMatchObject({ reason: 'quote_busy' });
+    expect((await repositories.mintOperationRepository.getPending()).map((op) => op.id)).toEqual([
+      'next',
     ]);
   });
 
@@ -396,9 +434,10 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
       quoteKey.publicKeyHex,
       'nut20_mint_quote',
     );
-    await expect(
-      runner.run((tx) => tx.perform(prepareMint, input('locked', 'bolt12'))),
-    ).rejects.toThrow('Missing NUT-20');
+    const locked = await checkedInput('locked', 'bolt12');
+    await expect(runner.run((tx) => tx.perform(prepareMint, locked))).rejects.toThrow(
+      'Missing NUT-20',
+    );
     expect(await repositories.counterRepository.getCounter(mintUrl, keysetId)).toBeNull();
   });
 
@@ -419,7 +458,6 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     const failed = await runner.run((tx) =>
       tx.perform(failMint, {
         operation,
-        expectedState: 'executing',
         failure: { reason: 'late failure', observedAt: 5000 },
         now: 5000,
       }),
@@ -487,7 +525,8 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
     it.each([...methods])(
       'fails a claimable pending %s Mint on an inactive keyset and allows preparing a fresh operation',
       async (method) => {
-        const prepared = await runner.run((tx) => tx.perform(prepareMint, input('mint-1', method)));
+        const plan = await checkedInput('mint-1', method);
+        const prepared = await runner.run((tx) => tx.perform(prepareMint, plan));
         await setActive(keysetId, false);
         await setActive(replacementId, true, 100);
 
@@ -506,7 +545,8 @@ describe.each(['memory', 'sqlite'] as const)('Mint transitions (%s)', (adapter) 
 
         const fresh = await runner.run((tx) =>
           tx.perform(prepareMint, {
-            ...input('mint-2', method),
+            ...plan,
+            operationId: 'mint-2',
             activeKeys: { id: replacementId, unit: 'sat', keys: testMintKeypairs },
             now: 3000,
           }),
