@@ -70,6 +70,18 @@ hook is bound, methods such as `execute()`, `refresh()`, `cancel()`,
 `reclaim()`, and `finalize()` operate on that bound operation. You can also
 start from persisted work with `useSendOperation(initialOperationOrId)`.
 
+Two components following the same Send on the same Manager share the latest
+observed `currentOperation`. An operation object supplied on mount, a storage
+read, a lifecycle event, or a successful action can update both components.
+A higher persistence revision takes precedence over `updatedAt`. Legacy
+records without a revision count as revision zero.
+
+On a resume screen, read the pending token from `currentOperation.token`.
+Only the hook that executed the Send has an `executeResult`. Each hook owns
+its action status and errors. Resetting or unmounting one observer leaves
+the others subscribed. Replacing the Manager rereads the selected ID from
+the new session, including an ID selected by `prepare()`.
+
 The `initialOperationOrId` argument is initial-only. If a component stays
 mounted and you need to switch the hook to a different persisted operation,
 remount the hook or component with a new React `key`. Changing the hook

@@ -1,9 +1,22 @@
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
-export default defineConfig({
+const integration = 'src/test/integration.test.ts';
+
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
-  test: {
-    environment: 'jsdom',
-  },
-});
+  test:
+    mode === 'browser'
+      ? {
+          include: [integration],
+          browser: {
+            enabled: true,
+            provider: 'playwright',
+            headless: true,
+            instances: [{ browser: 'chromium' }],
+            screenshotFailures: false,
+          },
+          testTimeout: 30000,
+        }
+      : { environment: 'jsdom', exclude: [...configDefaults.exclude, integration] },
+}));

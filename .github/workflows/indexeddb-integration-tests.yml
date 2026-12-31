@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'packages/indexeddb/**'
+      - 'packages/react/**'
       - 'packages/adapter-tests/**'
       - 'packages/core/**'
       - 'scripts/test-integration.sh'
@@ -34,6 +35,9 @@ jobs:
 
       - name: Install Playwright browsers
         run: bun --cwd packages/indexeddb playwright install --with-deps chromium firefox webkit
+
+      - name: Run React integration tests with IndexedDB
+        run: ./scripts/test-integration.sh react
 
       - name: Run indexeddb integration tests
         run: ./scripts/test-integration.sh indexeddb

@@ -91,4 +91,10 @@ or operation id for resume screens. That initial hook argument is only used on
 the first render; if a mounted component needs to switch to a different
 operation, remount the hook or component with a new React `key`.
 
+Components following the same Send on one Manager share `currentOperation`.
+To resume a pending Send, pass its ID to `useSendOperation(id)` and render
+`currentOperation.token` after checking that the state is `pending`. Each hook
+keeps its own `executeResult`, action status, and error. Calling `reset()` in
+one component leaves the others subscribed.
+
 See the docs in `packages/docs` for provider composition and hook usage details.
