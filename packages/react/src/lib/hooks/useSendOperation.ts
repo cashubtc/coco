@@ -1,40 +1,30 @@
 import type { Manager, PreparedSendOperation, SendOperation } from '@cashu/coco-core';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useSyncExternalStore,
-} from 'react';
+import { useCallback, useMemo } from 'react';
 import { useManager } from '../contexts/ManagerContext';
-import type { OperationBinding, OperationHookResult } from './operation-types';
-import {
-  getInitialOperationIdFromBinding,
-  getInitialOperationFromBinding,
-  requireCurrentOperationId,
-  requireOperation,
-  requireUnboundOperationCreation,
-  useOperationHookState,
-} from './operationHookUtils';
+import type { OperationBinding } from './operation-types';
 import { createOperationStore } from './operationStore';
+import { type BoundActions, useOperation } from './useOperation';
 
 type SendOps = Manager['ops']['send'];
+type SendActions = BoundActions<SendOps, 'execute' | 'refresh' | 'cancel' | 'reclaim' | 'finalize'>;
 
 export type SendOperationPrepareInput = Parameters<SendOps['prepare']>[0];
 export type SendOperationExecuteResult = Awaited<ReturnType<SendOps['execute']>>;
 
-export interface UseSendOperationResult extends OperationHookResult<
-  SendOperation,
-  SendOperationExecuteResult
-> {
-  prepare(input: SendOperationPrepareInput): Promise<PreparedSendOperation>;
-  execute(): Promise<SendOperationExecuteResult>;
-  cancel(): Promise<void>;
-  reclaim(): Promise<void>;
-  finalize(): Promise<void>;
-  listPrepared(): Promise<PreparedSendOperation[]>;
-  listInFlight(): Promise<SendOperation[]>;
+/** Commands reject at the call site. Only failures reading the selection appear in readError. */
+export interface UseSendOperationResult extends SendActions {
+  /** Latest record observed on this Manager, shared by observers of the same ID. */
+  operation: SendOperation | null;
+  /** Command running on this hook, even after reset or a change of selection. */
+  pending: 'prepare' | keyof SendActions | null;
+  /** The selected ID is loading for the first time and has no record to display. */
+  isLoading: boolean;
+  /** A failed read can leave a cached operation visible. */
+  readError: Error | null;
+  /** Reserve inputs and select the new Send if the selection has not changed. */
+  prepare: SendOps['prepare'];
+  /** Clear this selection without cancelling the Send or interrupting a command. */
+  reset(): void;
 }
 
 const getSendStore = createOperationStore<SendOperation>({
@@ -49,174 +39,40 @@ const getSendStore = createOperationStore<SendOperation>({
   },
 });
 
-// An object binding or a freshly prepared Send is available before React subscribes.
-type Selection = { id: string; initialRecord: SendOperation | null };
-
-function initialSelection(binding?: OperationBinding<SendOperation> | null): Selection | null {
-  const id = getInitialOperationIdFromBinding(binding);
-  return id === null ? null : { id, initialRecord: getInitialOperationFromBinding(binding) };
-}
-
-/** Follow one Send. Observers on the same Manager share its record, while actions and reset are local. */
+/** Follow a Send by object or ID. Changing the argument's ID selects a different Send. */
 export function useSendOperation(
-  initialBinding?: OperationBinding<SendOperation> | null,
+  binding?: OperationBinding<SendOperation> | null,
 ): UseSendOperationResult {
   const manager = useManager();
-  const store = getSendStore(manager);
-  const {
-    currentOperation: selection,
-    getCurrentOperation: getSelection,
-    replaceCurrentOperation: select,
-    executeResult,
-    status,
-    error,
-    replaceExecuteResult,
-    runStatefulAction,
-    runHydration,
-    reset,
-  } = useOperationHookState<Selection, SendOperationExecuteResult>(
-    initialSelection(initialBinding),
+  const api = manager.ops.send;
+  const create = useCallback((input: SendOperationPrepareInput) => api.prepare(input), [api]);
+  const { runBound, ...state } = useOperation<
+    SendOperation,
+    SendOperationPrepareInput,
+    PreparedSendOperation,
+    keyof SendActions
+  >(getSendStore(manager), binding, create);
+
+  const actions = useMemo<SendActions>(
+    () => ({
+      execute: (...args) =>
+        runBound(
+          'execute',
+          (id) => api.execute(id, ...args),
+          (result) => result.operation,
+        ),
+      refresh: (...args) =>
+        runBound(
+          'refresh',
+          (id) => api.refresh(id, ...args),
+          (record) => record,
+        ),
+      cancel: (...args) => runBound('cancel', (id) => api.cancel(id, ...args)),
+      reclaim: (...args) => runBound('reclaim', (id) => api.reclaim(id, ...args)),
+      finalize: (...args) => runBound('finalize', (id) => api.finalize(id, ...args)),
+    }),
+    [api, runBound],
   );
 
-  // Carry only the selected ID across sessions, including an ID selected by prepare().
-  const owner = useRef(manager);
-  const changedManager = owner.current !== manager;
-  const id = selection?.id ?? null;
-  const initialRecord = changedManager ? null : (selection?.initialRecord ?? null);
-  useLayoutEffect(() => {
-    if (owner.current === manager) return;
-    owner.current = manager;
-    reset();
-    if (id !== null) {
-      // A peer may still be reading a snapshot taken before the other session wrote.
-      // Invalidate before passive effects so returning observers share one fresh read.
-      store.invalidateRead(id);
-      select({ id, initialRecord: null });
-    }
-  }, [manager, reset, select, id, store]);
-
-  const { subscribe, getSnapshot } = useMemo(
-    () => store.observer(id, initialRecord),
-    [id, initialRecord, store],
-  );
-  const currentOperation = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-
-  useEffect(() => {
-    if (id === null || initialRecord || getSelection()?.id !== id) return;
-    void runHydration(id, {
-      read: () => store.hydrate(id),
-      onFailed: () => {
-        if (!store.getSnapshot(id)) select(null);
-      },
-    });
-  }, [getSelection, id, runHydration, initialRecord, select, store]);
-
-  const prepare = useCallback(
-    async (input: SendOperationPrepareInput): Promise<PreparedSendOperation> => {
-      if (owner.current !== manager) throw new Error('The active Manager has changed');
-      requireUnboundOperationCreation(getSelection()?.id ?? null, 'prepare');
-      return runStatefulAction(
-        async () => {
-          const operation = await manager.ops.send.prepare(input);
-          store.observe(operation);
-          return operation;
-        },
-        (operation) =>
-          select({ id: operation.id, initialRecord: operation }, { clearExecuteResult: true }),
-      );
-    },
-    [getSelection, manager, runStatefulAction, select, store],
-  );
-
-  const runBoundAction = useCallback(
-    async <T>(
-      name: string,
-      action: (id: string) => Promise<{ operation: SendOperation; result: T }>,
-      onSuccess?: (result: T) => void,
-    ): Promise<T> => {
-      const bound = getSelection();
-      const record =
-        bound && owner.current === manager
-          ? store.getSnapshot(bound.id, bound.initialRecord)
-          : null;
-      const target = requireCurrentOperationId(record, name);
-      const { result } = await runStatefulAction(
-        async () => {
-          const outcome = await action(target);
-          // The caller can reset or leave while other observers still need the result.
-          store.observe(outcome.operation);
-          return outcome;
-        },
-        (outcome) => {
-          // A caller can await prepare() and immediately execute() before React commits.
-          if (!store.getSnapshot(target)) select({ id: target, initialRecord: outcome.operation });
-          onSuccess?.(outcome.result);
-        },
-      );
-      return result;
-    },
-    [getSelection, manager, runStatefulAction, select, store],
-  );
-
-  const refresh = useCallback(
-    () =>
-      runBoundAction('refresh', async (id) => {
-        const operation = await manager.ops.send.refresh(id);
-        return { operation, result: operation };
-      }),
-    [manager, runBoundAction],
-  );
-
-  const execute = useCallback(
-    () =>
-      runBoundAction(
-        'execute',
-        async (id) => {
-          const result = await manager.ops.send.execute(id);
-          return { operation: result.operation, result };
-        },
-        replaceExecuteResult,
-      ),
-    [manager, replaceExecuteResult, runBoundAction],
-  );
-
-  const runAndReload = useCallback(
-    (name: 'cancel' | 'reclaim' | 'finalize') =>
-      runBoundAction(
-        name,
-        async (id) => {
-          await manager.ops.send[name](id);
-          const operation = await requireOperation((key) => manager.ops.send.get(key), id);
-          return { operation, result: undefined };
-        },
-        () => {
-          if (name !== 'finalize') replaceExecuteResult(null);
-        },
-      ),
-    [manager, replaceExecuteResult, runBoundAction],
-  );
-
-  const cancel = useCallback(() => runAndReload('cancel'), [runAndReload]);
-  const reclaim = useCallback(() => runAndReload('reclaim'), [runAndReload]);
-  const finalize = useCallback(() => runAndReload('finalize'), [runAndReload]);
-  const listPrepared = useCallback(() => manager.ops.send.listPrepared(), [manager]);
-  const listInFlight = useCallback(() => manager.ops.send.listInFlight(), [manager]);
-
-  return {
-    currentOperation,
-    executeResult: changedManager ? null : executeResult,
-    status: changedManager ? 'idle' : status,
-    error: changedManager ? null : error,
-    isLoading: !changedManager && status === 'loading',
-    isError: !changedManager && status === 'error',
-    prepare,
-    refresh,
-    execute,
-    cancel,
-    reclaim,
-    finalize,
-    listPrepared,
-    listInFlight,
-    reset,
-  };
+  return { ...state, ...actions };
 }

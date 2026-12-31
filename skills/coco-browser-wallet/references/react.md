@@ -52,17 +52,17 @@ for a session.
 `CocoCashuProvider` supplies the manager, mint, and balance providers used below. For custom
 composition, load the [Providers guide](https://cashubtc.github.io/coco/pages/react-providers).
 
-| Need                                                       | Hook                                                                                    |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Access the core APIs on the existing session               | `useManager()`                                                                          |
-| List Known Mints and manage trust                          | `useMints()`                                                                            |
-| List Trusted Mints and manage trust                        | `useTrustedMints()`                                                                     |
-| Query balances with optional mint, unit, and trust filters | `useBalances(scope?)`                                                                   |
-| Query balances for Trusted Mints                           | `useTrustedBalance()`                                                                   |
-| Read the balance provider's existing snapshot              | `useBalanceContext()`                                                                   |
-| Browse history by page or load more                        | `usePaginatedHistory(pageSize?)`                                                        |
-| Bind an ecash send or receive                              | `useSendOperation(initialOperationOrId?)`, `useReceiveOperation(initialOperationOrId?)` |
-| Bind a quote-backed mint or melt                           | `useMintOperation(initialOperationOrId?)`, `useMeltOperation(initialOperationOrId?)`    |
+| Need                                                       | Hook                                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Access the core APIs on the existing session               | `useManager()`                                                                       |
+| List Known Mints and manage trust                          | `useMints()`                                                                         |
+| List Trusted Mints and manage trust                        | `useTrustedMints()`                                                                  |
+| Query balances with optional mint, unit, and trust filters | `useBalances(scope?)`                                                                |
+| Query balances for Trusted Mints                           | `useTrustedBalance()`                                                                |
+| Read the balance provider's existing snapshot              | `useBalanceContext()`                                                                |
+| Browse history by page or load more                        | `usePaginatedHistory(pageSize?)`                                                     |
+| Bind an ecash send or receive                              | `useSendOperation(operationOrId?)`, `useReceiveOperation(initialOperationOrId?)`     |
+| Bind a quote-backed mint or melt                           | `useMintOperation(initialOperationOrId?)`, `useMeltOperation(initialOperationOrId?)` |
 
 `useBalanceContext()` consumes the provider's snapshot; `useBalances(scope?)` owns a separate
 query/subscription and returns a `refresh()` action. Use the scoped hook when the view needs its
@@ -71,27 +71,27 @@ declarations for individual return values and action signatures.
 
 ## Bind UI to operations
 
-Use `useSendOperation`, `useReceiveOperation`, `useMintOperation`, and `useMeltOperation` for their
-respective flows. Each hook owns one local operation binding:
+Call `prepare(input)` to create an operation or pass an existing operation or ID to the hook.
+Follow-up actions supply the selected ID for you. Catch command rejections in event handlers.
+Cancel a prepared operation to release its reservations. `reset()` clears the local selection
+and leaves durable work in place.
 
-- `prepare(input)` creates and binds an operation. Once bound, call `execute()`, `cancel()`,
-  `refresh()`, or the other supported follow-up actions without an operation ID.
-- Render durable state from `currentOperation`. `executeResult` contains execute-specific data,
-  including a send's Token object. Obtain `const coco = useManager()` at the top level of the
-  component and encode the returned token with `coco.wallet.encodeToken(token)`.
-- `isLoading`, `status`, and `error` describe the local async action, not settlement. Disable
-  conflicting buttons while loading and catch rejected action promises in event handlers.
-- For a resume screen, pass the persisted operation or ID as the initial hook argument. That
-  argument is initial-only; remount with a new key to switch operations.
-  For a resumed send, check `currentOperation?.state === 'pending'` and that
-  `currentOperation.token` exists before encoding it with `coco.wallet.encodeToken()` for delivery.
-  `executeResult` is local hook state and is not restored after reload. The persisted token is the
-  canonical copy for P2PK sends.
-- `reset()` clears the local binding. Cancel an eligible prepared operation through its action
-  before resetting when the user intends to abandon it; resetting alone leaves durable work.
+For `useSendOperation`, changing the argument's ID retargets the hook. Observers of the same
+Send on one Manager share `operation` and `readError`. Show `isLoading` during the first read.
+Distinguish a missing ID from an empty form, and warn when `readError` accompanies cached data.
+Disable conflicting controls while `pending !== null`, including after a reset.
 
-The operation hooks observe operation events; app-level polling is unnecessary for ordinary
-state updates.
+Obtain `const coco = useManager()` at the top level. Use `const { token } = await send.execute({ memo })`
+and encode with `coco.wallet.encodeToken(token)`. On resume, check `operation?.state === 'pending'`
+and that `operation.token` exists before encoding it. The persisted token is the canonical copy
+for P2PK sends. After sharing, another `prepare` can replace that pending Send. A prepared or
+unread selection requires resolution or explicit reset. Discover Sends through
+`coco.ops.send.listPrepared()` and `coco.ops.send.listInFlight()`.
+
+`useReceiveOperation`, `useMintOperation` and `useMeltOperation` keep their initial-only
+argument. Remount them with a new key to switch operations. Render `currentOperation` and
+use `executeResult` for local execution results. `isLoading`, `status` and `error` describe
+the local async action. The hooks observe lifecycle events automatically.
 
 ## Use core APIs for flows without dedicated hooks
 

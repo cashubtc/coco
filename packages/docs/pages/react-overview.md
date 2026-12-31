@@ -12,21 +12,19 @@ package mirrors that model directly with:
 - `useMintOperation()`
 - `useMeltOperation()`
 
-Each hook exposes the same durable-operation story:
+Each hook can prepare an operation or open an existing one by object or ID.
+Follow-up commands target that operation. Lifecycle events keep observers
+up to date. Reserve `refresh()` for explicit checks, since it can contact the mint.
 
-- `currentOperation` for the persisted operation state you should render from
-- `executeResult` for the last execute-specific result, not the general
-  operation state
-- optional initial binding via an operation or `operationId` on first render
-- internal mount-time hydration when initialized with an `operationId`
-- no-arg follow-up actions that operate on the currently bound operation
-- `status`, `error`, `isLoading`, and `isError` for local async state
+[`useSendOperation`](./react-hooks.md#usesendoperation) follows changes to the
+argument's ID. Render `operation`, use `pending` for the command running on
+this hook and catch command rejections at the call site. `isLoading` covers
+the initial read. `readError` can accompany a cached record. Use the token
+returned by `execute({ memo })` or the pending operation's persisted token.
 
-The optional hook argument is initial-only. If your UI stays mounted while the
-target operation changes, remount the hook or component with a new React `key`.
-Use `refresh()` for stale persisted operations or recovery UI, not as normal
-happy-path polling. Lifecycle events update the bound `currentOperation`
-automatically when watchers, processors, or explicit actions move it forward.
+Receive, Mint and Melt still expose `currentOperation`, `executeResult`,
+`status`, `error`, `isLoading` and `isError`. Their arguments are initial-only.
+Remount these hooks with a new React `key` to change operations.
 
 ## Installation
 

@@ -21,28 +21,76 @@ npm install @cashu/coco-react @cashu/coco-core react
 ## Usage
 
 ```tsx
-import { CocoCashuProvider, localStorageSeedGetter, useSendOperation } from '@cashu/coco-react';
+import {
+  CocoCashuProvider,
+  localStorageSeedGetter,
+  useManager,
+  useSendOperation,
+} from '@cashu/coco-react';
 
 const seedGetter = localStorageSeedGetter();
 
-function SendButton() {
-  const { prepare, execute, currentOperation, executeResult, isLoading } = useSendOperation();
-  const awaitingConfirmation = currentOperation?.state === 'prepared';
+function SendButton({ id }: { id?: string }) {
+  const manager = useManager();
+  const send = useSendOperation(id);
+  const { operation, pending, isLoading, readError } = send;
+  const busy = pending !== null;
 
-  async function handleSend() {
-    if (awaitingConfirmation) {
-      await execute();
-      return;
-    }
-
-    await prepare({ mintUrl: 'https://mint.example', amount: 100 });
+  if (isLoading) return <p>Loading Send…</p>;
+  if (readError) {
+    return (
+      <>
+        <p role="alert">{readError.message}</p>
+        {operation ? (
+          <>
+            <p>Last known state was {operation.state}. It may be stale.</p>
+            <button disabled={busy} onClick={() => send.refresh().catch(reportActionError)}>
+              Check Send
+            </button>
+          </>
+        ) : (
+          <button onClick={send.reset}>Dismiss failed selection</button>
+        )}
+      </>
+    );
+  }
+  if (!operation) {
+    return (
+      <button
+        disabled={busy}
+        onClick={() =>
+          send.prepare({ mintUrl: 'https://mint.example', amount: 100 }).catch(reportActionError)
+        }
+      >
+        Prepare send
+      </button>
+    );
   }
 
-  return (
-    <button disabled={isLoading} onClick={() => void handleSend()}>
-      {awaitingConfirmation ? 'Confirm send' : executeResult ? 'Sent' : 'Prepare send'}
-    </button>
-  );
+  switch (operation.state) {
+    case 'prepared':
+      return (
+        <button
+          disabled={busy}
+          onClick={() => send.execute({ memo: 'Lunch' }).catch(reportActionError)}
+        >
+          Confirm send (fee {operation.fee.toString()} {operation.unit})
+        </button>
+      );
+    case 'pending':
+      return operation.token ? (
+        <TokenToShare value={manager.wallet.encodeToken(operation.token)} onDone={send.reset} />
+      ) : (
+        <p>Token unavailable</p>
+      );
+    case 'init':
+    case 'executing':
+    case 'rolling_back':
+      return <p>Send in progress ({operation.state})</p>;
+    case 'finalized':
+    case 'rolled_back':
+      return <button onClick={send.reset}>New send</button>;
+  }
 }
 
 export function App() {
@@ -84,17 +132,32 @@ manager instead:
 The `config` prop is initial-only. Remount the provider with a new React `key`
 when you intentionally need to initialize with a different config.
 
-Each operation hook stays bound to one local operation flow for the lifetime of
-that hook instance. It starts unbound until you call the hook's creation action
-such as `prepare()`, and you can also initialize it from an existing operation
-or operation id for resume screens. That initial hook argument is only used on
-the first render; if a mounted component needs to switch to a different
-operation, remount the hook or component with a new React `key`.
+## Following a Send
 
-Components following the same Send on one Manager share `currentOperation`.
-To resume a pending Send, pass its ID to `useSendOperation(id)` and render
-`currentOperation.token` after checking that the state is `pending`. Each hook
-keeps its own `executeResult`, action status, and error. Calling `reset()` in
-one component leaves the others subscribed.
+The example uses your app's `reportActionError` and `TokenToShare`. Catch command
+failures where you start the command. For immediate delivery, use
+`const { token } = await send.execute({ memo })`. On resume, read the token
+from the pending `operation`. A failed storage read never changes the command's
+result. `readError` can accompany a cached record, and `isLoading` only covers
+the first read when no record is available.
 
-See the docs in `packages/docs` for provider composition and hook usage details.
+Pass an ID or operation to `useSendOperation` to resume. Changing the argument's
+ID selects another Send. Observers of one ID on the same Manager share
+`operation` and `readError`. Each hook runs one command at a time and shows its
+name in `pending` until settlement, even across `reset()` or a Manager change.
+
+After sharing the token you can prepare another Send directly. A prepared Send
+must first be executed, cancelled or explicitly deselected with `reset()`.
+An unread or failed selection also requires a successful read or reset.
+Reset only clears this hook's selection. Use `cancel()` to release reservations
+on a prepared Send.
+
+For lists, call `const manager = useManager()` at the top of the component and
+use `manager.ops.send.listPrepared()` or `manager.ops.send.listInFlight()` in an
+event handler or effect.
+
+Receive, Mint and Melt still use `currentOperation`, `executeResult` and local
+action status. Their arguments are initial-only. Remount with a new React `key`
+to switch operations.
+
+See the [hooks guide](https://cashubtc.github.io/coco/pages/react-hooks) for more examples.

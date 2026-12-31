@@ -6,29 +6,15 @@ your component tree is wrapped with `ManagerProvider` or
 
 ## Operation Hook Contract
 
-The operation hooks intentionally mirror `manager.ops.*` instead of inventing a
-separate React-only workflow model. One hook instance owns one active operation.
+Call `prepare(input)` to create an operation or open one by object or ID.
+The hook supplies the selected ID to follow-up commands. Each hook runs one
+command at a time. `reset()` clears the local selection without cancelling
+work or releasing reservations.
 
-- `currentOperation` is the authoritative operation record to render from.
-- `executeResult` is only for execute-specific returned data, such as the token
-  returned by `useSendOperation().execute()`.
-- Creation methods such as `prepare(...)` bind the hook to the operation they
-  create.
-- Follow-up methods such as `execute()`, `checkPayment()`, `finalize()`,
-  `cancel()`, `reclaim()`, and `refresh()` operate on the currently bound
-  operation, so app code should not pass an `operationId` to those methods.
-- The optional hook argument is initial-only. Use it to seed a resume screen from
-  an operation object or load one persisted operation by id on mount.
-- The hooks subscribe to lifecycle events and update the bound operation when the
-  manager emits a newer state for that operation id.
-- `refresh()` is for stale persisted operations, recovery screens, or explicit
-  user refresh actions. It is not needed as happy-path polling.
-- `reset()` clears the hook's local binding, `executeResult`, `status`, and
-  `error`. It does not roll back or delete the persisted operation.
-- `status`, `error`, `isLoading`, and `isError` describe the hook's current local
-  async action. If a second stateful action is started while one is already
-  running, the second call rejects and does not replace the loading/error state
-  from the first action.
+Receive, Mint and Melt still use `currentOperation` for the persisted record,
+`executeResult` for the execution result and `status`, `error`, `isLoading`
+and `isError` for local async state. Their arguments are initial-only. Remount
+with a new React `key` to change the operation.
 
 For state-machine details, see [Send Operations](./send-operations.md),
 [Receive Operations](./receive-operations.md), [Mint Operations](./mint-operations.md),
@@ -36,56 +22,112 @@ and [Melt Operations](./melt-operations.md).
 
 ## useSendOperation
 
-Use this for the full send lifecycle, including resume, reclaim, and finalize
-flows.
+A Send screen can start without a selection or follow a route ID. Here the
+app supplies the form, confirmation, token delivery and error components.
 
 ```tsx
-import { useSendOperation } from '@cashu/coco-react';
+import { useManager, useSendOperation } from '@cashu/coco-react';
 
-const {
-  prepare,
-  execute,
-  currentOperation,
-  executeResult,
-  refresh,
-  cancel,
-  reclaim,
-  finalize,
-  listPrepared,
-  listInFlight,
-  status,
-  error,
-  reset,
-  isLoading,
-  isError,
-} = useSendOperation();
+function SendScreen({ id, mintUrl }: { id?: string; mintUrl: string }) {
+  const manager = useManager();
+  const send = useSendOperation(id);
+  const { operation, readError, isLoading, pending } = send;
+  const busy = pending !== null;
 
-await prepare({ mintUrl, amount: 100 });
-// after the user reviews the prepared operation:
-const { operation, token } = await execute();
+  if (isLoading) return <Loading />;
+  if (!operation && readError) return <ReadFailure error={readError} onDismiss={send.reset} />;
+  if (!operation) {
+    return (
+      <AmountForm
+        busy={busy}
+        onSubmit={(amount) => send.prepare({ mintUrl, amount }).catch(reportActionError)}
+      />
+    );
+  }
+
+  async function confirm(memo: string) {
+    try {
+      const { token } = await send.execute({ memo });
+      showToken(manager.wallet.encodeToken(token));
+    } catch (error) {
+      reportActionError(error);
+    }
+  }
+
+  function renderSend(op: NonNullable<typeof operation>) {
+    switch (op.state) {
+      case 'init':
+      case 'executing':
+      case 'rolling_back':
+        return <InProgress state={op.state} />;
+      case 'prepared':
+        return (
+          <Confirm
+            fee={op.fee}
+            busy={busy}
+            onConfirm={confirm}
+            onCancel={() => send.cancel().catch(reportActionError)}
+          />
+        );
+      case 'pending':
+        return (
+          <PendingSend
+            token={op.token && manager.wallet.encodeToken(op.token)}
+            busy={busy}
+            onReclaim={() => send.reclaim().catch(reportActionError)}
+            onDone={send.reset}
+          />
+        );
+      case 'finalized':
+      case 'rolled_back':
+        return <Done state={op.state} onAgain={send.reset} />;
+    }
+  }
+
+  return (
+    <>
+      {readError && <ReadWarning error={readError} />}
+      {renderSend(operation)}
+    </>
+  );
+}
 ```
 
-`currentOperation` is the persisted operation state you render from. Once the
-hook is bound, methods such as `execute()`, `refresh()`, `cancel()`,
-`reclaim()`, and `finalize()` operate on that bound operation. You can also
-start from persisted work with `useSendOperation(initialOperationOrId)`.
+### Selection and commands
 
-Two components following the same Send on the same Manager share the latest
-observed `currentOperation`. An operation object supplied on mount, a storage
-read, a lifecycle event, or a successful action can update both components.
-A higher persistence revision takes precedence over `updatedAt`. Legacy
-records without a revision count as revision zero.
+- Changing the argument's ID selects the new Send. Replacing the Manager
+  reloads the selected ID in the new session, even if `prepare()` selected it.
+  A late preparation still returns its result to the caller. It cannot undo
+  a reset, a change of ID or a Manager switch.
+- `pending` is the name of the running command on this hook or `null`.
+  A second command rejects until the first settles, even if the selection
+  changes. `operation.state === 'pending'` means a token is outstanding.
+- After sharing a pending token, you can call `prepare()` again. While a Send
+  is prepared, execute it, call `cancel()` to release the reserved inputs or
+  explicitly deselect it with `reset()`. An unread ID or a read failure also
+  blocks replacement until a successful read or reset.
+- `execute({ memo })`, `cancel()`, `reclaim()`, `finalize()` and `refresh()`
+  act on the selected Send. Only finalize when you know the token was claimed.
+  `refresh()` can check the mint and should be an explicit action.
 
-On a resume screen, read the pending token from `currentOperation.token`.
-Only the hook that executed the Send has an `executeResult`. Each hook owns
-its action status and errors. Resetting or unmounting one observer leaves
-the others subscribed. Replacing the Manager rereads the selected ID from
-the new session, including an ID selected by `prepare()`.
+For discovery, get `const manager = useManager()` in your component and call
+`await manager.ops.send.listPrepared()` or `await manager.ops.send.listInFlight()`
+in an event handler or effect. Pass the chosen record or ID to the hook.
 
-The `initialOperationOrId` argument is initial-only. If a component stays
-mounted and you need to switch the hook to a different persisted operation,
-remount the hook or component with a new React `key`. Changing the hook
-argument on a later render does not rebind the hook.
+### Reads and failures
+
+Observers of the same ID on the same Manager share `operation` and `readError`.
+A higher persistence revision takes precedence over `updatedAt`. A missing
+legacy revision counts as zero. A missing ID produces a read error. A failed
+reread keeps the last observed record visible until a successful read clears
+the error. `isLoading` only describes the first read without a record.
+
+Every command with a known target starts a fresh, passive `get(id)` after it
+settles. The caller receives the original result or rejection independently.
+For example, a failed reread cannot take away a successful execution's token.
+A rejected `reclaim()` can leave the Send in `rolling_back` without a lifecycle
+event. Observers see that transition only when a read reveals it. If that
+read also fails, treat the cached record as potentially stale.
 
 ## useReceiveOperation
 

@@ -243,22 +243,29 @@ removed and replaced with operation-oriented hooks:
 - `useMintOperation()` and `useMeltOperation()` are new first-class hooks for
   the quote-backed flows that previously required dropping down to the manager.
 
-The new hooks intentionally mirror `manager.ops.*`, which means the React
-calling convention also changed:
+Operation hooks mirror `manager.ops.*`. Call `prepare(input)` or open an operation
+by object or ID. Follow-up methods supply the selected ID for you. Catch rejected
+promises where you start commands. Receive, Mint and Melt keep their initial-only
+argument, `currentOperation`, `executeResult` and local action status.
 
-- The old callback-style action options were removed. Methods now return
-  promises and expose hook-managed `status`, `error`, `isLoading`, and
-  `isError` state.
-- Each hook binds to one operation after `prepare(...)` or initial mount-time
-  hydration from `useXOperation(operationId)`.
-- Follow-up methods such as `execute()`, `refresh()`, `cancel()`, `reclaim()`,
-  `finalize()`, and `checkPayment()` act on the currently bound operation, so
-  you do not pass the operation id to those methods anymore.
-- Hook state is now split between `currentOperation` for the persisted
-  operation record and `executeResult` for execute-specific return data.
-- The optional hook argument is initial-only. If a mounted component needs to
-  switch to a different operation later, remount the hook or component with a
-  new React `key`.
+If you already use `useSendOperation`, migrate its [Send screen](../pages/react-hooks.md#usesendoperation)
+as follows.
+
+| Previous Send API               | Replacement                                                                                   |
+| ------------------------------- | --------------------------------------------------------------------------------------------- |
+| `currentOperation`              | Render `operation` and switch on `operation.state`.                                           |
+| `executeResult`                 | Use the resolved `{ operation, token }` or the persisted `operation.token` on a pending Send. |
+| `status` and action `isLoading` | `pending` names the command running on this hook, or is `null`.                               |
+| `error` and `isError`           | Catch command rejections. Handle `readError` separately, even with cached data.               |
+| Initial-only argument           | Changing the argument's ID selects a new Send without remounting.                             |
+| Hook list methods               | Use `manager.ops.send.listPrepared()` and `manager.ops.send.listInFlight()`.                  |
+
+Show a loading indicator for `isLoading`. A missing ID leaves `operation` null
+and sets `readError`. Reserve the creation form for an empty selection with
+neither loading nor an error. For `init`, `executing` and `rolling_back`, show
+progress. After sharing a pending token you can prepare another Send. Execute
+or cancel a prepared Send before replacing it, or explicitly clear the
+selection with `reset()`. Reset leaves reservations and submitted work intact.
 
 The derived balance surfaces also changed:
 
@@ -314,16 +321,25 @@ const prepared = await prepareSend(mintUrl, amount, {
 const result = await executePreparedSend(prepared.id);
 await rollback(prepared.id);
 
-// after
-const { prepare, execute, cancel, currentOperation, executeResult, status, error } =
-  useSendOperation();
+// after, inside the component
+const manager = useManager();
+const send = useSendOperation(operationId);
 
-const quote = await manager.quotes.mint.create({ mintUrl, amount, method: 'bolt11' });
-await prepare({ quote, amount });
-if (userCanceled) {
-  await cancel();
-} else {
-  await execute();
+function onSubmit(amount: number) {
+  return send.prepare({ mintUrl, amount }).catch(reportActionError);
+}
+
+async function onConfirm(memo: string) {
+  try {
+    const { token } = await send.execute({ memo });
+    showToken(manager.wallet.encodeToken(token));
+  } catch (error) {
+    reportActionError(error);
+  }
+}
+
+function onCancel() {
+  return send.cancel().catch(reportActionError);
 }
 ```
 
