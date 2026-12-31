@@ -105,7 +105,7 @@ it('publishes a watched payment once and silently stores the latest matching tim
 
   expect(updates).toHaveLength(1);
   expect(updates[0]).toMatchObject({ remoteUpdatedAt: 20, state: 'PAID' });
-  expect(await h.coco.quotes.mint.get(updates[0]!)).toMatchObject({
+  expect(await h.repo.mintQuoteRepository.getMintQuoteById(updates[0]!)).toMatchObject({
     remoteUpdatedAt: 21,
     amountPaid: amount,
     amountIssued: Amount.zero(),
