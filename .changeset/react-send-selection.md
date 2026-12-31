@@ -2,6 +2,12 @@
 '@cashu/coco-react': major
 ---
 
+Keep one Manager per `CocoCashuProvider` or `ManagerProvider` mount. Replacing the Manager or
+switching between `manager` and `config` in place now throws. Remount with a new React key for
+each Coco Session, including when reopening the same Wallet. Custom `ManagerCtx` providers
+must also keep the first non-null Manager stable. Resume a Send by passing its saved ID to
+`useSendOperation(id)` on the new mount. Only pass operation objects from the current session.
+
 Migrate `useSendOperation` to `operation`, `pending`, first-read `isLoading` and `readError`.
 Replace `currentOperation` with `operation` and use the token returned by `execute({ memo })`
 or the pending Send's persisted token instead of `executeResult`. Catch command rejections

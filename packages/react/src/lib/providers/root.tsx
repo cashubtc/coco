@@ -120,8 +120,20 @@ const InitializingCocoCashuProvider = ({
   return <CocoCashuProviderTree manager={manager}>{children}</CocoCashuProviderTree>;
 };
 
+/**
+ * Use one Manager per mount. The provider owns a Manager created from the initial config.
+ * Remount with a new key to change the Manager, config or ownership mode.
+ */
 export const CocoCashuProvider = (props: CocoCashuProviderProps) => {
-  if (props.manager !== undefined) {
+  const supplied = props.manager !== undefined;
+  const [initiallySupplied] = useState(supplied);
+  if (supplied !== initiallySupplied) {
+    throw new Error(
+      'Remount CocoCashuProvider with a new React key to switch between config and manager.',
+    );
+  }
+
+  if (supplied) {
     return <CocoCashuProviderTree manager={props.manager}>{props.children}</CocoCashuProviderTree>;
   }
 

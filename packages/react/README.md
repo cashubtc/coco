@@ -120,17 +120,26 @@ environments without `window.navigator.locks`.
 > production, provide a `seedGetter` backed by storage appropriate for your application's threat
 > model.
 
-If your application already owns the manager lifecycle, pass an initialized
-manager instead:
+## One Manager per mount
+
+`CocoCashuProvider` uses the initial `config` and disposes the Manager it creates.
+If your app supplies a Manager, the app owns its disposal. Give each Coco Session
+a stable key, such as a counter incremented when you open a session.
 
 ```tsx
-<CocoCashuProvider manager={manager}>
-  <SendButton />
+<CocoCashuProvider key={sessionKey} manager={manager}>
+  <SendButton id={savedSendId} />
 </CocoCashuProvider>
 ```
 
-The `config` prop is initial-only. Remount the provider with a new React `key`
-when you intentionally need to initialize with a different config.
+Replacing the Manager in place or switching between `manager` and `config`
+throws. Remount with a new key even when reopening the same Wallet.
+`ManagerProvider` and custom providers using `ManagerCtx` follow the same
+one-Manager rule. A remount resets the UI. It neither cancels submitted work
+nor waits for disposal.
+
+To resume a Send, pass its ID from the selected Wallet. An operation object
+seeds the hook immediately, so only supply objects from the current session.
 
 ## Following a Send
 
@@ -144,7 +153,8 @@ the first read when no record is available.
 Pass an ID or operation to `useSendOperation` to resume. Changing the argument's
 ID selects another Send. Observers of one ID on the same Manager share
 `operation` and `readError`. Each hook runs one command at a time and shows its
-name in `pending` until settlement, even across `reset()` or a Manager change.
+name in `pending` until settlement, even across `reset()` or a change of ID.
+A new mount starts with its own selection and command lock.
 
 After sharing the token you can prepare another Send directly. A prepared Send
 must first be executed, cancelled or explicitly deselected with `reset()`.

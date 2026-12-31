@@ -1,5 +1,6 @@
 import type { Manager } from '@cashu/coco-core';
 import { createContext, useContext } from 'react';
+import { useManagerIdentity } from './useManagerIdentity';
 
 export type ManagerContextValue = {
   manager: Manager | null;
@@ -8,6 +9,7 @@ export type ManagerContextValue = {
   waitUntilReady: () => Promise<Manager>;
 };
 
+/** Custom providers may start with a null Manager. Remount to change Coco Sessions. */
 export const ManagerCtx = createContext<ManagerContextValue>({
   manager: null,
   ready: false,
@@ -22,6 +24,7 @@ export const useManagerContext = (): ManagerContextValue => {
       'ManagerProvider is missing. Wrap your app in <CocoCashuProvider> or <ManagerProvider>.',
     );
   }
+  useManagerIdentity(ctx.manager);
   return ctx;
 };
 

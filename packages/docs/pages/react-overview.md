@@ -62,13 +62,17 @@ export function App() {
 The `config` prop is initial-only. If you need to rebuild Coco with a different
 configuration, remount `CocoCashuProvider` with a new React `key`.
 
-If your application already owns initialization, pass an existing manager:
+If your app owns the Manager, pass it with a key that identifies the Coco Session.
 
 ```tsx
-<CocoCashuProvider manager={manager}>
+<CocoCashuProvider key={sessionKey} manager={manager}>
   <Wallet />
 </CocoCashuProvider>
 ```
+
+The Manager and ownership mode stay fixed for a mount. When
+[switching sessions](./react-providers.md#switching-coco-sessions), use a new
+key and resume operations by ID. The app disposes a Manager it supplies.
 
 For operation hooks, `ManagerProvider` is the only required context. The mint
 and balance providers are only needed for derived-data hooks such as

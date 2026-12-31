@@ -21,15 +21,33 @@ import { CocoCashuProvider } from '@cashu/coco-react';
 </CocoCashuProvider>;
 ```
 
-The `config` prop is initial-only. To initialize with a different config,
-remount the provider with a new React `key`.
+The provider uses the initial `config`. Passing a new inline config object on
+rerender leaves the session running. The provider disposes the Manager it creates
+on unmount, including when initialization finishes after unmount.
 
-For backwards compatibility or advanced lifecycle control, pass an initialized
-manager instead:
+### Switching Coco Sessions
+
+One provider mount supplies one Manager. Replacing it in place or switching
+between `manager` and `config` throws. Remount with a new React key to change
+the Manager, the initial config or who owns the session.
+
+If the app owns the session, keep `sessionKey` stable while that Manager is in
+use. Increment it whenever the app opens a new session, even for the same Wallet.
 
 ```tsx
-<CocoCashuProvider manager={manager}>{children}</CocoCashuProvider>
+<CocoCashuProvider key={sessionKey} manager={manager}>
+  <SendScreen id={savedSendId} mintUrl={mintUrl} />
+</CocoCashuProvider>
 ```
+
+Inside `SendScreen`, call `useSendOperation(id)` to read the saved Send from this
+Wallet. Without an ID the new hook starts unbound. An operation object seeds
+the hook immediately, so only use objects obtained in the current session.
+
+Changing the key resets the React subtree. It does not cancel submitted commands
+or wait for asynchronous disposal. If the app supplies a Manager, it must
+coordinate outstanding work and call `await manager.dispose()` itself. Use this
+mode when you need to await teardown before reopening the same Wallet store.
 
 ## ManagerProvider and ManagerGate
 
@@ -52,8 +70,14 @@ import { ManagerProvider, ManagerGate, useManagerContext } from '@cashu/coco-rea
 const { manager, ready, error, waitUntilReady } = useManagerContext();
 ```
 
-If you just need the manager instance and want a strict check, use
-`useManager()` which throws when the manager is not ready.
+`ManagerProvider` also requires a new key for a different Manager and leaves
+disposal to the app. Use `useManager()` when the component requires a ready
+Manager. It throws if the Manager is unavailable.
+
+If you provide `ManagerCtx` directly, you can start with `manager: null` while
+initializing. Once a Manager is available, keep its identity stable. Coco hooks
+reject replacing or clearing that Manager on a mounted consumer. Remount the
+custom provider to start a new session.
 
 ## MintProvider
 

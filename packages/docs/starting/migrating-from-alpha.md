@@ -248,6 +248,21 @@ by object or ID. Follow-up methods supply the selected ID for you. Catch rejecte
 promises where you start commands. Receive, Mint and Melt keep their initial-only
 argument, `currentOperation`, `executeResult` and local action status.
 
+If your app changes Managers, remount the provider for each
+[Coco Session](../pages/react-providers.md#switching-coco-sessions).
+Replacing the Manager or switching between `manager` and `config` in place now
+throws. Change `sessionKey` when you start a session, even for the same Wallet.
+
+```tsx
+<CocoCashuProvider key={sessionKey} manager={manager}>
+  <SendScreen id={savedSendId} mintUrl={mintUrl} />
+</CocoCashuProvider>
+```
+
+Resume with `useSendOperation(id)` inside the new screen. The previous hook’s
+selection and command lock end with its mount. Pending commands still settle
+for their original callers. Keep operation objects within their original session.
+
 If you already use `useSendOperation`, migrate its [Send screen](../pages/react-hooks.md#usesendoperation)
 as follows.
 

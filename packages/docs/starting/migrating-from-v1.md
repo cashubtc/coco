@@ -401,6 +401,11 @@ trace the payload that produced the receive.
 
 ## React hook migration
 
+For v3, [remount the provider](../pages/react-providers.md#switching-coco-sessions)
+with a new React key when changing Managers. Resume by ID and follow the
+[Send hook migration](./migrating-from-alpha.md#react-hook-breaking-changes)
+for the updated command and read fields.
+
 The React operation hooks mirror `manager.ops.*`, so quote-related hook helpers
 changed with the core operation APIs.
 

@@ -1,6 +1,7 @@
 import type { Manager } from '@cashu/coco-core';
 import { useMemo } from 'react';
 import { ManagerCtx, useManagerContext } from '../contexts/ManagerContext';
+import { useManagerIdentity } from '../contexts/useManagerIdentity';
 
 /**
  * Renders children only when manager is initialized.
@@ -22,6 +23,7 @@ export const ManagerGate = ({
   return <>{children}</>;
 };
 
+/** Expose one app-owned Manager. Use a new React key when changing Coco Sessions. */
 export const ManagerProvider = ({
   manager,
   children,
@@ -29,6 +31,7 @@ export const ManagerProvider = ({
   manager: Manager;
   children: React.ReactNode;
 }) => {
+  useManagerIdentity(manager);
   const value = useMemo(
     () => ({
       manager,

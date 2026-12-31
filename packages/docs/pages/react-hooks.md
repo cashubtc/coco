@@ -95,10 +95,14 @@ function SendScreen({ id, mintUrl }: { id?: string; mintUrl: string }) {
 
 ### Selection and commands
 
-- Changing the argument's ID selects the new Send. Replacing the Manager
-  reloads the selected ID in the new session, even if `prepare()` selected it.
-  A late preparation still returns its result to the caller. It cannot undo
-  a reset, a change of ID or a Manager switch.
+- Changing the argument's ID selects a different Send within the current
+  session. A late `prepare()` returns its result to the caller. A reset or a
+  change of ID takes precedence, even if you return to the original ID.
+- [Changing Coco Sessions](./react-providers.md#switching-coco-sessions)
+  requires a provider remount. The new hook inherits no selection or command
+  lock. Pass the saved ID to resume. Only supply operation objects from the
+  current session. A command that finishes after unmount still settles for
+  its caller and can update remaining observers on the original Manager.
 - `pending` is the name of the running command on this hook or `null`.
   A second command rejects until the first settles, even if the selection
   changes. `operation.state === 'pending'` means a token is outstanding.

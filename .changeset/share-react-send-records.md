@@ -3,5 +3,4 @@
 ---
 
 Share the latest Send record across `useSendOperation` observers on the same Manager.
-Concurrent observers reuse one initial read, older revisions cannot replace newer records,
-and changing Managers reloads the selected Send.
+Concurrent observers reuse one initial read. Older revisions cannot replace newer records.

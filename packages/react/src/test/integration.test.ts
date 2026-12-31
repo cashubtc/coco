@@ -46,15 +46,24 @@ async function fundedSession() {
 
 it('reopens a pending Send in two StrictMode observers and follows its finalization', async () => {
   const { options, reopen } = await fundedSession();
-  const sender = renderHook(() => useSendOperation(), options);
+  const creator = renderHook(() => useSendOperation(), options);
   const prepared = await act(() =>
-    sender.result.current.prepare({ mintUrl, amount: { amount: 20, unit } }),
+    creator.result.current.prepare({ mintUrl, amount: { amount: 20, unit } }),
   );
   // These list reads also wait behind the hook's passive reads before closing IndexedDB.
   const saved = await act(() => manager.ops.send.listPrepared());
   expect(saved.map((op) => op.id)).toEqual([prepared.id]);
+  creator.unmount();
+
   await reopen();
-  sender.rerender();
+  const sender = renderHook((id?: string) => useSendOperation(id), options);
+  expect(sender.result.current).toMatchObject({
+    operation: null,
+    pending: null,
+    readError: null,
+    isLoading: false,
+  });
+  sender.rerender(prepared.id);
   await waitFor(() => expect(sender.result.current.operation?.id).toBe(prepared.id));
   const refreshed = await act(() => sender.result.current.refresh());
   expect(refreshed.state).toBe('prepared');

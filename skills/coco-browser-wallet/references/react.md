@@ -43,9 +43,11 @@ without exposing wallet secrets. Provider unmount starts asynchronous disposal b
 awaitable teardown handle. When switching Wallets or closing IndexedDB requires confirmed teardown,
 use the app-owned session path below so the owner can await `dispose()` before closing the database.
 
-If the app already owns an initialized Coco Session, pass `manager={coco}` instead of `config`.
-The app retains responsibility for calling `dispose()` in that mode. Choose one ownership path
-for a session.
+If the app already owns an initialized Coco Session, pass `key={sessionKey} manager={coco}`.
+The app retains responsibility for disposal. Keep the Manager and ownership mode fixed for
+each provider mount. Replacing the Manager in place or switching between `manager` and
+`config` throws. Use a new key for each Coco Session, even when reopening the same Wallet.
+Custom `ManagerCtx` providers must keep the first non-null Manager stable.
 
 ## Choose a hook
 
@@ -74,7 +76,9 @@ declarations for individual return values and action signatures.
 Call `prepare(input)` to create an operation or pass an existing operation or ID to the hook.
 Follow-up actions supply the selected ID for you. Catch command rejections in event handlers.
 Cancel a prepared operation to release its reservations. `reset()` clears the local selection
-and leaves durable work in place.
+and leaves durable work in place. After a provider remount, pass the saved operation ID for
+the selected Wallet explicitly. Only supply operation objects obtained in the current session.
+A new hook has its own command lock. A command started earlier can still settle for its caller.
 
 For `useSendOperation`, changing the argument's ID retargets the hook. Observers of the same
 Send on one Manager share `operation` and `readError`. Show `isLoading` during the first read.
