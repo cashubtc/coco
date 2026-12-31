@@ -87,8 +87,13 @@ export function useSendOperation(
     if (owner.current === manager) return;
     owner.current = manager;
     reset();
-    if (id !== null) select({ id, initialRecord: null });
-  }, [manager, reset, select, id]);
+    if (id !== null) {
+      // A peer may still be reading a snapshot taken before the other session wrote.
+      // Invalidate before passive effects so returning observers share one fresh read.
+      store.invalidateRead(id);
+      select({ id, initialRecord: null });
+    }
+  }, [manager, reset, select, id, store]);
 
   const { subscribe, getSnapshot } = useMemo(
     () => store.observer(id, initialRecord),

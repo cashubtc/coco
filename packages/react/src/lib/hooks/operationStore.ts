@@ -12,7 +12,18 @@ interface OperationKind<T> {
 interface Entry<T> {
   record: T | null;
   listeners: Set<Listener>;
-  read?: Promise<void>;
+  read?: ReturnType<typeof shareRead>;
+}
+
+// If a Manager switch replaces this request, existing observers should settle with
+// the replacement too, even if the original request is still blocked or later fails.
+function shareRead(request: Promise<void>) {
+  let follow!: (replacement: Promise<void>) => void;
+  const promise = new Promise<void>((resolve, reject) => {
+    follow = resolve;
+    request.then(resolve, reject);
+  });
+  return { promise, follow, stale: false };
 }
 
 /** Each operation kind owns a separate, typed set of Manager stores. */
@@ -39,26 +50,26 @@ export function createOperationStore<T extends { id: string }>(kind: OperationKi
     }
 
     function observer(id: string | null, initial: T | null) {
-      // Only a replay of this subscription can reuse its detached entry and pending
-      // read. A new mount or Manager change starts fresh even in the same turn.
+      // React can disconnect and reconnect the same observer (Activity or StrictMode).
+      // Keep its last snapshot local while detached. A new mount can't see it.
       let previous: Entry<T> | undefined;
-      const snapshot = () => (id === null ? null : getSnapshot(id, initial));
+      const snapshot = () => (id === null ? null : getSnapshot(id, previous?.record ?? initial));
 
       function subscribe(notify: Listener) {
         if (id === null) return () => {};
+        const latest = snapshot();
         const entry = entries.get(id) ??
           previous ?? { record: null, listeners: new Set<Listener>() };
         previous = entry;
         entries.set(id, entry);
         unsubscribe ??= kind.listen(manager, observe);
         entry.listeners.add(notify);
-        if (initial && snapshot() === initial) observe(initial);
+        if (latest) observe(latest);
 
         return () => {
           entry.listeners.delete(notify);
           if (entry.listeners.size) return;
           entries.delete(id);
-          entry.record = null;
           if (!entries.size) {
             unsubscribe?.();
             unsubscribe = undefined;
@@ -69,27 +80,36 @@ export function createOperationStore<T extends { id: string }>(kind: OperationKi
       return { subscribe, getSnapshot: snapshot };
     }
 
+    function invalidateRead(id: string) {
+      const read = entries.get(id)?.read;
+      if (read) read.stale = true;
+    }
+
     function hydrate(id: string) {
       const entry = entries.get(id);
       if (!entry) return Promise.resolve();
-      if (!entry.read) {
-        const before = entry.record;
-        entry.read = requireOperation((key) => kind.read(manager, key), id)
-          .then((record) => {
-            if (entries.get(id) !== entry) return;
-            // An event received during the read wins a tie with a legacy snapshot.
-            if (entry.record && entry.record !== before && kind.compare(record, entry.record) === 0)
-              return;
-            observe(record);
-          })
-          .finally(() => {
-            entry.read = undefined;
-          });
-      }
-      return entry.read;
+      const previous = entry.read;
+      if (previous && !previous.stale) return previous.promise;
+
+      const before = entry.record;
+      const request = requireOperation((key) => kind.read(manager, key), id)
+        .then((record) => {
+          if (entries.get(id) !== entry || entry.read !== read) return;
+          // An event received during the read wins a tie with a legacy snapshot.
+          if (entry.record && entry.record !== before && kind.compare(record, entry.record) === 0)
+            return;
+          observe(record);
+        })
+        .finally(() => {
+          if (entry.read === read) entry.read = undefined;
+        });
+      const read = shareRead(request);
+      entry.read = read;
+      previous?.follow(read.promise);
+      return read.promise;
     }
 
-    return { observer, getSnapshot, observe, hydrate };
+    return { observer, getSnapshot, observe, invalidateRead, hydrate };
   }
 
   return (manager: Manager) => {
