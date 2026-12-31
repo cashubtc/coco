@@ -4,45 +4,28 @@ status: accepted
 
 # Compose Wallet transactions in the owning coordinator
 
-Coco injects one session-scoped `CoreTransactionRunner` into application coordinators. The outermost
-local workflow calls `run()` and composes Scoped capabilities and reusable transitions within the
-`CoreTransaction` it is given. A transition runs only through `tx.perform(transition, input)` and
-never opens or commits a transaction, so the same transition serves a standalone caller and a larger
-atomic workflow unchanged.
+The outermost coordinator decides which Wallet changes must commit together. It composes them
+in a single `run()`. Transitions run only through `tx.perform` and never open or commit a
+transaction, so the same transition can serve standalone actions and larger atomic workflows.
 
-The runner owns commit, rollback, retries and scope lifetime. The coordinator chooses the atomic
-write set. Capabilities and transitions own their domain invariants. Preflight and remote I/O stay
-outside transactions, authoritative checks and mutations share one adapter scope, and events follow
-commit.
-
-A transition is an opaque, frozen value created with `defineTransition`, with no call signature.
-The scope's lifetime tracks `tx.perform`, so the whole body settles before commit, including nested
-transitions and dropped promises, and a transition that rejects fails the attempt even if its caller
-catches the rejection.
-
-Independently committed actions such as `MintService.refreshAndCommitIfStale` stay reusable outside
-transactions. Their commits intentionally survive a later caller failure.
+Transitions and scoped capabilities enforce domain rules. Each Coco Session has one
+[transaction runner](../../transactions/CoreTransaction.ts) that owns commit, rollback, retries
+and scope lifetime. The runner, scope and transitions stay internal to core.
 
 ## Considered Options
 
-- **Domain transaction gateways with mirrored scoped workflow interfaces.** Accepted first, then
-  replaced by this decision. Gateways gave an explicit committed-result interface, but duplicated
-  every transition behind a forwarding layer and stopped coordinators from composing local work
-  across domains.
-- **Transaction-scoped service clones or optional transaction parameters.** Rejected because they
-  obscure the scope's lifetime and which caller owns the transaction.
-- **Composing service calls that each commit.** Rejected because it cannot produce one atomic
-  commit.
-- **Callable transition functions, each wrapped for tracking.** Rejected because every function
-  needed its own wrapper and a scope-to-lifetime registry. An opaque value performed through the
-  scope is tracked once.
+- The original domain gateways mirrored every transition and blocked composition across domains.
+- Scoped service clones and optional transaction arguments obscured who owned the transaction
+  and how long the scope remained valid.
+- Separately committed service calls cannot roll back together. Use them only when their changes
+  should survive a later failure in the caller.
+- Directly callable transitions required separate tracking wrappers for each function.
 
 ## Consequences
 
-Coordinator callbacks have more authority, and TypeScript cannot prove that a callback is free of
-remote I/O or captured dependencies, so review must check its actual effects. The rules, naming
-conventions and review checklist that follow from this decision are in
-[CODING_STANDARDS](../../../../CODING_STANDARDS.md#transactions).
+Use a transition for work that can write and then throw. The runner waits for every `tx.perform`
+to settle, including nested calls. A rejection fails the attempt even if the caller catches it,
+so return expected outcomes as results.
 
-Nested transactions are unsupported, and adapters do not reject nesting uniformly at runtime.
-`CoreTransaction`, `Transition` and the runner are internal and stay out of package entry points.
+TypeScript cannot enforce which dependencies a callback captures, and adapters do not uniformly
+reject nested transactions. See the [transaction rules](../../../../CODING_STANDARDS.md#transactions).
