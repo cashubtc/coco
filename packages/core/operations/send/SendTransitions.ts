@@ -11,6 +11,7 @@ import { sameSpendInfo } from '@core/proofs/SpendInfo.ts';
 import type { CoreProof } from '@core/types.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
+import { orderKeepOutputs, withKeepSwapWitnesses } from '../KeepSwap.ts';
 import {
   getKeepProofSecrets,
   getSendProofSecrets,
@@ -26,6 +27,8 @@ import {
 import type {
   AbandonSendReclaimInput,
   AbandonSendReclaimResult,
+  AuthorizeSendReclaimInput,
+  AuthorizedSendReclaim,
   BeginSendReclaimInput,
   BeginSendReclaimResult,
   CompletePendingSendInput,
@@ -704,6 +707,7 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
             sendAmount: Amount.zero(),
           })
         : undefined;
+    if (allocation) orderKeepOutputs(inputProofs, allocation.outputData);
     const revision = current.revision ?? 0;
     const rollingBack: RollingBackSendOperation = {
       ...current,
@@ -731,12 +735,83 @@ export const beginSendReclaim = defineTransition<BeginSendReclaimInput, BeginSen
   },
 );
 
+/** Bind the signatures to the same allocation and ordered, Send-owned proofs that were signed. */
+export const authorizeSendReclaim = defineTransition<
+  AuthorizeSendReclaimInput,
+  AuthorizedSendReclaim
+>(async (tx, { expected, inputProofs, witnesses, updatedAt }) => {
+  const current = await tx.sendOperations.getById(expected.id);
+  const revision = expected.revision ?? 0;
+  const plan = current?.reclaimData;
+  if (
+    !current ||
+    current.state !== 'rolling_back' ||
+    current.method !== 'default' ||
+    (current.revision ?? 0) !== revision ||
+    current.mintUrl !== expected.mintUrl ||
+    current.unit !== expected.unit ||
+    !plan ||
+    plan.inputWitnesses !== undefined ||
+    JSON.stringify(plan) !== JSON.stringify(expected.reclaimData) ||
+    inputProofs.length !== plan.inputProofSecrets.length ||
+    inputProofs.some((proof, i) => proof.secret !== plan.inputProofSecrets[i])
+  ) {
+    throw new SendOperationConflictError(expected.id, 'Send reclaim changed before authorization');
+  }
+  const owned = await tx.proofs.getOwned({
+    mintUrl: current.mintUrl,
+    unit: current.unit,
+    operationId: current.id,
+    secrets: plan.inputProofSecrets,
+    state: 'inflight',
+    ownership: current.needsSwap ? 'created' : 'used',
+  });
+  if (!sameProofSet(owned, inputProofs)) {
+    throw new SendOperationConflictError(
+      current.id,
+      'Send reclaim inputs changed before authorization',
+    );
+  }
+  const inactive = await tx.mintMetadata.findInactiveKeysets(
+    current.mintUrl,
+    current.unit,
+    getOutputKeysetIds(plan.outputData),
+    sendOutputPolicy(current.method),
+  );
+  if (inactive.length)
+    throw new OutputKeysetInactiveError('send', current.id, current.mintUrl, inactive);
+  const signedInputs = withKeepSwapWitnesses(owned, witnesses);
+  const authorized: RollingBackSendOperation = {
+    ...current,
+    reclaimData: { ...plan, inputWitnesses: witnesses },
+    revision: revision + 1,
+    updatedAt,
+  };
+  const transitioned = await tx.sendOperations.transition({
+    operationId: current.id,
+    expectedState: 'rolling_back',
+    expectedRevision: revision,
+    next: authorized,
+  });
+  if (!transitioned) {
+    throw new SendOperationConflictError(
+      current.id,
+      'Send reclaim authorization lost a revision conflict',
+    );
+  }
+  return { operation: authorized, inputProofs: signedInputs };
+});
+
 export const completeSendReclaim = defineTransition<
   CompleteSendReclaimInput,
   CompleteSendReclaimResult
 >(async (tx, input) => {
   const current = await tx.sendOperations.getById(input.operationId);
-  if (!current || current.state !== 'rolling_back') {
+  if (
+    !current ||
+    current.state !== 'rolling_back' ||
+    (current.revision ?? 0) !== input.expectedRevision
+  ) {
     throw new SendOperationConflictError(
       input.operationId,
       'Pending Send reclaim completion lost a state or revision conflict',

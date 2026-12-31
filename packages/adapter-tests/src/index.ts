@@ -3117,6 +3117,15 @@ export async function runProofRepositoryContract(
         };
 
         await repositories.sendOperationRepository.create(send);
+        const inputWitnesses = { [bearer.secret]: 'committed-v3-witness' };
+        expect(
+          await repositories.sendOperationRepository.transition({
+            operationId: send.id,
+            expectedState: 'rolling_back',
+            expectedRevision: send.revision ?? 0,
+            next: { ...send, reclaimData: { ...send.reclaimData, inputWitnesses } },
+          }),
+        ).toBe(true);
         await repositories.meltOperationRepository.create(melt);
         await repositories.receiveOperationRepository.create(receive);
         await repositories.batchMint.operationRepository.create(batch);
@@ -3154,6 +3163,9 @@ export async function runProofRepositoryContract(
         }
         expectKeys(sent.outputData, send.outputData);
         expectKeys(sent.reclaimData?.outputData, send.reclaimData.outputData);
+        expect(sent.reclaimData?.inputWitnesses?.[bearer.secret]).toBe(
+          inputWitnesses[bearer.secret],
+        );
         expectKeys(melted.changeOutputData, melt.changeOutputData);
         expectKeys(melted.swapOutputData, melt.swapOutputData);
         expectKeys(received.outputData, receive.outputData);

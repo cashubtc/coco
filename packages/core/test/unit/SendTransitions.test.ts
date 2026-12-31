@@ -1,5 +1,6 @@
 import { Amount, type MintKeys, type OutputDataLike } from '@cashu/cashu-ts';
 import { describe, expect, it } from 'bun:test';
+import { SendOperationConflictError } from '../../models/Error.ts';
 import {
   abandonSendReclaim,
   applySendResult,
@@ -1549,20 +1550,27 @@ describe('Send transitions reclaim', () => {
     const stored = await repositories.sendOperationRepository.getById(operation.id);
     expect(stored?.state).toBe('rolling_back');
     expect(stored?.reclaimData).toEqual(begun.operation.reclaimData);
+    expect(stored?.reclaimData?.inputWitnesses).toBeUndefined();
     expect(begun.counter?.counter).toBe(1);
     expect(
       (await repositories.proofRepository.getProofBySecret(mintUrl, 'reclaim-input'))?.state,
     ).toBe('inflight');
 
     const proofs = reclaimProofs(begun.operation.reclaimData!.outputData);
-    const completed = await transactionRunner.run((tx) =>
-      tx.perform(completeSendReclaim, {
-        operationId: operation.id,
-        updatedAt: 500,
-        reason: 'reclaimed',
-        proofs,
-      }),
+    const complete = (expectedRevision: number) =>
+      transactionRunner.run((tx) =>
+        tx.perform(completeSendReclaim, {
+          expectedRevision,
+          operationId: operation.id,
+          updatedAt: 500,
+          reason: 'reclaimed',
+          proofs,
+        }),
+      );
+    await expect(complete(operation.revision ?? 0)).rejects.toBeInstanceOf(
+      SendOperationConflictError,
     );
+    const completed = await complete(begun.operation.revision ?? 0);
     expect(completed.operation.state).toBe('rolled_back');
     expect(completed.operation.token).toEqual(operation.token);
     expect(await repositories.proofRepository.getAvailableProofs(mintUrl)).toEqual(proofs);
@@ -1622,6 +1630,7 @@ describe('Send transitions reclaim', () => {
     await expect(
       rejecting.run((tx) =>
         tx.perform(completeSendReclaim, {
+          expectedRevision: begun.operation.revision ?? 0,
           operationId: operation.id,
           updatedAt: 500,
           reason: 'reclaimed',
@@ -1641,7 +1650,7 @@ describe('Send transitions reclaim', () => {
 
   it('rejects returned proofs that differ from the committed reclaim plan', async () => {
     const { repositories, transactionRunner, operation } = await pending();
-    await transactionRunner.run((tx) =>
+    const begun = await transactionRunner.run((tx) =>
       tx.perform(beginSendReclaim, {
         operationId: operation.id,
         updatedAt: 400,
@@ -1652,6 +1661,7 @@ describe('Send transitions reclaim', () => {
     await expect(
       transactionRunner.run((tx) =>
         tx.perform(completeSendReclaim, {
+          expectedRevision: begun.operation.revision ?? 0,
           operationId: operation.id,
           updatedAt: 500,
           reason: 'reclaimed',
@@ -1687,6 +1697,7 @@ describe('Send transitions reclaim', () => {
 
     const completed = await transactionRunner.run((tx) =>
       tx.perform(completeSendReclaim, {
+        expectedRevision: begun.operation.revision ?? 0,
         operationId: operation.id,
         updatedAt: 500,
         reason: 'reclaimed',
@@ -1713,6 +1724,7 @@ describe('Send transitions reclaim', () => {
     await expect(
       transactionRunner.run((tx) =>
         tx.perform(completeSendReclaim, {
+          expectedRevision: begun.operation.revision ?? 0,
           operationId: operation.id,
           updatedAt: 500,
           reason: 'reclaimed',

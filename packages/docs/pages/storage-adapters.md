@@ -56,6 +56,12 @@ change and swap plans. Keep the hexadecimal `blindingFactor` and accept older pl
 Once a store contains v3 value, downgrading to a writer that discards these fields can
 make proofs unspendable.
 
+Store the complete `reclaimData` object on each `SendOperationRepository.transition`, including
+transitions that keep the Send in `rolling_back`. Its optional `inputWitnesses` map stores a
+signed witness string for each v3 input, keyed by proof secret. Preserve the map and the order
+of the inputs and outputs across restarts. Adapters that already store the entire object as JSON
+need no schema change. Older records need no backfill.
+
 ## Security
 
 Coco's built-in storage adapters do not encrypt wallet data at rest. Stored data can include

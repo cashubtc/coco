@@ -6,7 +6,7 @@ import './PaymentRequestPlanning.test.ts';
 import './PaymentRequestIntendedAmount.test.ts';
 import './SendProofObservations.test.ts';
 import './MixedProofStateTracking.test.ts';
-import './V3Receive.test.ts';
+import './V3Swap.test.ts';
 import './V3Mint.test.ts';
 import './MintQuoteNotifications.test.ts';
 import './MintSwapIntegration.test.ts';

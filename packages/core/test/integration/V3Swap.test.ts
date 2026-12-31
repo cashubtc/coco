@@ -14,7 +14,7 @@ import type { Repositories } from '../../repositories';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { mintEight } from '../fixtures/MintEight.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
-import { v3ReceiveSession } from '../fixtures/V3Receive.ts';
+import { v3ReceiveSession, v3SendSession } from '../fixtures/V3Swap.ts';
 
 const profile = process.env.MINT_PROFILE;
 const mintUrl = process.env.MINT_URL!;
@@ -41,7 +41,121 @@ async function seedV3Mint(repo: Repositories, adapter: MintAdapter, wallet: Wall
   return { active, keysets };
 }
 
+function loseSwapResponse(send: MintRequestFn) {
+  const swaps: Record<string, unknown>[] = [];
+  let offline = false;
+  const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+    if (offline) throw new Error('offline');
+    const result = await send<T>(options);
+    if (options.endpoint.endsWith('/swap')) {
+      swaps.push(parseRequestBody(options.requestBody)!);
+      offline = true;
+      throw new Error('lost Swap response');
+    }
+    return result;
+  };
+  return {
+    request,
+    swaps,
+    reconnect() {
+      offline = false;
+    },
+  };
+}
+
+if (profile === 'v3') {
+  it('Coco v3 Send reclaim spends only the token outputs of a completed CDK Swap', async () => {
+    const repo = new MemoryRepositories();
+    await repo.init();
+    const provider = new MintRequestProvider({ disabled: true });
+    const { wallet, proof } = await mintEight(mintUrl, '02');
+    await seedV3Mint(repo, new MintAdapter(provider), wallet);
+    await repo.proofRepository.saveProofs(mintUrl, [
+      { ...proof, mintUrl, unit: 'sat', state: 'ready' },
+    ]);
+    const seed = crypto.getRandomValues(new Uint8Array(64));
+    const { api } = v3SendSession(repo, provider.getRequestFn(mintUrl), async () => seed);
+    const prepared = await api.prepare({ mintUrl, amount: 6 });
+    expect(prepared.needsSwap).toBe(true);
+    const { token } = await api.execute(prepared);
+    await api.reclaim(prepared.id);
+
+    const result = await api.get(prepared.id);
+    if (result?.state !== 'rolled_back') throw new Error('Expected a reclaimed Send');
+    expect(result.outputData).toEqual(prepared.outputData);
+    const secrets = token.proofs.map((p) => p.secret).sort();
+    expect(result.reclaimData?.inputProofSecrets.slice().sort()).toEqual(secrets);
+    expect(Object.keys(result.reclaimData!.inputWitnesses!).sort()).toEqual(secrets);
+    // The original change and the reclaim together leave 8 sat minus two Swap fees.
+    expect(sumProofs(await repo.proofRepository.getAvailableProofs(mintUrl)).toNumber()).toBe(6);
+  }, 60_000);
+}
+
 if (profile === 'mixed' || profile === 'v3') {
+  it('Coco v3 Send reclaim restores a lost CDK Swap and leaves one spendable result', async () => {
+    const repo = new MemoryRepositories();
+    await repo.init();
+    const provider = new MintRequestProvider({ disabled: true });
+    const adapter = new MintAdapter(provider);
+    const legacy = profile === 'mixed' ? await mintEight(mintUrl, '01') : undefined;
+    try {
+      if (legacy) rotate('v3');
+      const current = await mintEight(mintUrl, '02');
+      const { keysets } = await seedV3Mint(repo, adapter, current.wallet);
+      if (legacy)
+        await repo.keysetRepository.addKeyset(keysets.find((k) => k.id === legacy.proof.id)!);
+      const inputs = legacy ? [legacy.proof, current.proof] : [current.proof];
+      await repo.proofRepository.saveProofs(
+        mintUrl,
+        inputs.map((proof) => ({
+          ...proof,
+          mintUrl,
+          unit: 'sat',
+          state: 'ready' as const,
+        })),
+      );
+
+      const { request, swaps, reconnect } = loseSwapResponse(provider.getRequestFn(mintUrl));
+      const seed = crypto.getRandomValues(new Uint8Array(64));
+      const { api } = v3SendSession(repo, request, async () => seed);
+      const amount = sumProofs(inputs);
+      const prepared = await api.prepare({ mintUrl, amount });
+      expect(prepared.needsSwap).toBe(false);
+      await api.execute(prepared);
+      await expect(api.reclaim(prepared.id)).rejects.toThrow('lost Swap response');
+      const interrupted = await api.get(prepared.id);
+      expect(interrupted?.state).toBe('rolling_back');
+      const plan = interrupted!.reclaimData!;
+      const wire = swaps[0]!.inputs as Proof[];
+      expect(wire.map((p) => p.secret)).toEqual(plan.inputProofSecrets);
+      expect(Object.keys(plan.inputWitnesses!)).toEqual([current.proof.secret]);
+      for (const proof of wire) expect(proof.witness).toBe(plan.inputWitnesses![proof.secret]);
+      expect((swaps[0]!.outputs as { B_: string }[]).map((o) => o.B_)).toEqual(
+        plan.outputData.keep.map((o) => o.blindedMessage.B_),
+      );
+      expect(JSON.stringify(swaps)).not.toMatch(/spend_info|spendInfo|secretKey|dleq/);
+
+      reconnect();
+      const restart = v3SendSession(repo, request, async () => {
+        throw new Error('seed offline');
+      });
+      await restart.api.recovery.run();
+      expect((await restart.api.get(prepared.id))?.state).toBe('rolled_back');
+      expect(swaps).toHaveLength(1);
+      expect(await repo.historyRepository.getPaginatedHistoryEntries(10, 0)).toMatchObject([
+        { type: 'send', operationId: prepared.id, state: 'rolled_back' },
+      ]);
+      const available = await repo.proofRepository.getAvailableProofs(mintUrl);
+      expect(sumProofs(available).toNumber()).toBe(amount.toNumber() - 1);
+      const spent = await current.wallet.completeSwap(
+        await current.wallet.prepareSwapToReceive(available),
+      );
+      expect(sumProofs(spent.keep).toNumber()).toBe(amount.toNumber() - 2);
+    } finally {
+      if (legacy) rotate('v2');
+    }
+  }, 60_000);
+
   it('Coco v3 Receive recovers a lost CDK Swap response without a second spend', async () => {
     const repo = new MemoryRepositories();
     await repo.init();
@@ -58,19 +172,7 @@ if (profile === 'mixed' || profile === 'v3') {
         expect(retired.active).toBe(false);
         await repo.keysetRepository.addKeyset(retired);
       }
-      const swaps: Record<string, unknown>[] = [];
-      const send = provider.getRequestFn(mintUrl);
-      let offline = false;
-      const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
-        if (offline) throw new Error('offline');
-        const result = await send<T>(options);
-        if (options.endpoint.endsWith('/swap')) {
-          swaps.push(parseRequestBody(options.requestBody)!);
-          offline = true;
-          throw new Error('lost Swap response');
-        }
-        return result;
-      };
+      const { request, swaps, reconnect } = loseSwapResponse(provider.getRequestFn(mintUrl));
       const session = v3ReceiveSession(repo, mintUrl, request, async () =>
         crypto.getRandomValues(new Uint8Array(64)),
       );
@@ -91,7 +193,7 @@ if (profile === 'mixed' || profile === 'v3') {
       expect((swaps[0]!.outputs as { B_: string }[]).map((o) => o.B_)).toEqual(
         prepared.outputData.keep.map((o) => o.blindedMessage.B_),
       );
-      offline = false;
+      reconnect();
       const restart = v3ReceiveSession(repo, mintUrl, request, async () => {
         throw new Error('seed offline');
       });

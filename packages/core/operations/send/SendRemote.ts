@@ -1,6 +1,7 @@
 import type { Proof, ProofState } from '@cashu/cashu-ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import type { ProofStateInput, SerializedOutputData } from '@core/utils.ts';
+import type { KeepSwapRequest } from '../KeepSwap.ts';
 import type { SwapTransportRequest } from './SendTransitionTypes.ts';
 
 /** A mint-and-unit-scoped protocol client. It has no Wallet persistence authority. */
@@ -12,7 +13,7 @@ export interface SendRemoteSession {
     outputData: SerializedOutputData,
     options?: { requireComplete?: boolean },
   ): Promise<Proof[]>;
-  reclaim(proofs: Proof[], outputData: SerializedOutputData): Promise<Proof[]>;
+  reclaim(request: KeepSwapRequest): Promise<Proof[]>;
 }
 
 export interface SendRemote {

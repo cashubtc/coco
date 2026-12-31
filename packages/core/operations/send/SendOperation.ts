@@ -86,10 +86,12 @@ interface SendOperationBase<M extends SendMethod = SendMethod> {
    */
   executionMemo?: string;
 
-  /** Reclaim's separate output plan; never replaces the original Send request. */
+  /** Reclaim has its own request and preserves the original Send plan. */
   reclaimData?: {
     inputProofSecrets: string[];
     outputData: SerializedOutputData;
+    /** Transaction-bound v3 witnesses keyed by input secret, committed before submission. */
+    inputWitnesses?: Record<string, string>;
   };
 }
 

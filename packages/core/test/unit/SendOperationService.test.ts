@@ -836,7 +836,7 @@ describe('SendOperationService', () => {
     await proofRepo.saveProofs(mintUrl, [makeProof('reclaim-input', 10)]);
     const prepared = await service.prepare(await service.init(mintUrl, unitAmount(10)));
     const pending = await service.execute(prepared);
-    remote.reclaim.mockImplementation(async (inputs, outputData) => {
+    remote.reclaim.mockImplementation(async ({ inputProofs: inputs, outputData }) => {
       expect(repositories.transactionOpen).toBe(false);
       const stored = await sendOpRepo.getById(prepared.id);
       expect(stored?.state).toBe('rolling_back');
@@ -932,7 +932,7 @@ describe('SendOperationService', () => {
   it('replays the stored reclaim request during recovery when the token proofs are unspent', async () => {
     const id = await interruptedReclaim('reclaim-replay');
     reportStates('UNSPENT');
-    remote.reclaim.mockImplementation(async (_inputs, outputData) => reclaimOutputs(outputData));
+    remote.reclaim.mockImplementation(async ({ outputData }) => reclaimOutputs(outputData));
     const rolledBack: string[] = [];
     eventBus.on('send:rolled-back', ({ operationId }) => {
       rolledBack.push(operationId);
@@ -940,7 +940,7 @@ describe('SendOperationService', () => {
     await buildService().recoverPendingOperations();
     expect((await sendOpRepo.getById(id))?.state).toBe('rolled_back');
     expect(remote.reclaim).toHaveBeenCalledTimes(2);
-    expect(remote.reclaim.mock.calls[1]![1]).toEqual(remote.reclaim.mock.calls[0]![1]);
+    expect(remote.reclaim.mock.calls[1]![0]).toEqual(remote.reclaim.mock.calls[0]![0]);
     expect((await proofRepo.getAvailableProofs(mintUrl)).length).toBeGreaterThan(0);
     expect(rolledBack).toEqual([id]);
   });
@@ -1001,7 +1001,7 @@ describe('SendOperationService', () => {
   it('restarts a reclaim that has no stored request when the token proofs are unspent', async () => {
     const id = await rollingBackWithoutRequest('reclaim-no-request-unspent');
     reportStates('UNSPENT');
-    remote.reclaim.mockImplementation(async (_inputs, outputData) => reclaimOutputs(outputData));
+    remote.reclaim.mockImplementation(async ({ outputData }) => reclaimOutputs(outputData));
     await buildService().recoverPendingOperations();
     expect((await sendOpRepo.getById(id))?.state).toBe('rolled_back');
     expect(remote.reclaim).toHaveBeenCalledTimes(1);
@@ -1061,7 +1061,7 @@ describe('SendOperationService', () => {
       failNextTransaction = false;
       return Promise.reject(new Error('storage unavailable'));
     };
-    remote.reclaim.mockImplementationOnce(async (_inputs, outputData) => {
+    remote.reclaim.mockImplementationOnce(async ({ outputData }) => {
       failNextTransaction = true;
       return reclaimOutputs(outputData);
     });
@@ -1089,14 +1089,14 @@ describe('SendOperationService', () => {
     const prepared = await service.prepare(await service.init(mintUrl, unitAmount(10)));
     await service.execute(prepared);
     remote.reclaim.mockRejectedValueOnce(new Error('connection lost'));
-    remote.reclaim.mockImplementation(async (_inputs, outputData) => reclaimOutputs(outputData));
+    remote.reclaim.mockImplementation(async ({ outputData }) => reclaimOutputs(outputData));
     reportStates('UNSPENT');
 
     await service.rollback(prepared.id);
 
     expect((await sendOpRepo.getById(prepared.id))?.state).toBe('rolled_back');
     expect(remote.reclaim).toHaveBeenCalledTimes(2);
-    expect(remote.reclaim.mock.calls[1]![1]).toEqual(remote.reclaim.mock.calls[0]![1]);
+    expect(remote.reclaim.mock.calls[1]![0]).toEqual(remote.reclaim.mock.calls[0]![0]);
   });
 
   it('does not send a reclaim request again after the mint definitively rejected it', async () => {
@@ -1176,7 +1176,7 @@ describe('SendOperationService', () => {
 
     const stored = await sendOpRepo.getById(id);
     expect(stored?.state).toBe('rolling_back');
-    expect(stored?.reclaimData?.outputData).toEqual(remote.reclaim.mock.calls[0]![1]);
+    expect(stored?.reclaimData?.outputData).toEqual(remote.reclaim.mock.calls[0]![0].outputData);
     expect(remote.reclaim).toHaveBeenCalledTimes(1);
     expect(logger.error).toHaveBeenCalledWith(
       'Error recovering rolling_back operation',

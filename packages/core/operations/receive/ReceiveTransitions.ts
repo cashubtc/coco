@@ -1,4 +1,4 @@
-import { Amount, isBlsKeyset, sumProofs } from '@cashu/cashu-ts';
+import { Amount, sumProofs } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import {
   OutputKeysetInactiveError,
@@ -29,9 +29,9 @@ import type {
 import {
   assertSameReceiveRequest,
   authorizedInputs,
-  withoutV3Witness,
   type ReceiveAuthorization,
 } from './ReceiveSwap.ts';
+import { orderKeepOutputs, withoutV3Witness } from '../KeepSwap.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 
@@ -65,13 +65,7 @@ export const prepareReceive = defineTransition(
       sendAmount: Amount.zero(),
     });
     if (!allocation.counter) throw new ProofValidationError('Receive outputs were not allocated');
-    // cashu-ts signs and sends in stable ascending denomination order. Persist that order
-    // for transaction-bound witnesses, keeping each output with its unblinding material.
-    if (operation.inputProofs.some(({ id }) => isBlsKeyset(id))) {
-      allocation.outputData.keep.sort((left, right) =>
-        Amount.from(left.blindedMessage.amount).compareTo(right.blindedMessage.amount),
-      );
-    }
+    orderKeepOutputs(operation.inputProofs, allocation.outputData);
     const prepared: PreparedReceiveOperation = {
       ...operation,
       state: 'prepared',

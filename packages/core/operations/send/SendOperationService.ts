@@ -25,6 +25,7 @@ import {
   cleanupOrphanedSendReservations,
   recoverLegacyExactSend,
   abandonSendReclaim,
+  authorizeSendReclaim,
   beginSendReclaim,
   completePendingSend,
   completeSendReclaim,
@@ -33,7 +34,7 @@ import {
 
 import type {
   ApplySendResult,
-  BeginSendReclaimResult,
+  AuthorizedSendReclaim,
   CancelPreparedSendResult,
   ExecuteExactSendResult,
   CompletePendingSendInput,
@@ -77,6 +78,7 @@ import {
   OperationInProgressError,
   SendOperationConflictError,
 } from '../../models/Error';
+import { signKeepSwap, withKeepSwapWitnesses } from '../KeepSwap.ts';
 import { MintScopedLock } from '../MintScopedLock';
 import { OperationIdLock } from '../OperationIdLock';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
@@ -689,12 +691,7 @@ export class SendOperationService {
         const remote = this.remote.open(metadata, operation.unit);
         const begun = await this.beginReclaim(operation, metadata);
         try {
-          reclaimed = await this.submitSendReclaim(
-            begun.operation,
-            begun.inputProofs,
-            remote,
-            reason,
-          );
+          reclaimed = await this.submitSendReclaim(begun, remote, reason);
         } catch (error) {
           failure = { error };
           // The request may have reached the mint. Make one attempt to settle from mint evidence.
@@ -749,13 +746,13 @@ export class SendOperationService {
   }
 
   /**
-   * Commit the reclaim request for a `pending` Send. For a `rolling_back` Send, abandon its
-   * reclaim and begin a new one in the same transaction.
+   * Commit the reclaim allocation, then authorize it. Only a historical `rolling_back` Send
+   * without a stored request can restart, with abandonment and allocation in one transaction.
    */
   private async beginReclaim(
     operation: PendingSendOperation | RollingBackSendOperation,
     metadata: MintMetadata,
-  ): Promise<BeginSendReclaimResult> {
+  ): Promise<AuthorizedSendReclaim> {
     const updatedAt = Date.now();
     const activeKeys = selectActiveOutputKeyset(
       operation.mintUrl,
@@ -787,18 +784,46 @@ export class SendOperationService {
         operationId: operation.id,
       });
     }
-    return begun;
+    return this.authorizeReclaim(begun.operation, begun.inputProofs);
+  }
+
+  /** Sign outside the transaction. Once committed, even recovery must reuse the same witnesses. */
+  private async authorizeReclaim(
+    operation: RollingBackSendOperation,
+    inputProofs: Proof[],
+  ): Promise<AuthorizedSendReclaim> {
+    const plan = operation.reclaimData;
+    if (!plan) return { operation, inputProofs };
+    if (plan.inputWitnesses !== undefined) {
+      return { operation, inputProofs: withKeepSwapWitnesses(inputProofs, plan.inputWitnesses) };
+    }
+    const witnesses = await signKeepSwap({
+      mintUrl: operation.mintUrl,
+      unit: operation.unit,
+      inputProofs,
+      outputData: plan.outputData,
+    });
+    if (!witnesses) return { operation, inputProofs };
+    const updatedAt = Date.now();
+    return this.transactionRunner.run((tx) =>
+      tx.perform(authorizeSendReclaim, { expected: operation, inputProofs, witnesses, updatedAt }),
+    );
   }
 
   /** Submit the committed reclaim request, if the reclaim has one, and apply the result. */
   private async submitSendReclaim(
-    operation: RollingBackSendOperation,
-    inputProofs: Proof[],
+    { operation, inputProofs }: AuthorizedSendReclaim,
     remote: SendRemoteSession,
     reason: string,
   ): Promise<CompleteSendReclaimResult> {
-    const proofs = operation.reclaimData
-      ? await remote.reclaim(inputProofs, operation.reclaimData.outputData)
+    const plan = operation.reclaimData;
+    const proofs = plan
+      ? await remote.reclaim({
+          mintUrl: operation.mintUrl,
+          unit: operation.unit,
+          inputProofs,
+          outputData: plan.outputData,
+        })
       : [];
     return this.applySendReclaim(operation, proofs, reason);
   }
@@ -815,6 +840,7 @@ export class SendOperationService {
     return this.transactionRunner.run((tx) =>
       tx.perform(completeSendReclaim, {
         operationId: operation.id,
+        expectedRevision: operation.revision ?? 0,
         updatedAt,
         reason,
         proofs: reclaimedProofs,
@@ -875,7 +901,7 @@ export class SendOperationService {
       const begun = await this.beginReclaim(operation, metadata);
       return {
         status: 'rolled_back',
-        result: await this.submitSendReclaim(begun.operation, begun.inputProofs, remote, reason),
+        result: await this.submitSendReclaim(begun, remote, reason),
       };
     }
 
@@ -883,9 +909,11 @@ export class SendOperationService {
       if (!options.replayStoredRequest) {
         return { status: 'unresolved', reason: 'request_not_replayed' };
       }
+      // An interruption before the authorization commit leaves the original allocation intact.
+      const authorized = await this.authorizeReclaim(operation, inputProofs);
       return {
         status: 'rolled_back',
-        result: await this.submitSendReclaim(operation, inputProofs, remote, reason),
+        result: await this.submitSendReclaim(authorized, remote, reason),
       };
     }
     if (!allSpent) {

@@ -4,6 +4,7 @@ import {
   type OutputDataCreator,
   type OutputDataLike,
 } from '@cashu/cashu-ts';
+import { restoreKeepOutputs, submitKeepSwap } from '@core/infra/KeepSwapRemote.ts';
 import { createStrictWallet } from '@core/infra/StrictWallet.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import { ProofValidationError } from '@core/models/Error.ts';
@@ -56,20 +57,20 @@ export class CashuSendRemote implements SendRemote {
         );
       },
       checkProofStates: (proofs) => checkProofStates(wallet, proofs, 'Send'),
-      restoreOutputs: (outputs, options) =>
-        restoreOutputProofs(wallet, metadata.keysets, unit, outputs, options),
-      reclaim: (proofs, outputs) => {
-        const data = deserializeOutputData(outputs).keep;
-        const keysetId = getOutputKeysetId(data);
-        return wallet.receive(
-          { mint: mintUrl, proofs, unit },
-          { keysetId },
-          {
-            type: 'custom',
-            data,
-          },
-        );
+      restoreOutputs: async (outputs, options) => {
+        if (!options?.requireComplete)
+          return restoreOutputProofs(wallet, metadata.keysets, unit, outputs);
+        // Only reclaim uses strict Restore. A partial or spent result cannot prove non-issuance.
+        const restored = await restoreKeepOutputs(wallet.mint, metadata, unit, outputs);
+        if (!restored.length) return [];
+        if (restored.length !== outputs.keep.length)
+          throw new ProofValidationError('Restore returned an incomplete output set');
+        const states = await checkProofStates(wallet, restored, 'Send');
+        if (states.some((state) => state.state !== 'UNSPENT'))
+          throw new ProofValidationError('Restored outputs are not all confirmed unspent');
+        return restored;
       },
+      reclaim: (request) => submitKeepSwap(wallet, mintUrl, unit, request),
     };
   }
 }

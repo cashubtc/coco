@@ -203,7 +203,7 @@ describe('CashuSendRemote', () => {
 
     const error = await remote
       .open(metadata, unit)
-      .reclaim([inputProof('input', 8)], outputData)
+      .reclaim({ mintUrl, unit, inputProofs: [inputProof('input', 8)], outputData })
       .catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(MintOperationError);
@@ -263,7 +263,15 @@ describe('CashuSendRemote', () => {
               inputProofs: [inputProof()],
               outputData,
             })
-          : { keep: await session.reclaim([inputProof()], outputData), send: [] };
+          : {
+              keep: await session.reclaim({
+                mintUrl,
+                unit,
+                inputProofs: [inputProof()],
+                outputData,
+              }),
+              send: [],
+            };
       expect(calls).toHaveLength(1);
       expect(sumProofs([...result.keep, ...result.send]).toString()).toBe('16');
       for (const proof of [...result.keep, ...result.send]) {
@@ -313,7 +321,7 @@ describe('CashuSendRemote', () => {
                   inputProofs: [inputProof()],
                   outputData,
                 })
-              : session.reclaim([inputProof()], outputData))(),
+              : session.reclaim({ mintUrl, unit, inputProofs: [inputProof()], outputData }))(),
         ).rejects.toBeInstanceOf(ProofValidationError);
         expect(calls).toHaveLength(0);
       }
@@ -380,7 +388,12 @@ describe('CashuSendRemote', () => {
     const keep = OutputData.createDeterministicData(Amount.from(16), seed, 0, keys);
     const outputData = serializeOutputData({ keep, send: [] });
     const session = remote.open(metadata, unit);
-    const reclaimed = await session.reclaim([inputProof()], outputData);
+    const reclaimed = await session.reclaim({
+      mintUrl,
+      unit,
+      inputProofs: [inputProof()],
+      outputData,
+    });
     const restored = await session.restoreOutputs(outputData);
     expect(restored).toEqual(reclaimed);
     expect(sumProofs(restored).toString()).toBe('16');
@@ -431,7 +444,7 @@ describe('CashuSendRemote strict Restore', () => {
         outputs: complete.outputs.slice(0, 1),
         signatures: complete.signatures.slice(0, 1),
       }),
-      'incomplete or duplicate',
+      'incomplete output set',
     ],
     [
       'the same output twice',
@@ -439,7 +452,7 @@ describe('CashuSendRemote strict Restore', () => {
         outputs: [complete.outputs[0]!, complete.outputs[0]!],
         signatures: [complete.signatures[0]!, complete.signatures[0]!],
       }),
-      'incomplete or duplicate',
+      'duplicate output',
     ],
     [
       'signatures for other amounts',

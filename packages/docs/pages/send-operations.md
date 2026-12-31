@@ -282,10 +282,13 @@ unsubmitted, operation-owned inputs to ready, releases their reservations, and r
 
 ### Rolling Back State Recovery
 
-A reclaim has its own stored request, separate from the original send: the token proofs it spends
-and a new set of outputs, both saved before the mint is contacted. Recovery settles the reclaim
-from that exact request and never replaces a request that may have reached the mint. Reclaimed
-proofs are saved as ordinary ready proofs, and the Send stays a single history entry.
+A reclaim stores the token proofs it spends and a new set of outputs separately from the original
+Send request. Recovery reuses that allocation. The wallet saves reclaimed proofs as ready and
+keeps a single Send history entry.
+
+For Cashu v3 inputs, the wallet also signs the reclaim and saves the witnesses before submitting
+the swap. If signing is interrupted, recovery can finish it using the same outputs. Once saved,
+the witnesses are reused on every replay. Public v3 keyset admission remains disabled.
 
 For an interrupted reclaim, recovery first looks for the reclaim outputs in the wallet, then
 checks the token proofs with the mint:

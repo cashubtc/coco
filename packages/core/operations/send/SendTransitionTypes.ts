@@ -178,8 +178,21 @@ export interface BeginSendReclaimResult {
   skippedForFees: boolean;
 }
 
+export interface AuthorizeSendReclaimInput {
+  expected: RollingBackSendOperation;
+  inputProofs: Proof[];
+  witnesses: Record<string, string>;
+  updatedAt: number;
+}
+
+export interface AuthorizedSendReclaim {
+  operation: RollingBackSendOperation;
+  inputProofs: Proof[];
+}
+
 export interface CompleteSendReclaimInput {
   operationId: string;
+  expectedRevision: number;
   updatedAt: number;
   reason: string;
   proofs: CoreProof[];

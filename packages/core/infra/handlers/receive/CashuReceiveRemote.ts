@@ -1,23 +1,12 @@
-import {
-  Amount,
-  Mint,
-  isBlsKeyset,
-  type Keys,
-  type OutputDataLike,
-  type Proof,
-  type SerializedBlindedSignature,
-} from '@cashu/cashu-ts';
+import { Mint } from '@cashu/cashu-ts';
+import { restoreKeepOutputs, submitKeepSwap } from '@core/infra/KeepSwapRemote.ts';
 import { createStrictWallet } from '@core/infra/StrictWallet.ts';
-import { normalizeUnit } from '@core/amounts.ts';
-import { createKeyChain, normalizeKeysetUnit } from '@core/proofs/KeysetSelection.ts';
+import { createKeyChain } from '@core/proofs/KeysetSelection.ts';
 import type { MintMetadata } from '@core/mints/MintMetadata.ts';
-import { ProofValidationError } from '@core/models/Error.ts';
 import type {
   ReceiveRemote,
   ReceiveRemoteSession,
 } from '@core/operations/receive/ReceiveRemote.ts';
-import { receiveSwapPreview } from '@core/operations/receive/ReceiveSwap.ts';
-import { deserializeOutputData } from '@core/utils.ts';
 import type { MintAdapter } from '../../MintAdapter.ts';
 import type { MintRequestProvider } from '../../MintRequestProvider.ts';
 import { checkProofStates } from '../../ProofState.ts';
@@ -40,60 +29,10 @@ export class CashuReceiveRemote implements ReceiveRemote {
       metadata.mint.mintInfo,
       createKeyChain(mintUrl, unit, metadata.keysets).cache,
     );
-    const unblind = (output: OutputDataLike, signature: SerializedBlindedSignature) => {
-      if (
-        signature.id !== output.blindedMessage.id ||
-        !Amount.from(signature.amount).equals(output.blindedMessage.amount)
-      ) {
-        throw new ProofValidationError('Receive signature does not match allocated output');
-      }
-      const keyset = metadata.keysets.find((keyset) => keyset.id === signature.id);
-      if (!keyset || normalizeKeysetUnit(keyset.unit) !== normalizeUnit(unit)) {
-        throw new ProofValidationError('Receive output keyset is missing or has a different unit');
-      }
-      return output.toProof(signature, { id: keyset.id, keys: keyset.keypairs as Keys });
-    };
     return {
-      receive: async (request) => {
-        if (request.mintUrl !== mintUrl || normalizeUnit(request.unit) !== normalizeUnit(unit)) {
-          throw new ProofValidationError('Receive request has a different mint or unit');
-        }
-        const preview = receiveSwapPreview(request);
-        preview.inputs = request.inputProofs.map(toSwapWireInput);
-        const result = await wallet.completeSwap(preview);
-        return result.keep;
-      },
+      receive: (request) => submitKeepSwap(wallet, mintUrl, unit, request),
       checkProofStates: (proofs) => checkProofStates(wallet, proofs, 'Receive'),
-      restoreOutputs: async (serialized) => {
-        const outputs = deserializeOutputData(serialized).keep;
-        const result = await mint.restore({
-          outputs: outputs.map((output) => output.blindedMessage),
-        });
-        if (result.outputs.length !== result.signatures.length)
-          throw new ProofValidationError('Mismatched Restore arrays');
-        const planned = new Map(outputs.map((output) => [output.blindedMessage.B_, output]));
-        const seen = new Set<string>();
-        return result.outputs.map((message, index) => {
-          const output = planned.get(message.B_);
-          if (
-            !output ||
-            seen.has(message.B_) ||
-            message.id !== output.blindedMessage.id ||
-            !Amount.from(message.amount).equals(output.blindedMessage.amount)
-          ) {
-            throw new ProofValidationError('Restore returned an unexpected or duplicate output');
-          }
-          seen.add(message.B_);
-          return unblind(output, result.signatures[index]!);
-        });
-      },
+      restoreOutputs: (serialized) => restoreKeepOutputs(mint, metadata, unit, serialized),
     };
   }
-}
-
-// completeSwap can sign missing witnesses. Pass only committed wire fields on every submission.
-function toSwapWireInput({ id, amount, secret, C, witness }: Proof): Proof {
-  if (isBlsKeyset(id) && !witness)
-    throw new ProofValidationError('Missing persisted Receive witness');
-  return { id, amount, secret, C, witness };
 }

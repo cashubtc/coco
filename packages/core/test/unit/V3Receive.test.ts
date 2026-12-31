@@ -31,7 +31,7 @@ import {
   receiveToken,
   seedReceiveMint,
 } from '../fixtures/ReceiveEnvironment.ts';
-import { v3ReceiveSession } from '../fixtures/V3Receive.ts';
+import { v3ReceiveSession } from '../fixtures/V3Swap.ts';
 
 const { bearer, receiver, receiverTree, disclosed, script } = v3Proofs();
 const v3 = {
