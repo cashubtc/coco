@@ -10,6 +10,8 @@ import type {
 } from './BatchMintOperation.ts';
 import type { MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 
+/** Every `now` transition input in this module is a local Unix timestamp in milliseconds. */
+
 export interface AdmitBatchMintInput {
   checks?: ReadonlyMap<string, MintQuoteCheck>;
   operationId: string;

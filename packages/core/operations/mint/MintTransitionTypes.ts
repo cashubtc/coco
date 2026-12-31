@@ -12,6 +12,8 @@ import type {
 } from '@core/operations/mint/MintOperation.ts';
 import type { MintQuoteCheck } from './MintQuoteAdmission.ts';
 
+/** Every `now` transition input in this module is a local Unix timestamp in milliseconds. */
+
 export interface PrepareMintInput {
   check?: MintQuoteCheck;
   operationId: string;
