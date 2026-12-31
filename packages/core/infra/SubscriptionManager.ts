@@ -4,7 +4,11 @@ import type { MintMethodQuoteSnapshot } from '../operations/mint/MintMethodHandl
 import { generateSubId, normalizeMintUrl } from '../utils.ts';
 import type { MintAdapter } from './MintAdapter.ts';
 import { MintPoller } from './MintPoller.ts';
-import { MintQuoteBatchPoller, type MintQuoteBatchCapabilities } from './MintQuoteBatchPoller.ts';
+import {
+  MintQuoteBatchPoller,
+  type MintQuoteBatchCapabilities,
+  type BeginMintQuotePoll,
+} from './MintQuoteBatchPoller.ts';
 import { normalizeMintQuoteNotification } from './MintQuoteNotification.ts';
 import { MintWsClient, type WebSocketFactory } from './MintWsClient.ts';
 import {
@@ -46,6 +50,7 @@ export interface SubscriptionManagerDeps {
   mintAdapter: MintAdapter;
   wsFactory?: WebSocketFactory;
   mintQuoteBatchCapabilities?: MintQuoteBatchCapabilities;
+  beginMintQuotePoll?: BeginMintQuotePoll;
   logger?: Logger;
   options?: SubscriptionManagerOptions;
 }
@@ -259,6 +264,7 @@ export class SubscriptionManager {
       deps.mintAdapter,
       deps.mintQuoteBatchCapabilities,
       deps.logger,
+      deps.beginMintQuotePoll,
     );
     this.logger = deps.logger;
     this.options = {

@@ -5,6 +5,7 @@ import {
   MintQuoteKeyError,
   MintQuoteValidationError,
 } from '@core/models/Error.ts';
+import { mintQuoteToMethodSnapshot } from '@core/models/MintQuote.ts';
 import { assessMintQuoteClaimability } from '@core/models/MintQuoteClaimability.ts';
 import {
   mintQuoteObservationFromBolt12Response,
@@ -74,13 +75,19 @@ export async function executeReusableMint(
   }
 
   const { keep } = deserializeOutputData(operation.outputData);
-  const checked = await checkQuote(ctx);
+  const observed = ctx.observedQuote;
+  const checked: CheckedQuote =
+    observed?.method === 'bolt12'
+      ? { method: 'bolt12', snapshot: mintQuoteToMethodSnapshot<'bolt12'>(observed) }
+      : observed?.method === 'onchain'
+        ? { method: 'onchain', snapshot: mintQuoteToMethodSnapshot<'onchain'>(observed) }
+        : await checkQuote(ctx);
   const validationError = getReusableMintQuoteValidationError(checked.snapshot, operation);
   if (validationError) throw validationError;
   const assessment = assessMintQuoteClaimability(quoteObservation(operation.mintUrl, checked), {
     requestedAmount: operation.amount,
   });
-  if (assessment.status === 'invalid') {
+  if (assessment.status !== 'claimable') {
     const method = operation.method === 'bolt12' ? 'BOLT12' : 'Onchain';
     throw new MintQuoteValidationError(
       `${method} mint quote ${operation.quoteId} is not claimable: ${assessment.status}`,

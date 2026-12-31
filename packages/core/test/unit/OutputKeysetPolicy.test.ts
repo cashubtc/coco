@@ -17,10 +17,7 @@ import { meltQuoteFromBolt11Response } from '../../models/MeltQuote.ts';
 import { admitBatchMint } from '../../operations/batchMint/BatchMintTransitions.ts';
 import { unblindMeltChange } from '../../operations/melt/MeltChange.ts';
 import { beginMeltExecution, prepareMelt } from '../../operations/melt/MeltTransitions.ts';
-import {
-  prepareMint,
-  reserveMintQuoteForExecution,
-} from '../../operations/mint/MintTransitions.ts';
+import { prepareMint, authorizeMintExecution } from '../../operations/mint/MintTransitions.ts';
 import {
   beginMintSwapSource,
   prepareMintSwap,
@@ -159,16 +156,15 @@ describe.each(['memory', 'sqlite'] as const)('Output keyset policy (%s)', (adapt
     expect(getOutputKeysetIds(open.outputData)).toEqual([h.mint.keysetId()]);
     expect(getOutputKeysetIds(locked.outputData)).toEqual([id]);
     const authorization = { operationId: locked.id, now: Date.now() };
-    const reserve = () =>
-      runner.run((tx) => tx.perform(reserveMintQuoteForExecution, authorization));
+    const authorize = () => runner.run((tx) => tx.perform(authorizeMintExecution, authorization));
     await changeFee(0);
-    await expect(reserve()).rejects.toBeInstanceOf(ProofValidationError);
+    await expect(authorize()).rejects.toBeInstanceOf(ProofValidationError);
     await changeFee(feePpk);
     await paid('locked', false);
-    await expect(reserve()).rejects.toBeInstanceOf(ProofValidationError);
+    await expect(authorize()).rejects.toBeInstanceOf(ProofValidationError);
     expect((await h.repo.mintOperationRepository.getById(locked.id))?.state).toBe('pending');
     await paid('locked', true);
-    expect((await reserve()).operation.state).toBe('executing');
+    expect((await authorize()).operation.state).toBe('executing');
   });
 
   it('checks every Batch Mint lock before selection and again when admitting the ordered members', async () => {
@@ -204,9 +200,10 @@ describe.each(['memory', 'sqlite'] as const)('Output keyset policy (%s)', (adapt
       members: [{ quoteId: 'a' }, { quoteId: 'b' }],
     });
     expect(getOutputKeysetIds(operation.outputData)).toEqual([id]);
-    // The test query exercises v3 admission. The production Wallet still blocks submission.
-    expect(operation.state).toBe('executing');
+    // The production Wallet blocks the first dispatch. There is no remote result to recover.
+    expect(operation.state).toBe('failed');
     expect(h.mint.batchRequests).toHaveLength(1);
+    expect(await batch.listInFlight()).toEqual([]);
   });
 
   it('rolls back Mint and Batch Mint if the output creator switches keysets mid-plan', async () => {

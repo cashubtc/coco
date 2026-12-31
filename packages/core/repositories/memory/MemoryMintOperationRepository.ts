@@ -1,4 +1,4 @@
-import type { MintOperationRepository } from '..';
+import type { ArchivedMintOutputs, MintOperationRepository } from '..';
 import type { MintOperation, MintOperationState } from '../../operations/mint/MintOperation';
 import { cloneMemoryValue, COPY_MEMORY_REPOSITORY_STATE } from './MemoryRepositoryTransaction.ts';
 
@@ -7,6 +7,15 @@ export class MemoryMintOperationRepository implements MintOperationRepository {
 
   [COPY_MEMORY_REPOSITORY_STATE](source: MemoryMintOperationRepository): void {
     this.operations = cloneMemoryValue(source.operations);
+  }
+
+  // In-memory wallets are always created at the current schema.
+  async listArchivedOutputs(): Promise<ArchivedMintOutputs[]> {
+    return [];
+  }
+
+  async deleteArchivedOutputs(_id: string): Promise<boolean> {
+    return false;
   }
 
   async create(operation: MintOperation): Promise<void> {

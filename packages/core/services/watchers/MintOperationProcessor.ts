@@ -1,6 +1,7 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type { MintMethod, MintOperationService } from '@core/operations/mint';
+import type { AvailableMintClaim, MintMethod, MintOperationService } from '@core/operations/mint';
+import { canReplaceMint } from '../../operations/mint/MintOperation.ts';
 import type { MintQuoteRef } from '../../models/QuoteIdentity.ts';
 import { mintQuoteLockKey } from '../../operations/MintScopedLock.ts';
 import type { BatchMintQuoteClaims } from '../../operations/batchMint/BatchMintQuoteClaims.ts';
@@ -32,11 +33,11 @@ export class MintOperationProcessor {
   private running = false;
   private started = false;
   private stopping?: Promise<void>;
-  private offQuoteUpdated?: () => void;
-  private offPending?: () => void;
-  private offMintSwapUpdated?: () => void;
+  private readonly subscriptions: Array<() => void> = [];
   private claimingQuotes = new Set<string>();
-  private quoteClaimsNeedingFollowUp = new Set<string>();
+  /** A direct reassessment takes precedence over a later collection window. */
+  private quoteClaimsNeedingFollowUp = new Map<string, boolean>();
+  private readonly failures = new Map<string, { replaceable: boolean; attempted?: string }>();
   private claimTasks = new Set<Promise<void>>();
   /** Quote claims collected during the current processing turn, claimed together when it ends. */
   private collectedClaims = new Map<string, MintQuoteRef>();
@@ -83,33 +84,47 @@ export class MintOperationProcessor {
     this.running = true;
     this.logger?.info('MintOperationProcessor started');
 
-    // Subscribe to canonical quote updates and resolve all affected local operations.
-    this.offQuoteUpdated = this.bus.on('mint-quote:updated', ({ mintUrl, method, quoteId }) => {
-      this.scheduleQuoteClaim(mintUrl, method, quoteId);
-    });
-
-    // Subscribe to pending operations so newly created operations reassess their canonical quote.
-    this.offPending = this.bus.on('mint-op:pending', ({ operation }) => {
-      if (operation.state !== 'pending') {
-        return;
-      }
-
-      // A pending Mint Operation keeps its own request and can be claimed immediately.
-      this.scheduleQuoteClaim(operation.mintUrl, operation.method, operation.quoteId, false);
-    });
-
-    // A stopped parent emits no quote event, so reschedule the claims it was coordinating.
-    this.offMintSwapUpdated = this.bus.on('mint-swap:updated', ({ state }) => {
-      if (!isMintSwapQuiescentState(state)) return;
-      const awaiting = Array.from(this.quotesAwaitingParentStop.values());
-      this.quotesAwaitingParentStop.clear();
-      for (const { mintUrl, method, quoteId } of awaiting)
-        this.scheduleQuoteClaim(mintUrl, method, quoteId);
-    });
-
-    if (this.autoClaimMintQuotes) {
-      this.schedulePendingQuoteClaims();
-    }
+    if (!this.autoClaimMintQuotes) return;
+    const schedule = (ref: MintQuoteRef, collect?: boolean) =>
+      this.scheduleQuoteClaim(ref.mintUrl, ref.method, ref.quoteId, collect);
+    const settled = (quote: MintQuoteRef) => {
+      this.failures.delete(mintQuoteLockKey(quote));
+      schedule(quote, false);
+    };
+    this.subscriptions.push(
+      this.bus.on('mint-quote:updated', (ref) => schedule(ref)),
+      this.bus.on('mint-op:pending', ({ operation }) => {
+        if (operation.state === 'pending') schedule(operation, false);
+      }),
+      this.bus.on('mint-op:finalized', ({ operation }) => settled(operation)),
+      this.bus.on('mint-op:failed', ({ operation }) => {
+        const key = mintQuoteLockKey(operation);
+        this.failures.set(key, {
+          replaceable: canReplaceMint(operation),
+          attempted: this.failures.get(key)?.attempted,
+        });
+        schedule(operation, false);
+      }),
+      this.bus.on('batch-mint-op:finalized', ({ operation }) => {
+        for (const { quoteId } of operation.members) {
+          const ref = { mintUrl: operation.mintUrl, method: operation.method, quoteId };
+          this.failures.delete(mintQuoteLockKey(ref));
+          schedule(ref, operation.method !== 'bolt11' && !!this.batchMintQuoteClaims);
+        }
+      }),
+      this.bus.on('batch-mint-op:failed', ({ operation }) => {
+        for (const { quoteId } of operation.members)
+          schedule({ mintUrl: operation.mintUrl, method: operation.method, quoteId }, false);
+      }),
+      // A stopped parent emits no quote event, so revisit claims it was coordinating.
+      this.bus.on('mint-swap:updated', ({ state }) => {
+        if (!isMintSwapQuiescentState(state)) return;
+        const awaiting = Array.from(this.quotesAwaitingParentStop.values());
+        this.quotesAwaitingParentStop.clear();
+        for (const quote of awaiting) schedule(quote);
+      }),
+    );
+    this.schedulePendingQuoteClaims();
   }
 
   discardCollectedClaims(mintUrl: string): void {
@@ -127,36 +142,8 @@ export class MintOperationProcessor {
   }
 
   private async finishStop(): Promise<void> {
-    // Unsubscribe from events
-    if (this.offQuoteUpdated) {
-      try {
-        this.offQuoteUpdated();
-      } catch {
-        // ignore
-      } finally {
-        this.offQuoteUpdated = undefined;
-      }
-    }
-
-    if (this.offPending) {
-      try {
-        this.offPending();
-      } catch {
-        // ignore
-      } finally {
-        this.offPending = undefined;
-      }
-    }
-
-    if (this.offMintSwapUpdated) {
-      try {
-        this.offMintSwapUpdated();
-      } catch {
-        // ignore
-      } finally {
-        this.offMintSwapUpdated = undefined;
-      }
-    }
+    for (const unsubscribe of this.subscriptions.splice(0)) unsubscribe();
+    this.failures.clear();
     this.quotesAwaitingParentStop.clear();
 
     // Discard claims collected for a turn that will not run.
@@ -197,7 +184,10 @@ export class MintOperationProcessor {
 
     const key = mintQuoteLockKey({ mintUrl, method, quoteId });
     if (this.claimingQuotes.has(key)) {
-      this.quoteClaimsNeedingFollowUp.add(key);
+      this.quoteClaimsNeedingFollowUp.set(
+        key,
+        collect && this.quoteClaimsNeedingFollowUp.get(key) !== false,
+      );
       this.logger?.debug('Mint quote claim already in progress', {
         mintUrl,
         method,
@@ -213,19 +203,7 @@ export class MintOperationProcessor {
 
     // An immediate claim supersedes one collected for the current turn.
     this.collectedClaims.delete(key);
-    this.claimingQuotes.add(key);
-    this.trackClaimTask(async () => {
-      try {
-        if (!(await this.isReadyToClaim(key, { mintUrl, method, quoteId }))) return;
-        await this.mintOperations.claimMintQuote(mintUrl, method, quoteId, {
-          autoClaimRemaining: true,
-        });
-      } catch (error) {
-        this.logClaimFailure({ mintUrl, method, quoteId }, error);
-      } finally {
-        this.finishQuoteClaim(key, { mintUrl, method, quoteId });
-      }
-    });
+    this.processClaims([[key, { mintUrl, method, quoteId }]], false);
   }
 
   /** Collect a claim into the current processing turn, opening one if none is open. */
@@ -235,63 +213,63 @@ export class MintOperationProcessor {
     if (this.collectionTimer) return;
     this.collectionTimer = setTimeout(() => {
       this.collectionTimer = undefined;
-      this.claimCollectedQuotes();
+      const claims = Array.from(this.collectedClaims);
+      this.collectedClaims.clear();
+      this.processClaims(claims, true);
     }, this.processIntervalMs);
   }
 
-  /** End the turn: claim every collected quote that is ready, grouped into Batch Mint Operations. */
-  private claimCollectedQuotes(): void {
-    if (!this.running) return;
-    const collected = Array.from(this.collectedClaims);
-    this.collectedClaims.clear();
-    for (const [key] of collected) this.claimingQuotes.add(key);
+  /** One decision per identity. Pending owners keep their own outputs and never enter a batch. */
+  private processClaims(claims: Array<[string, MintQuoteRef]>, batch: boolean): void {
+    if (!this.running || !claims.length) return;
+    for (const [key] of claims) this.claimingQuotes.add(key);
     this.trackClaimTask(async () => {
       try {
-        const ready: MintQuoteRef[] = [];
-        for (const [key, quote] of collected) {
+        const available: AvailableMintClaim[] = [];
+        for (const [key, ref] of claims) {
+          if (!this.running) return;
           try {
-            if (await this.isReadyToClaim(key, quote)) ready.push(quote);
+            // Mark before reading the parent so a concurrent stop cannot lose the wake-up.
+            this.quotesAwaitingParentStop.set(key, ref);
+            if (!(await this.mintOperations.canResolve(ref))) continue;
+            this.quotesAwaitingParentStop.delete(key);
+            const failure = this.failures.get(key);
+            const claim = await this.mintOperations.getMintQuoteClaim(ref, !!failure);
+            if (!claim || !this.running) continue;
+            if (claim.kind === 'available' && failure) {
+              // One eligible replacement for each payment/keyset combination. Self-generated
+              // pending events and observation timestamps cannot reset the limit.
+              if (failure.attempted === claim.evidence) continue;
+              const retry = failure.replaceable || failure.attempted !== undefined;
+              failure.attempted = claim.evidence;
+              if (!retry) continue;
+            }
+            if (batch && claim.kind === 'available' && !failure) available.push(claim);
+            else await this.mintOperations.claimMintQuote(claim);
           } catch (error) {
-            this.logClaimFailure(quote, error);
+            this.logClaimFailure(ref, error);
           }
         }
-        if (!this.running || ready.length === 0 || !this.batchMintQuoteClaims) return;
-        await this.batchMintQuoteClaims.claimMintQuotes(ready);
+        if (this.running && available.length)
+          await this.batchMintQuoteClaims?.claimMintQuotes(available, (ref) =>
+            this.scheduleQuoteClaim(ref.mintUrl, ref.method, ref.quoteId, false),
+          );
       } catch (error) {
         this.logger?.warn('Failed to claim collected mint quotes', {
           error: error instanceof Error ? error.message : String(error),
         });
       } finally {
-        for (const [key, quote] of collected) this.finishQuoteClaim(key, quote);
+        for (const [key, quote] of claims) this.finishQuoteClaim(key, quote);
       }
     });
   }
 
-  /** Whether a quote has locally claimable value and no active Mint Swap coordinates it. */
-  private async isReadyToClaim(key: string, quote: MintQuoteRef): Promise<boolean> {
-    // Mark before reading the parent so a parent stop committed during the read reschedules it.
-    this.quotesAwaitingParentStop.set(key, quote);
-    if (!(await this.mintOperations.canResolve(quote))) return false;
-    this.quotesAwaitingParentStop.delete(key);
-    const assessment = await this.mintOperations.getMintQuoteClaimability(
-      quote.mintUrl,
-      quote.method,
-      quote.quoteId,
-    );
-    if (!this.running) return false;
-    if (assessment?.status !== 'claimable' && assessment?.status !== 'complete') {
-      this.logger?.debug('Mint quote has no locally claimable value', { ...quote });
-      return false;
-    }
-    return true;
-  }
-
   private finishQuoteClaim(key: string, { mintUrl, method, quoteId }: MintQuoteRef): void {
     this.claimingQuotes.delete(key);
-    const needsFollowUp = this.quoteClaimsNeedingFollowUp.delete(key);
-    if (needsFollowUp && this.running) {
-      this.scheduleQuoteClaim(mintUrl, method, quoteId);
-    }
+    const collect = this.quoteClaimsNeedingFollowUp.get(key);
+    this.quoteClaimsNeedingFollowUp.delete(key);
+    if (collect !== undefined && this.running)
+      this.scheduleQuoteClaim(mintUrl, method, quoteId, collect);
   }
 
   private logClaimFailure(quote: MintQuoteRef, error: unknown): void {

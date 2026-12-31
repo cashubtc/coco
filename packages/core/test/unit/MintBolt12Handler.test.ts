@@ -116,7 +116,6 @@ describe('MintBolt12Handler', () => {
     remoteQuote: MintQuoteBolt12Response,
     localClaimabilityFacts = {
       finalizedAmount: Amount.zero(),
-      reservedAmount: Amount.zero(),
     },
   ): RecoverExecutingContext<'bolt12'> => ({
     ...buildExecuteContext(remoteQuote),
@@ -321,18 +320,18 @@ describe('MintBolt12Handler', () => {
     expect(wallet.mintProofsBolt12).not.toHaveBeenCalled();
   });
 
-  it('does not let a stale valid fresh balance veto service-authorized execution', async () => {
-    const result = await handler.execute(
-      buildExecuteContext(
-        quote({
-          amount_paid: Amount.from(1),
-          amount_issued: Amount.zero(),
-        }),
+  it('does not submit a draw with insufficient remote balance', async () => {
+    await expect(
+      handler.execute(
+        buildExecuteContext(
+          quote({
+            amount_paid: Amount.from(1),
+            amount_issued: Amount.zero(),
+          }),
+        ),
       ),
-    );
-
-    expect(result.status).toBe('ISSUED');
-    expect(wallet.mintProofsBolt12).toHaveBeenCalledTimes(1);
+    ).rejects.toThrow('not claimable');
+    expect(wallet.mintProofsBolt12).not.toHaveBeenCalled();
   });
 
   it('rejects execution when the remote quote pubkey changes', async () => {
@@ -428,7 +427,6 @@ describe('MintBolt12Handler', () => {
     const result = await handler.recoverExecuting(
       buildRecoverContext(quote({ amount_paid: Amount.from(10) }), {
         finalizedAmount: Amount.from(10),
-        reservedAmount: Amount.zero(),
       }),
     );
 

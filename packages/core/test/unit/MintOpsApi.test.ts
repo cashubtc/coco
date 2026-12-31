@@ -81,7 +81,6 @@ describe('MintOpsApi', () => {
       prepare: mock(async () => pendingOperation),
       execute: mock(async () => finalizedOperation),
       getOperation: mock(async () => pendingOperation),
-      getOperationByQuote: mock(async () => pendingOperation),
       listOperationsByQuote: mock(async () => [pendingOperation]),
       getPendingOperations: mock(async () => [pendingOperation]),
       getInFlightOperations: mock(async () => [pendingOperation, executingOperation]),

@@ -851,6 +851,55 @@ export async function runRepositoryTransactionContract(
     }
 
     if (options.createSharedRepositories) {
+      it('isolates competing standalone and batch inserts for the same free quote', async () => {
+        const { first, second, dispose } = await options.createSharedRepositories!();
+        try {
+          const batch = createBatchMintFixtures().executing;
+          const { mintUrl, method } = batch;
+          const { quoteId, amount, request } = batch.members[0]!;
+          const single = createDummyMintOperation({ mintUrl, quoteId, amount, request });
+          await first.mintQuoteRepository.upsertMintQuote(
+            createDummyMintQuote({ mintUrl, quoteId, quote: quoteId, amount, request }),
+          );
+          // Use distinct tables and no shared counter write. The absence of a claim is
+          // what the transaction must protect, even when both writers insert new IDs.
+          const admit = (repos: Repositories, kind: 'single' | 'batch') =>
+            repos.withTransaction(async (tx) => {
+              const quote = await tx.mintQuoteRepository.getMintQuote(mintUrl, method, quoteId);
+              if (!quote) throw new Error('Missing test quote');
+              const singles = await tx.mintOperationRepository.getByQuoteId(
+                mintUrl,
+                method,
+                quoteId,
+              );
+              const batches = await tx.batchMint.operationRepository.listByQuote(quote);
+              if (singles.length || batches.length) return;
+              if (kind === 'single') await tx.mintOperationRepository.create(single);
+              else await tx.batchMint.operationRepository.create(batch);
+            });
+          const results = await Promise.allSettled([
+            admit(first, 'single'),
+            admit(second, 'batch'),
+          ]);
+          for (const result of results) {
+            if (result.status === 'rejected')
+              expect(result.reason instanceof RepositoryTransactionConflictError).toBe(true);
+          }
+          const singles = await first.mintOperationRepository.getByQuoteId(
+            mintUrl,
+            method,
+            quoteId,
+          );
+          const batches = await first.batchMint.operationRepository.listByQuote({
+            mintUrl,
+            quoteId,
+          });
+          expect([...singles, ...batches]).toHaveLength(1);
+        } finally {
+          await dispose();
+        }
+      });
+
       it('serializes or reports typed conflicts for concurrent Wallet writers', async () => {
         const { first, second, dispose } = await options.createSharedRepositories!();
         try {

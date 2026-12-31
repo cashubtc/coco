@@ -1,4 +1,4 @@
-import type { MintOperationRepository } from '@cashu/coco-core/adapter';
+import type { ArchivedMintOutputs, MintOperationRepository } from '@cashu/coco-core/adapter';
 import { deserializeAmount, serializeAmount, stringifyJson } from '@cashu/coco-core/adapter';
 import type { SqlDatabase, SqlValue } from '../index.ts';
 
@@ -236,6 +236,17 @@ export class SqliteMintOperationRepository implements MintOperationRepository {
       [state],
     );
     return rows.map(rowToOperation);
+  }
+
+  async listArchivedOutputs(): Promise<ArchivedMintOutputs[]> {
+    const rows = await this.db.all<{ data: string }>('SELECT data FROM coco_cashu_mint_restore');
+    return rows.map(({ data }) => JSON.parse(data));
+  }
+
+  async deleteArchivedOutputs(id: string): Promise<boolean> {
+    return (
+      (await this.db.run('DELETE FROM coco_cashu_mint_restore WHERE id = ?', [id])).changes === 1
+    );
   }
 
   async getPending(): Promise<MintOperation[]> {
