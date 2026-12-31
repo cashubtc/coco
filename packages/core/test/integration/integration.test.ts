@@ -6,6 +6,7 @@ import './PaymentRequestPlanning.test.ts';
 import './PaymentRequestIntendedAmount.test.ts';
 import './SendProofObservations.test.ts';
 import './MixedProofStateTracking.test.ts';
+import './V3Receive.test.ts';
 import './MintQuoteNotifications.test.ts';
 import './MintSwapIntegration.test.ts';
 import { describe, it, beforeEach, afterEach, expect } from 'bun:test';
