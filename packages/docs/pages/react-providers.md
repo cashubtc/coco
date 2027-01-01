@@ -21,8 +21,10 @@ import { CocoCashuProvider } from '@cashu/coco-react';
 </CocoCashuProvider>;
 ```
 
-The `config` prop is initial-only. To initialize with a different config,
-remount the provider with a new React `key`.
+The `config` prop is initial-only. Passing a new inline object on each render
+keeps the same Coco Session. To initialize with a different config, remount
+the provider with a new React `key`. On unmount, the provider disposes its
+own Manager, even if initialization finishes later.
 
 For backwards compatibility or advanced lifecycle control, pass an initialized
 manager instead:
@@ -30,6 +32,19 @@ manager instead:
 ```tsx
 <CocoCashuProvider manager={manager}>{children}</CocoCashuProvider>
 ```
+
+## Manager lifetime
+
+When you pass a `manager` to `CocoCashuProvider` or `ManagerProvider`, your
+app owns it and calls `manager.dispose()` when the session ends.
+
+Rerendering with the same Manager instance preserves child state. Passing a
+different instance remounts the entire subtree. Each operation hook starts
+with a fresh selection, loading state, and action lock. Actions submitted to
+the previous Manager can still finish.
+
+An operation hook without an argument starts unbound. To resume a persisted
+operation, pass its ID to the hook, for example `useSendOperation(sendId)`.
 
 ## ManagerProvider and ManagerGate
 

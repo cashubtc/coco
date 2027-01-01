@@ -12,18 +12,7 @@ interface OperationKind<T> {
 interface Entry<T> {
   record: T | null;
   listeners: Set<Listener>;
-  read?: ReturnType<typeof shareRead>;
-}
-
-// If a Manager switch replaces this request, existing observers should settle with
-// the replacement too, even if the original request is still blocked or later fails.
-function shareRead(request: Promise<void>) {
-  let follow!: (replacement: Promise<void>) => void;
-  const promise = new Promise<void>((resolve, reject) => {
-    follow = resolve;
-    request.then(resolve, reject);
-  });
-  return { promise, follow, stale: false };
+  read?: Promise<void>;
 }
 
 /** Each operation kind owns a separate, typed set of Manager stores. */
@@ -80,36 +69,27 @@ export function createOperationStore<T extends { id: string }>(kind: OperationKi
       return { subscribe, getSnapshot: snapshot };
     }
 
-    function invalidateRead(id: string) {
-      const read = entries.get(id)?.read;
-      if (read) read.stale = true;
-    }
-
     function hydrate(id: string) {
       const entry = entries.get(id);
       if (!entry) return Promise.resolve();
-      const previous = entry.read;
-      if (previous && !previous.stale) return previous.promise;
+      if (entry.read) return entry.read;
 
       const before = entry.record;
-      const request = requireOperation((key) => kind.read(manager, key), id)
+      entry.read = requireOperation((key) => kind.read(manager, key), id)
         .then((record) => {
-          if (entries.get(id) !== entry || entry.read !== read) return;
+          if (entries.get(id) !== entry) return;
           // An event received during the read wins a tie with a legacy snapshot.
           if (entry.record && entry.record !== before && kind.compare(record, entry.record) === 0)
             return;
           observe(record);
         })
         .finally(() => {
-          if (entry.read === read) entry.read = undefined;
+          entry.read = undefined;
         });
-      const read = shareRead(request);
-      entry.read = read;
-      previous?.follow(read.promise);
-      return read.promise;
+      return entry.read;
     }
 
-    return { observer, getSnapshot, observe, invalidateRead, hydrate };
+    return { observer, getSnapshot, observe, hydrate };
   }
 
   return (manager: Manager) => {

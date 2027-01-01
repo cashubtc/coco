@@ -1,7 +1,7 @@
 import { initializeCoco, type CocoConfig } from '@cashu/coco-core';
 
-export function openSession(repo: CocoConfig['repo'], seed: Uint8Array) {
-  return initializeCoco({
+export function sessionConfig(repo: CocoConfig['repo'], seed: Uint8Array): CocoConfig {
+  return {
     repo,
     seedGetter: async () => seed,
     watchers: {
@@ -14,5 +14,9 @@ export function openSession(repo: CocoConfig['repo'], seed: Uint8Array) {
       meltSettlementProcessor: { disabled: true },
       mintSwapOperationProcessor: { disabled: true },
     },
-  });
+  };
+}
+
+export function openSession(repo: CocoConfig['repo'], seed: Uint8Array) {
+  return initializeCoco(sessionConfig(repo, seed));
 }

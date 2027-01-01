@@ -1,12 +1,5 @@
 import type { Manager, PreparedSendOperation, SendOperation } from '@cashu/coco-core';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useSyncExternalStore,
-} from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { useManager } from '../contexts/ManagerContext';
 import type { OperationBinding, OperationHookResult } from './operation-types';
 import {
@@ -70,6 +63,8 @@ export function useSendOperation(
     executeResult,
     status,
     error,
+    isLoading,
+    isError,
     replaceExecuteResult,
     runStatefulAction,
     runHydration,
@@ -78,22 +73,8 @@ export function useSendOperation(
     initialSelection(initialBinding),
   );
 
-  // Carry only the selected ID across sessions, including an ID selected by prepare().
-  const owner = useRef(manager);
-  const changedManager = owner.current !== manager;
   const id = selection?.id ?? null;
-  const initialRecord = changedManager ? null : (selection?.initialRecord ?? null);
-  useLayoutEffect(() => {
-    if (owner.current === manager) return;
-    owner.current = manager;
-    reset();
-    if (id !== null) {
-      // A peer may still be reading a snapshot taken before the other session wrote.
-      // Invalidate before passive effects so returning observers share one fresh read.
-      store.invalidateRead(id);
-      select({ id, initialRecord: null });
-    }
-  }, [manager, reset, select, id, store]);
+  const initialRecord = selection?.initialRecord ?? null;
 
   const { subscribe, getSnapshot } = useMemo(
     () => store.observer(id, initialRecord),
@@ -113,7 +94,6 @@ export function useSendOperation(
 
   const prepare = useCallback(
     async (input: SendOperationPrepareInput): Promise<PreparedSendOperation> => {
-      if (owner.current !== manager) throw new Error('The active Manager has changed');
       requireUnboundOperationCreation(getSelection()?.id ?? null, 'prepare');
       return runStatefulAction(
         async () => {
@@ -135,10 +115,7 @@ export function useSendOperation(
       onSuccess?: (result: T) => void,
     ): Promise<T> => {
       const bound = getSelection();
-      const record =
-        bound && owner.current === manager
-          ? store.getSnapshot(bound.id, bound.initialRecord)
-          : null;
+      const record = bound && store.getSnapshot(bound.id, bound.initialRecord);
       const target = requireCurrentOperationId(record, name);
       const { result } = await runStatefulAction(
         async () => {
@@ -155,7 +132,7 @@ export function useSendOperation(
       );
       return result;
     },
-    [getSelection, manager, runStatefulAction, select, store],
+    [getSelection, runStatefulAction, select, store],
   );
 
   const refresh = useCallback(
@@ -204,11 +181,11 @@ export function useSendOperation(
 
   return {
     currentOperation,
-    executeResult: changedManager ? null : executeResult,
-    status: changedManager ? 'idle' : status,
-    error: changedManager ? null : error,
-    isLoading: !changedManager && status === 'loading',
-    isError: !changedManager && status === 'error',
+    executeResult,
+    status,
+    error,
+    isLoading,
+    isError,
     prepare,
     refresh,
     execute,

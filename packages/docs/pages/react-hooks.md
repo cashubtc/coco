@@ -79,8 +79,8 @@ records without a revision count as revision zero.
 On a resume screen, read the pending token from `currentOperation.token`.
 Only the hook that executed the Send has an `executeResult`. Each hook owns
 its action status and errors. Resetting or unmounting one observer leaves
-the others subscribed. Replacing the Manager rereads the selected ID from
-the new session, including an ID selected by `prepare()`.
+the others subscribed. Replacing the Manager remounts the provider subtree.
+To resume a Send in the new session, pass its ID to `useSendOperation(id)`.
 
 The `initialOperationOrId` argument is initial-only. If a component stays
 mounted and you need to switch the hook to a different persisted operation,
