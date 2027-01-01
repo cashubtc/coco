@@ -40,6 +40,35 @@ Coco suite after startup. Full v3 wallet support is a separate activation step.
   CDK advertises the quote GET path without its ID or a wildcard. The probe asks the SDK to
   sign the full GET path explicitly because rc.15 matches that advertisement literally.
 
+## Exercise Coco authentication
+
+Run the auth suite without `--fixture-only` to test Coco after the probe. The legacy runner
+uses the local realm directly and has no v3 readiness probe.
+
+```bash
+./scripts/auth_mint/test-auth-integration.sh --mint-profile legacy
+./scripts/auth_mint/test-auth-integration.sh --mint-profile v3
+./scripts/auth_mint/test-auth-integration.sh --mint-profile mixed
+```
+
+The in-memory tests log in through `manager.auth`, close and reopen the Coco Session, and
+exercise `manager.quotes.mint.refresh`. For CDK's bare GET advertisement Coco requests a BAT
+for the full quote path. Legacy and mixed runs also create and claim a BOLT11 quote through
+Coco on admitted monetary keysets. The mixed run uses v3 BATs with `01` sat outputs and
+separately rotates the auth keyset with tokens still in the pool. The v3-only run checks that
+public creation fails before a quote is requested. It imports a locked cashu-ts fixture quote
+for the authenticated GET. Public monetary `02` admission stays closed.
+
+The persistent test uses Bun SQLite, the public auth provider and Coco's HTTP transport.
+The test attaches the provider's BAT manually for a POST to `/v1/restore` with a fresh
+blinded output. This verifies provider interoperability only. The production `wallet.restore`
+flow is outside this test because cashu-ts rc.15 `Mint.restore` bypasses SDK authentication.
+A local proxy mounts CDK under a path prefix and drops one successful reply. The test checks the
+pool at transmission, closes the database, retries with a fresh BAT and drains the pool to
+exercise automatic refill. For v3 BATs, changing only the signed method, path, query encoding
+or body whitespace must produce `31002`. The standalone probe verifies v3 monetary issuance
+and Swap.
+
 To probe a running disposable mint or check the legacy negative control, run
 
 ```bash

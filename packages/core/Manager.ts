@@ -620,6 +620,7 @@ export class Manager {
     await this.meltQuoteWatcher?.stop();
     await this.mintOperationProcessor?.stop();
     await this.pluginHost.dispose();
+    await this.authService.dispose();
     this.subscriptions.dispose();
   }
 
@@ -996,6 +997,7 @@ export class Manager {
     const authSessionLogger = this.getChildLogger('AuthSessionService');
     const authSessionService = new AuthSessionService(
       repositories.authSessionRepository,
+      transactionRunner,
       this.eventBus,
       authSessionLogger,
     );

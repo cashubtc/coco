@@ -489,6 +489,16 @@ restart or deduplicate a later sweep against unresolved exchanges. See the [Swee
 - `getAuthProvider(mintUrl): AuthProvider | undefined`
 - `getPoolSize(mintUrl): number`
 
+Call `auth.restore(mintUrl)` after reopening a Wallet. If the access token has expired, Coco
+uses the stored refresh token and returns `false` if it cannot refresh. Disposal preserves
+unused blind auth tokens (BATs), including their private v3 signing material. Logout deletes the session.
+Keep session records private. Auth keysets are independent of monetary keyset support.
+
+Coco commits each BAT removal before sending a protected request. A failed storage write
+stops that request. If you use the provider directly, pass the HTTP method, the path relative
+to the mint URL including the query, and the exact serialized body to `getBlindAuthToken`.
+Send those bytes unchanged. For a safe retry, obtain a fresh BAT even if no response arrived.
+
 ### PaymentRequestsApi
 
 - `parse(paymentRequest: string, options?: { amount?: UnitAmountLike }): Promise<ResolvedPaymentRequest>`

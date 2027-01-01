@@ -12,6 +12,7 @@ export type MintRequestFn = <T>(options: {
   requestBody?: MintRequestBody;
   headers?: Record<string, string>;
   method?: string;
+  redirect?: RequestInit['redirect'];
 }) => Promise<T>;
 
 export type KeysetRejectionHandler = (mintUrl: string, error: MintOperationError) => void;

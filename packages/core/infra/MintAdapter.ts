@@ -208,6 +208,24 @@ export class MintAdapter {
     quoteId: string,
   ): Promise<NormalizedMintQuoteSnapshot<M>> {
     const cashuMint = this.getCashuMint(mintUrl);
+    if (this.getAuthProvider(mintUrl)) {
+      // CDK omits /{quote_id} from its GET advertisement. Normalize just that route in
+      // the SDK cache so cashu-ts signs the actual path and applies its redirect policy.
+      const info = await cashuMint.fetchMintInfo();
+      if (typeof info.version === 'string' && info.version.startsWith('cdk-mintd/')) {
+        const cache = info.cache;
+        const endpoints = cache.nuts['22']?.protected_endpoints;
+        const route =
+          Array.isArray(endpoints) &&
+          endpoints.find(
+            (entry) => entry?.method === 'GET' && entry.path === `/v1/mint/quote/${method}`,
+          );
+        if (route) {
+          route.path += '/*';
+          cashuMint.setMintInfo(cache);
+        }
+      }
+    }
     return cashuMint.checkMintQuote<NormalizedMintQuoteSnapshot<M>>(method, quoteId);
   }
 

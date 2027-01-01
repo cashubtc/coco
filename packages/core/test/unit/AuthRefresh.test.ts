@@ -1,6 +1,6 @@
-import { OIDCAuth } from '@cashu/cashu-ts';
-import { afterEach, describe, expect, it, spyOn } from 'bun:test';
-import { initializeCoco } from '../../Manager.ts';
+import { Amount, OIDCAuth } from '@cashu/cashu-ts';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { openAuthWallet } from '../fixtures/AuthMint.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 
 const mintUrl = 'https://auth-mint.test';
@@ -17,9 +17,10 @@ describe('Clear auth session refresh', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    mock.restore();
   });
 
-  it('keeps refreshing a device-flow session and keeps its refresh token', async () => {
+  async function fixture() {
     const refreshGrants: string[] = [];
     let issued = 0;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -73,29 +74,27 @@ describe('Clear auth session refresh', () => {
       return json({ error: `unhandled ${url}` }, 404);
     }) as typeof fetch;
     // The device flow waits out the provider's polling interval between token requests.
-    const sleep = spyOn(
-      OIDCAuth.prototype as unknown as { sleep(): Promise<void> },
-      'sleep',
-    ).mockResolvedValue(undefined);
+    spyOn(OIDCAuth.prototype as unknown as { sleep(): Promise<void> }, 'sleep').mockResolvedValue(
+      undefined,
+    );
     const repo = new MemoryRepositories();
-    const coco = await initializeCoco({
-      repo,
-      seedGetter: async () => new Uint8Array(64).fill(1),
-      watchers: {
-        mintOperationWatcher: { disabled: true },
-        proofStateWatcher: { disabled: true },
-        meltQuoteWatcher: { disabled: true },
-      },
-      processors: {
-        mintOperationProcessor: { disabled: true },
-        meltSettlementProcessor: { disabled: true },
-        mintSwapOperationProcessor: { disabled: true },
-      },
-    });
+    const coco = await openAuthWallet(repo, new Uint8Array(64).fill(1));
+    return { coco, repo, refreshGrants, issued: () => issued };
+  }
+
+  it('keeps refreshing a device-flow session and keeps its refresh token', async () => {
+    const { coco, repo, refreshGrants } = await fixture();
     try {
       const device = await coco.auth.startDeviceAuth(mintUrl);
       await device.poll();
       const provider = coco.auth.getAuthProvider(mintUrl)!;
+
+      // Another Coco Session replenished the pool after this one signed in.
+      const current = await coco.auth.getSession(mintUrl);
+      await repo.authSessionRepository.saveSession({
+        ...current,
+        batPool: [{ id: 'keyset', amount: Amount.from(1), secret: 'unused', C: 'test' }],
+      });
 
       expect(await provider.ensureCAT!()).toBe('cat-2');
       expect(await provider.ensureCAT!()).toBe('cat-3');
@@ -108,9 +107,54 @@ describe('Clear auth session refresh', () => {
         persisted = await repo.authSessionRepository.getSession(mintUrl);
       }
       expect(persisted).toMatchObject({ accessToken: 'cat-3', refreshToken: 'refresh-3' });
+      expect(persisted?.batPool?.length).toBe(1);
     } finally {
-      sleep.mockRestore();
       await coco.dispose();
     }
+  });
+
+  it('retired providers cannot refresh or expose credentials', async () => {
+    const { coco, issued } = await fixture();
+    try {
+      for (const end of ['replace', 'logout', 'dispose']) {
+        const device = await coco.auth.startDeviceAuth(mintUrl);
+        await device.poll();
+        const provider = coco.auth.getAuthProvider(mintUrl)!;
+        const before = issued();
+        if (end === 'replace') await coco.auth.login(mintUrl, { access_token: 'other' });
+        if (end === 'logout') await coco.auth.logout(mintUrl);
+        if (end === 'dispose') await coco.dispose();
+        expect(await provider.ensureCAT!()).toBeUndefined();
+        expect(issued()).toBe(before);
+        provider.setCAT('ignored');
+        expect(provider.getCAT()).toBeUndefined();
+      }
+    } finally {
+      await coco.dispose();
+    }
+  });
+
+  it('disposal cancels pending polling and prevents a first poll after close', async () => {
+    const { coco, issued } = await fixture();
+    const pending = await coco.auth.startDeviceAuth(mintUrl);
+    const unused = await coco.auth.startDeviceAuth(mintUrl);
+    const waiting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    spyOn(
+      OIDCAuth.prototype as unknown as { sleep(): Promise<void> },
+      'sleep',
+    ).mockImplementationOnce(() => {
+      waiting.resolve();
+      return resume.promise;
+    });
+    const polling = pending.poll();
+    await waiting.promise;
+    // A second poll on this device completes while the first is still waiting.
+    await pending.poll();
+    await coco.dispose();
+    resume.resolve();
+    await expect(polling).rejects.toThrow();
+    await expect(unused.poll()).rejects.toThrow();
+    expect(issued()).toBe(1);
   });
 });

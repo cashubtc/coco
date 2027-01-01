@@ -3,6 +3,7 @@ import {
   RepositoryTransactionConflictError,
   type Repositories,
   type RepositoryTransactionScope,
+  type AuthSessionRepository,
   type SendOperationRepository,
   type ReceiveOperationRepository,
   type PaymentRequestReceiveOperationRepository,
@@ -36,6 +37,10 @@ export interface CoreTransaction {
   perform<O>(transition: Transition<void, O>): Promise<O>;
   perform<I, O>(transition: Transition<I, O>, input: I): Promise<O>;
   readonly mintMetadata: ScopedMintMetadata;
+  readonly authSessions: Pick<
+    AuthSessionRepository,
+    'getSession' | 'saveSession' | 'deleteSession'
+  >;
   readonly keypairs: ScopedKeypairs;
   readonly proofs: ScopedProofs;
   readonly outputs: ScopedOutputs;
@@ -148,6 +153,7 @@ export class RepositoryCoreTransactionRunner implements CoreTransactionRunner {
       mintSwapOperations: repositories.mintSwap.operationRepository,
       batchMintOperations: repositories.batchMint.operationRepository,
       mintMetadata,
+      authSessions: repositories.authSessionRepository,
       keypairs: new RepositoryScopedKeypairs(repositories.keyRingRepository),
       proofs,
       outputs,
