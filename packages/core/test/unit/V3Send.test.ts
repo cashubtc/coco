@@ -121,7 +121,7 @@ it.each(['revision', 'input', 'send', 'keep', 'cancel'] as const)(
   },
 );
 
-it.each(['live', 'concurrent recovery', 'untrusted', 'reactivated', 'pending'] as const)(
+it.each(['live', 'concurrent recovery', 'untrusted', 'reactivated', 'pending', 'spent'] as const)(
   'rechecks a retired unsigned reclaim before replacement (%s)',
   async (scenario) => {
     const { api, repo, request, swaps, eventBus, mint } = await setup();
@@ -150,13 +150,20 @@ it.each(['live', 'concurrent recovery', 'untrusted', 'reactivated', 'pending'] a
       else {
         if (scenario === 'untrusted') await repo.mintRepository.setMintTrusted(mintUrl, false);
         if (scenario === 'pending') mint.state = 'PENDING';
+        if (scenario === 'spent') mint.state = 'SPENT';
         const restart = v3SendSession(repo, request, async () => {
           // The old plan becomes eligible again between preflight and allocation.
           if (scenario === 'reactivated') await repo.keysetRepository.updateKeyset(legacy);
           return seed();
         });
         await restart.api.recovery.run();
-        expect(await api.get(prepared.id)).toEqual(unsigned);
+        if (scenario === 'spent') {
+          // The transport rejects Restore. The unsigned plan rules out a reclaim submission.
+          expect((await api.get(prepared.id))?.state).toBe('finalized');
+          expect((await repo.proofRepository.getProofBySecret(mintUrl, bearer.secret))?.state).toBe(
+            'spent',
+          );
+        } else expect(await api.get(prepared.id)).toEqual(unsigned);
         expect(swaps).toHaveLength(0);
         expect(await repo.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
         expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);

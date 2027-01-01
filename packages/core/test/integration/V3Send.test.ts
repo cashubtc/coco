@@ -267,6 +267,51 @@ if (mixed || process.env.MINT_PROFILE === 'v3') {
     }
   }, 60_000);
 
+  it('Coco v3 Send keeps a one-sat reclaim retryable if its fee-only completion fails', async () => {
+    const sender = sqliteWallet();
+    try {
+      let repo = await sender.reopen();
+      const { request, swaps, bearer } = await fund(repo, 'v3');
+      const { api, eventBus } = v3SendSession(repo, request, sender.load);
+      const prepared = await api.prepare({ mintUrl, amount: 1 });
+      const { token } = await api.execute(prepared);
+      const counter = await repo.counterRepository.getCounter(mintUrl, bearer.id);
+      const rolledBack: string[] = [];
+      const onRollback = ({ operationId }: { operationId: string }) => {
+        rolledBack.push(operationId);
+      };
+      eventBus.on('send:rolled-back', onRollback);
+      sender.db.exec(`
+        CREATE TEMP TRIGGER stop_completion BEFORE UPDATE ON coco_cashu_send_operations
+        WHEN NEW.state = 'rolled_back' BEGIN SELECT RAISE(ABORT, 'interrupt completion'); END;
+      `);
+      await expect(api.reclaim(prepared.id)).rejects.toThrow('interrupt completion');
+      expect(rolledBack).toEqual([]);
+
+      repo = await sender.reopen();
+      const restart = v3SendSession(repo, request, sender.load);
+      restart.eventBus.on('send:rolled-back', onRollback);
+      await restart.api.recovery.run();
+      await restart.api.recovery.run();
+      expect((await restart.api.get(prepared.id))?.state).toBe('pending');
+      await restart.api.reclaim(prepared.id);
+      expect((await restart.api.get(prepared.id))?.state).toBe('rolled_back');
+      expect(rolledBack).toEqual([prepared.id]);
+      expect(swaps).toHaveLength(1); // Only the original split.
+      expect(await repo.counterRepository.getCounter(mintUrl, bearer.id)).toEqual(counter);
+      expect(
+        await repo.proofRepository.getProofBySecret(mintUrl, token.proofs[0]!.secret),
+      ).toMatchObject({
+        state: 'inflight',
+        createdByOperationId: prepared.id,
+      });
+      await balance(repo, 6);
+    } finally {
+      sender.close();
+      if (mixed) rotate('v2');
+    }
+  }, 60_000);
+
   it.each(['before', 'after'] as const)(
     'Coco v3 Send reopens SQLite %s CDK split submission',
     async (interruption) => {
@@ -348,6 +393,58 @@ if (mixed || process.env.MINT_PROFILE === 'v3') {
 }
 
 if (mixed) {
+  async function rotateOutputs(repo: Repositories, previousId: string, version: 'v2' | 'v3') {
+    const previous = (await repo.keysetRepository.getKeysetById(mintUrl, previousId))!;
+    rotate(version);
+    const fresh = new Wallet(mintUrl, { unit: 'sat' });
+    await fresh.loadMint();
+    const next = fresh.getKeyset();
+    const active = fromMintKeyset(mintUrl, next.toMintKeyset(), next.keys);
+    expect(active.id).toStartWith(version === 'v2' ? '01' : '02');
+    expect(active.id).not.toBe(previousId);
+    await repo.keysetRepository.addKeyset({ ...previous, active: false });
+    await repo.keysetRepository.addKeyset(active);
+    return active.id;
+  }
+
+  it('does not replace a missing reclaim plan after a v3 split into legacy proofs', async () => {
+    const sender = sqliteWallet();
+    try {
+      let repo = await sender.reopen();
+      const { current, swaps, request, network } = await fund(repo, 'v3');
+      const legacy = await rotateOutputs(repo, current.proof.id, 'v2');
+      const { api } = v3SendSession(repo, request, sender.load);
+      const prepared = await api.prepare({ mintUrl, amount: 5 });
+      const { token, operation } = await api.execute(prepared);
+      checkWire(swaps[0]!, operation.outputData!, prepared.inputProofSecrets);
+      expect(token.proofs.every((proof) => proof.id === legacy)).toBe(true);
+
+      const active = await rotateOutputs(repo, legacy, 'v3');
+      network.interrupt = 'before';
+      await expect(api.reclaim(prepared.id)).rejects.toThrow('lost request');
+      const saved = await api.get(prepared.id);
+      if (saved?.state !== 'rolling_back' || !saved.reclaimData)
+        throw new Error('Expected an interrupted reclaim');
+      expect(saved.revision).toBe(3);
+      const counter = await repo.counterRepository.getCounter(mintUrl, active);
+      expect(counter?.counter).toBe(1);
+      await repo.sendOperationRepository.update({ ...saved, reclaimData: undefined });
+
+      repo = await sender.reopen();
+      network.interrupt = 'none';
+      const restart = v3SendSession(repo, request, sender.load).api;
+      await restart.recovery.run();
+      await restart.recovery.run();
+      expect(swaps).toHaveLength(2); // Original split and interrupted reclaim only.
+      expect(await repo.counterRepository.getCounter(mintUrl, active)).toEqual(counter);
+      expect(await restart.get(prepared.id)).toEqual({ ...saved, reclaimData: undefined });
+      await balance(repo, 2);
+    } finally {
+      sender.close();
+      rotate('v2');
+    }
+  }, 60_000);
+
   it.each(['same', 'v2', 'v3'] as const)(
     'recovers a never-submitted reclaim after restart (keyset = %s)',
     async (rotation) => {
@@ -355,7 +452,7 @@ if (mixed) {
       try {
         let repo = await sender.reopen();
         const { current, swaps, request } = await fund(repo, 'v3');
-        const active = (await repo.keysetRepository.getKeysetById(mintUrl, current.proof.id))!;
+        const originalId = current.proof.id;
         const { api } = v3SendSession(repo, request, sender.load);
         const prepared = await api.prepare({ mintUrl, amount: 8 });
         expect(prepared.needsSwap).toBe(false);
@@ -368,22 +465,11 @@ if (mixed) {
         expect(unsigned?.state).toBe('rolling_back');
         expect(unsigned?.reclaimData?.outputData.witnesses).toBeNull();
         expect(swaps).toHaveLength(0);
-        const counter = await repo.counterRepository.getCounter(mintUrl, active.id);
+        const counter = await repo.counterRepository.getCounter(mintUrl, originalId);
         sender.db.exec('DROP TRIGGER stop_claim');
         repo = await sender.reopen();
-        let expectedKeyset = active.id;
-        if (rotation !== 'same') {
-          rotate(rotation);
-          const fresh = new Wallet(mintUrl, { unit: 'sat' });
-          await fresh.loadMint();
-          const next = fresh.getKeyset();
-          const newActive = fromMintKeyset(mintUrl, next.toMintKeyset(), next.keys);
-          expect(newActive.id).toStartWith(rotation === 'v2' ? '01' : '02');
-          expect(newActive.id).not.toBe(active.id);
-          expectedKeyset = newActive.id;
-          await repo.keysetRepository.addKeyset({ ...active, active: false });
-          await repo.keysetRepository.addKeyset(newActive);
-        }
+        const expectedKeyset =
+          rotation === 'same' ? originalId : await rotateOutputs(repo, originalId, rotation);
         const before = (await current.wallet.checkProofsStates([current.proof]))[0]!.state;
         expect(before).toBe('UNSPENT');
         const restart = v3SendSession(
@@ -395,7 +481,7 @@ if (mixed) {
         await restart.recovery.run();
         const saved = await restart.get(prepared.id);
         const after = (await current.wallet.checkProofsStates([current.proof]))[0]!.state;
-        expect(await repo.counterRepository.getCounter(mintUrl, active.id)).toEqual(counter);
+        expect(await repo.counterRepository.getCounter(mintUrl, originalId)).toEqual(counter);
         expect(saved?.state).toBe('rolled_back');
         expect(swaps).toHaveLength(1);
         const plan = saved!.reclaimData!;
@@ -418,8 +504,8 @@ if (mixed) {
     60_000,
   );
 
-  it.each(['normal', 'missing witness'])(
-    'recovers a spent split Send without another Swap (%s)',
+  it.each(['normal', 'missing witness', 'truncated outputs'])(
+    'recovers a spent split Send only when its outputs cover the full amount (%s)',
     async (mode) => {
       const sender = sqliteWallet();
       try {
@@ -438,12 +524,14 @@ if (mixed) {
         expect((await current.wallet.checkProofsStates([current.proof]))[0]!.state).toBe('SPENT');
         network.interrupt = 'none';
         await balance(repo, 0, 8);
-        if (mode === 'missing witness') {
-          // Simulate a custom adapter that omitted the witnesses. Restore still has the output plan.
-          await repo.sendOperationRepository.update({
-            ...saved,
-            outputData: { ...saved.outputData, witnesses: undefined },
-          });
+        if (mode !== 'normal') {
+          // A field-selecting adapter may omit witnesses or part of the output plan.
+          const outputData = { ...saved.outputData, witnesses: undefined };
+          if (mode === 'truncated outputs') {
+            outputData.send = outputData.send.filter((o) => Number(o.blindedMessage.amount) === 4);
+            expect(outputData.send).toHaveLength(1);
+          }
+          await repo.sendOperationRepository.update({ ...saved, outputData });
         }
         repo = await sender.reopen();
         const { api: restart, eventBus } = v3SendSession(repo, request, noSeed);
@@ -455,6 +543,12 @@ if (mixed) {
         await restart.recovery.run();
         const recovered = await restart.get(prepared.id);
         expect(swaps).toHaveLength(1);
+        if (mode === 'truncated outputs') {
+          expect(pending).toEqual([]);
+          expect(recovered?.state).toBe('executing');
+          await balance(repo, 0, 8);
+          return;
+        }
         expect(pending).toEqual([prepared.id]);
         if (recovered?.state !== 'pending' || !recovered.token)
           throw new Error('Expected a pending Send with a recovered token');

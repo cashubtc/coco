@@ -743,7 +743,8 @@ export class SendOperationService {
   private async reclaimPendingSend(operation: PendingSendOperation, reason: string) {
     const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
     const remote = this.remote.open(metadata, operation.unit);
-    const allocation = await this.allocateReclaim(operation, metadata);
+    const allocation = await this.allocateReclaim(operation, metadata, reason);
+    if (allocation.status === 'rolled_back') return allocation;
     let submission: SendReclaimSubmission;
     try {
       const begun = await this.claimReclaim(allocation.operation, allocation.inputProofs);
@@ -804,12 +805,13 @@ export class SendOperationService {
   }
 
   /**
-   * Allocate once for a pending Send. Recovery may replace a missing request or a retired,
-   * explicitly unsigned allocation. The intermediate pending state never commits on its own.
+   * Allocate once or finish a reclaim that needs no Swap in the same transaction.
+   * Only a reclaim with a durable request may commit in rolling_back.
    */
   private async allocateReclaim(
     operation: PendingSendOperation | RollingBackSendOperation,
     metadata: MintMetadata,
+    reason: string,
     unspentInputs?: Proof[],
   ) {
     const updatedAt = Date.now();
@@ -863,9 +865,20 @@ export class SendOperationService {
           ))
       )
         throw new SendOperationConflictError(operation.id);
-      return allocation;
+      if (allocation.operation.reclaimData) return { status: 'allocated' as const, ...allocation };
+
+      // Empty inputs and fees consuming the entire token leave nothing to submit or recover.
+      const result = await tx.perform(completeSendReclaim, {
+        expected: allocation.operation,
+        operationId: operation.id,
+        updatedAt,
+        reason,
+        proofs: [],
+      });
+      return { status: 'rolled_back' as const, result, skippedForFees: allocation.skippedForFees };
     });
-    if (begun.counter) this.eventBus.emit('counter:updated', begun.counter);
+    if (begun.status === 'allocated' && begun.counter)
+      this.eventBus.emit('counter:updated', begun.counter);
     if (begun.skippedForFees) {
       this.logger?.warn('Cannot reclaim send proofs because fees consume the amount', {
         operationId: operation.id,
@@ -876,10 +889,8 @@ export class SendOperationService {
 
   private async claimReclaim(operation: RollingBackSendOperation, inputProofs: Proof[]) {
     const plan = operation.reclaimData;
-    if (
-      !plan ||
-      (plan.outputData.witnesses === undefined && !inputProofs.some(({ id }) => isBlsKeyset(id)))
-    )
+    if (!plan) throw new SendOperationConflictError(operation.id);
+    if (plan.outputData.witnesses === undefined && !inputProofs.some(({ id }) => isBlsKeyset(id)))
       return { operation, inputProofs };
     const authorization =
       plan.outputData.witnesses === null ? await signSendSwap(operation, inputProofs) : undefined;
@@ -895,10 +906,11 @@ export class SendOperationService {
     inputProofs: Proof[],
     metadata: MintMetadata,
     remote: SendRemoteSession,
-  ) {
+    reason: string,
+  ): Promise<SendReclaimSubmission | SendReclaimOutcome> {
     const outputs = operation.reclaimData?.outputData;
     if (outputs?.witnesses !== null)
-      return { ...(await this.claimReclaim(operation, inputProofs)), remote };
+      return { status: 'submit', ...(await this.claimReclaim(operation, inputProofs)), remote };
 
     try {
       assertSubmittableOutputKeysets(
@@ -910,7 +922,7 @@ export class SendOperationService {
         sendOutputPolicy(operation.method),
         outputs,
       );
-      return { ...(await this.claimReclaim(operation, inputProofs)), remote };
+      return { status: 'submit', ...(await this.claimReclaim(operation, inputProofs)), remote };
     } catch (error) {
       if (!(error instanceof OutputKeysetInactiveError)) throw error;
     }
@@ -919,21 +931,22 @@ export class SendOperationService {
     // Try one replacement. Another rotation leaves its unsigned allocation for recovery.
     const fresh = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
     const replacementRemote = this.remote.open(fresh, operation.unit);
-    const replacement = await this.allocateReclaim(operation, fresh, inputProofs);
+    const replacement = await this.allocateReclaim(operation, fresh, reason, inputProofs);
+    if (replacement.status === 'rolled_back') return replacement;
     return {
+      status: 'submit',
       ...(await this.claimReclaim(replacement.operation, replacement.inputProofs)),
       remote: replacementRemote,
     };
   }
 
-  /** Submit the committed reclaim request, if the reclaim has one, and apply the result. */
+  /** Submit the committed reclaim request and apply the result. */
   private async submitSendReclaim(
     { operation, inputProofs, remote }: SendReclaimSubmission,
     reason: string,
   ): Promise<CompleteSendReclaimResult> {
-    const proofs = operation.reclaimData
-      ? await remote.reclaim(inputProofs, operation.reclaimData.outputData)
-      : [];
+    if (!operation.reclaimData) throw new SendOperationConflictError(operation.id);
+    const proofs = await remote.reclaim(inputProofs, operation.reclaimData.outputData);
     return this.applySendReclaim(operation, proofs, reason);
   }
 
@@ -1010,17 +1023,19 @@ export class SendOperationService {
     const allSpent = states.every((state) => state.state === 'SPENT');
 
     if (!plan) {
-      // No request was stored, so spent token proofs cannot be attributed to either party.
-      // Only legacy Sends predate persisted reclaim requests. A missing v3 plan is not
-      // evidence that the adapter never received a signed one.
+      // Revisions and persisted reclaim requests arrived together. Only historical rows
+      // can start again at revision zero. A signed v3 split can also issue legacy proofs.
       if (
+        (operation.revision ?? 0) !== 0 ||
+        operation.outputData?.witnesses !== undefined ||
         !allUnspent ||
         inputProofs.some((proof) => proof.state !== 'inflight' || isBlsKeyset(proof.id))
       ) {
         return { status: 'unresolved', reason: 'no_stored_request' };
       }
       // Nothing was reclaimed or claimed. Start again with a stored request.
-      const allocation = await this.allocateReclaim(operation, metadata);
+      const allocation = await this.allocateReclaim(operation, metadata, reason);
+      if (allocation.status === 'rolled_back') return allocation;
       const begun = await this.claimReclaim(allocation.operation, allocation.inputProofs);
       return { status: 'submit', ...begun, remote };
     }
@@ -1029,15 +1044,18 @@ export class SendOperationService {
       if (!options.replayStoredRequest) {
         return { status: 'unresolved', reason: 'request_not_replayed' };
       }
-      const claimed = await this.claimUnspentReclaim(operation, inputProofs, metadata, remote);
-      return { status: 'submit', ...claimed };
+      return this.claimUnspentReclaim(operation, inputProofs, metadata, remote, reason);
     }
     if (!allSpent) {
       return { status: 'unresolved', reason: 'token_proofs_unsettled' };
     }
 
-    // A strict Restore returns nothing only when the mint signed none of the reclaim outputs.
-    const restored = await remote.restoreOutputs(plan.outputData, { requireComplete: true });
+    // Explicit null proves the reclaim was never submitted. Otherwise only a strict Restore
+    // can show that the mint signed none of its outputs.
+    const restored =
+      plan.outputData.witnesses === null
+        ? []
+        : await remote.restoreOutputs(plan.outputData, { requireComplete: true });
     if (restored.length === 0) {
       // The token proofs are spent and the reclaim never landed: the recipient claimed.
       const updatedAt = Date.now();
