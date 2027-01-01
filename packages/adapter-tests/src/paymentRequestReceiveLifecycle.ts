@@ -1,5 +1,10 @@
 import { Amount, PaymentRequestTransportType } from '@cashu/cashu-ts';
-import { initializeCoco, OperationInProgressError, type Manager } from '@cashu/coco-core';
+import {
+  initializeCoco,
+  normalizeUnit,
+  OperationInProgressError,
+  type Manager,
+} from '@cashu/coco-core';
 import type { Repositories } from '@cashu/coco-core/adapter';
 import type {
   PaymentRequestReceiveTransportHandler as TransportHandler,
@@ -40,21 +45,23 @@ function pauseAfterDelivery(repositories: Repositories, operationId: string) {
   return { recorded: recorded.promise, resume: resume.resolve };
 }
 
-export function runPaymentRequestReceiveLifecycleTests(
-  options: IntegrationTestOptions,
-  runner: IntegrationTestRunner,
-  mintAmount: (manager: Manager, mintUrl: string, amount: number, unit: string) => Promise<unknown>,
-): void {
-  const { describe, it, afterEach, expect } = runner;
+export type FundWallet = (
+  manager: Manager,
+  mintUrl: string,
+  amount: number,
+  unit: string,
+) => Promise<unknown>;
+
+export function createReceiveTestWallets(options: IntegrationTestOptions, mintAmount: FundWallet) {
   const { mintUrl, createRepositories, logger } = options;
-  const unit = options.customUnit ?? 'sat';
-  const post = { type: PaymentRequestTransportType.POST, target: 'https://receiver.test/pay' };
+  const unit = normalizeUnit(options.customUnit ?? 'sat');
   const sessions = new Set<Manager>();
   const stores: (() => Promise<void>)[] = [];
 
   async function createWallet(beforeSeedRead?: () => Promise<void>) {
-    const { repositories, dispose } = await createRepositories();
-    stores.push(dispose);
+    const store = await createRepositories();
+    const { repositories } = store;
+    stores.push(() => store.dispose());
     const seed = crypto.getRandomValues(new Uint8Array(64));
     const open = async (
       handler?: TransportHandler | ((ingest: IngestPayload) => TransportHandler),
@@ -94,8 +101,56 @@ export function runPaymentRequestReceiveLifecycleTests(
       sessions.add(manager);
       return manager;
     };
-    return { open, repositories };
+
+    async function restart(manager: Manager) {
+      await close(manager);
+      const repo = store.reopen ? await store.reopen() : repositories;
+      return { manager: await open(undefined, repo), repositories: repo };
+    }
+    return { open, repositories, restart };
   }
+
+  async function fundedPayload() {
+    const { open: openPayer } = await createWallet();
+    const payer = await openPayer();
+    await payer.mint.addMint(mintUrl, { trusted: true });
+    await mintAmount(payer, mintUrl, 32, unit);
+    const prepared = await payer.ops.send.prepare({
+      mintUrl,
+      amount: 7,
+      unit,
+      coverReceiverFees: true,
+    });
+    const { token } = await payer.ops.send.execute(prepared);
+    return { id: 'during-activation', mint: mintUrl, unit, proofs: token.proofs };
+  }
+
+  async function close(manager: Manager) {
+    await manager.dispose();
+    sessions.delete(manager);
+  }
+
+  async function cleanup() {
+    for (const session of sessions) await session.dispose();
+    sessions.clear();
+    for (const dispose of stores.splice(0)) await dispose();
+  }
+
+  return { unit, createWallet, fundedPayload, close, cleanup };
+}
+
+export function runPaymentRequestReceiveLifecycleTests(
+  options: IntegrationTestOptions,
+  runner: IntegrationTestRunner,
+  mintAmount: FundWallet,
+): void {
+  const { describe, it, afterEach, expect } = runner;
+  const { mintUrl } = options;
+  const post = { type: PaymentRequestTransportType.POST, target: 'https://receiver.test/pay' };
+  const { unit, createWallet, fundedPayload, close, cleanup } = createReceiveTestWallets(
+    options,
+    mintAmount,
+  );
 
   // Interleave the other session only after a real root read has released the adapter's gate.
   async function createPreflightRace() {
@@ -125,27 +180,8 @@ export function runPaymentRequestReceiveLifecycleTests(
     };
   }
 
-  async function fundedPayload() {
-    const { open: openPayer } = await createWallet();
-    const payer = await openPayer();
-    await payer.mint.addMint(mintUrl, { trusted: true });
-    await mintAmount(payer, mintUrl, 32, unit);
-    const prepared = await payer.ops.send.prepare({
-      mintUrl,
-      amount: 7,
-      unit,
-      coverReceiverFees: true,
-    });
-    const { token } = await payer.ops.send.execute(prepared);
-    return { id: 'during-activation', mint: mintUrl, unit, proofs: token.proofs };
-  }
-
   describe('Incoming payment request lifecycle', () => {
-    afterEach(async () => {
-      for (const session of sessions) await session.dispose();
-      sessions.clear();
-      for (const dispose of stores.splice(0)) await dispose();
-    });
+    afterEach(cleanup);
 
     it('releases a plugin transport registration independently of ingestion', async () => {
       const { open } = await createWallet();
@@ -232,8 +268,7 @@ export function runPaymentRequestReceiveLifecycleTests(
       expect(cancelled.state).toBe('cancelled');
       expect(deactivatedState).toBe('cancelled');
       const replacement = await incoming.create(request);
-      await manager.dispose();
-      sessions.delete(manager);
+      await close(manager);
 
       const reopened = await open({
         type: 'post',
@@ -490,8 +525,7 @@ export function runPaymentRequestReceiveLifecycleTests(
       const attempts = repositories.paymentRequestReceiveAttemptRepository;
       const [recorded] = await attempts.getByRequestOperationId(request.id);
       expect(recorded?.state).toBe('received');
-      await receiver.dispose();
-      sessions.delete(receiver);
+      await close(receiver);
 
       const reopened = await open();
       const [recovered] = await attempts.getByRequestOperationId(request.id);
@@ -748,8 +782,7 @@ export function runPaymentRequestReceiveLifecycleTests(
         }
 
         // Reopen at the real checkpoint a process exit would leave before claim cleans up.
-        await receiver.dispose();
-        sessions.delete(receiver);
+        await close(receiver);
         if (!checkpoint) throw new Error('Missing pre-child checkpoint');
         await attempts.create(checkpoint);
         const readsBeforeRestart = failedReads;
