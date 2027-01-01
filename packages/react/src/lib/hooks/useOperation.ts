@@ -1,4 +1,11 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { OperationBinding } from './operation-types';
 import type { OperationRecord, OperationStore } from './operationStore';
 
@@ -42,13 +49,14 @@ export function useOperation<
       bindingId,
       store,
       getSelection: () => selection,
-      isSubscribed: () => notify !== undefined,
       select(next: Selection) {
         selection = next;
         notify?.();
       },
       subscribe(listener: () => void) {
         notify = listener;
+        // Check for a command that settled between render and reconnection.
+        listener();
         return () => {
           notify = undefined;
         };
@@ -61,8 +69,18 @@ export function useOperation<
   const [state, setState] = useState(fromBinding);
   const target = state.bindingId === bindingId && state.store === store ? state : fromBinding();
   if (state !== target) setState(target);
-  const { getSelection, isSubscribed, select } = target;
+  const { getSelection, select } = target;
   const selection = useSyncExternalStore(target.subscribe, getSelection, getSelection);
+
+  // A command started on mount or reveal can fail before React subscribes.
+  // Only the committed binding should display its failure.
+  const active = useRef<typeof target | null>(null);
+  useLayoutEffect(() => {
+    active.current = target;
+    return () => {
+      active.current = null;
+    };
+  }, [target]);
 
   const run = useCallback(
     async <Result>(name: Command, action: (running: Selection) => Promise<Result>) => {
@@ -74,7 +92,7 @@ export function useOperation<
       try {
         return await action(running);
       } catch (error) {
-        if (isSubscribed() && getSelection() === running) {
+        if (active.current?.getSelection() === running) {
           actionError = error instanceof Error ? error : new Error(String(error));
         }
         throw error;
@@ -82,7 +100,7 @@ export function useOperation<
         if (getSelection() === running) select({ observer, pending: null, actionError });
       }
     },
-    [getSelection, isSubscribed, select],
+    [getSelection, select],
   );
 
   const reset = useCallback(() => {

@@ -1,6 +1,7 @@
 import { MemoryRepositories, type PreparedSendOperation } from '@cashu/coco-core';
 import { act, render, renderHook, waitFor } from '@testing-library/react';
-import { startTransition, useLayoutEffect, useState } from 'react';
+import { Activity, startTransition, useLayoutEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { fundedWallet } from '../../test/fundedWallet';
 import { interceptOperationReads } from '../../test/operationReads';
@@ -217,6 +218,46 @@ it('allows reset, prepare and execute before React commits the new selection', a
   expect(result.current.operation).toEqual(sent.operation);
   expect(result.current.pending).toBeNull();
 });
+
+it.each(['mount', 'reveal'])(
+  'shows a prepare failure from a layout effect before subscription on %s',
+  async (phase: string) => {
+    const { mintUrl, trust, wrapper: Wrapper } = await setup();
+    const error = new Error('mint lookup failed');
+    trust.mockRejectedValueOnce(error);
+    const rejected = createDeferred<unknown>();
+    function Screen({ start }: { start: boolean }) {
+      const { prepare, actionError } = useSendOperation();
+      useLayoutEffect(() => {
+        if (start) void prepare({ mintUrl, amount: 2 }).catch(rejected.resolve);
+      }, [prepare, start]);
+      return <output>{actionError?.message}</output>;
+    }
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const page = (mode: 'visible' | 'hidden', start = false) => (
+      <Wrapper>
+        <Activity mode={mode}>
+          <Screen start={start} />
+        </Activity>
+      </Wrapper>
+    );
+    try {
+      if (phase === 'reveal') {
+        act(() => root.render(page('visible')));
+        act(() => root.render(page('hidden')));
+      }
+      // A concurrent root lets the command settle before passive effects run.
+      // Testing Library's render() flushes them together in act().
+      root.render(page('visible', true));
+      await expect(rejected.promise).resolves.toBe(error);
+      await waitFor(() => expect(container.textContent).toBe(error.message), { container });
+    } finally {
+      root.unmount();
+    }
+  },
+);
 
 it('targets the new binding from a child layout effect before the parent effect runs', async () => {
   const { manager, wrapper, old, next } = await setup();
