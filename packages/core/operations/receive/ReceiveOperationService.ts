@@ -17,10 +17,7 @@ import {
   TokenValidationError,
   UnknownMintError,
 } from '@core/models/Error.ts';
-import {
-  assertSubmittableOutputKeysets,
-  selectActiveOutputKeyset,
-} from '@core/proofs/KeysetSelection.ts';
+import { assertSubmittableOutputKeysets } from '@core/proofs/KeysetSelection.ts';
 import { prepareProofsForReceiving } from '@core/proofs/ProofPreparation.ts';
 import type { MintService } from '@core/services/MintService.ts';
 import { decodeTokenWithKeysets } from '@core/tokens/TokenDecoding.ts';
@@ -32,7 +29,7 @@ import {
   mapProofToCoreProof,
   normalizeMintUrl,
 } from '@core/utils.ts';
-import { MintScopedLock } from '../MintScopedLock.ts';
+import type { MintScopedLock } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
 import {
   createReceiveOperation,
@@ -44,6 +41,7 @@ import {
   type FinalizedReceiveOperation,
   type RolledBackReceiveOperation,
 } from './ReceiveOperation.ts';
+import { ReceivePreparation } from './ReceivePreparation.ts';
 import { prepareReceiveToken } from './prepareReceiveToken.ts';
 import type { ReceiveOperationQueries } from './ReceiveOperationQueries.ts';
 import type { ReceiveRemote, ReceiveRemoteSession } from './ReceiveRemote.ts';
@@ -83,12 +81,12 @@ export interface ReceiveOperationServiceDependencies {
 /** Coordinates preflight, committed transitions, remote effects, and best-effort live events. */
 export class ReceiveOperationService {
   private readonly operationLocks = new OperationIdLock();
-  private readonly mintLock: MintScopedLock;
   private recovering = false;
 
-  constructor(private readonly deps: ReceiveOperationServiceDependencies) {
-    this.mintLock = deps.mintScopedLock ?? new MintScopedLock();
-  }
+  constructor(
+    private readonly deps: ReceiveOperationServiceDependencies,
+    private readonly preparation = new ReceivePreparation(deps),
+  ) {}
 
   /** Validate inputs and sign legacy P2PK proofs in an in-memory draft. Preparation is the first durable Receive state. */
   async init(
@@ -139,35 +137,10 @@ export class ReceiveOperationService {
       const stored = await this.deps.operations.getById(draft.id);
       if (stored && stored.state !== 'init') throw new ReceiveOperationConflictError(draft.id);
       const operation = stored ?? draft;
-      const metadata = await this.deps.mintMetadataRefresh.refreshAndCommitIfStale(
-        operation.mintUrl,
+      const prepared = await this.preparation.withInput(operation, (input) =>
+        this.deps.transactionRunner.run((tx) => tx.perform(prepareReceive, input)),
       );
-      const activeKeys = selectActiveOutputKeyset(
-        operation.mintUrl,
-        operation.unit,
-        metadata.keysets,
-        { allowV3: true },
-      );
-      const seed = await this.deps.loadSeed();
-      const updatedAt = Date.now();
-      const releaseMint = await this.mintLock.acquire(operation.mintUrl);
-      let prepared;
-      try {
-        const preparedInput = { operation, activeKeys, seed, updatedAt };
-        prepared = await this.deps.transactionRunner.run((tx) =>
-          tx.perform(prepareReceive, preparedInput),
-        );
-      } finally {
-        releaseMint();
-      }
-      publications.push(() => this.deps.eventBus.emit('counter:updated', prepared.counter));
-      publications.push(() =>
-        this.deps.eventBus.emit('receive-op:prepared', {
-          mintUrl: prepared.operation.mintUrl,
-          operationId: prepared.operation.id,
-          operation: prepared.operation,
-        }),
-      );
+      publications.push(() => this.preparation.publish(prepared));
       return prepared.operation;
     });
   }
@@ -516,12 +489,6 @@ export class ReceiveOperationService {
   }
 
   private publishRolledBack(publications: Publications, operation: RolledBackReceiveOperation) {
-    publications.push(() =>
-      this.deps.eventBus.emit('receive-op:rolled-back', {
-        mintUrl: operation.mintUrl,
-        operationId: operation.id,
-        operation,
-      }),
-    );
+    publications.push(() => this.preparation.publishRollback(operation));
   }
 }

@@ -17,6 +17,11 @@ import type {
 } from '@core/operations/receive/ReceiveOperation.ts';
 import type { CoreProof } from '@core/types.ts';
 import { getSecretsFromSerializedOutputData } from '@core/utils.ts';
+import {
+  amountsFromReceive,
+  assertPaymentRequestNetAmount,
+} from '../paymentRequestReceive/PaymentRequestReceiveOperation.ts';
+import { assertPaymentRequestChildLink } from '../paymentRequestReceive/PaymentRequestReceiveQueries.ts';
 import type {
   PrepareReceiveInput,
   PrepareReceiveResult,
@@ -99,6 +104,19 @@ export const beginReceiveExecution = defineTransition(
         current.id,
         `Cannot execute Receive in state '${current.state}'`,
       );
+    // Direct execution of an older prepared child must observe the same first-swap limit.
+    const source = current.source?.type === 'payment-request' ? current.source : undefined;
+    const attempt = source
+      ? await tx.paymentRequestReceiveAttempts.getById(source.attemptId)
+      : await tx.paymentRequestReceiveAttempts.getByReceiveOperationId(current.id);
+    if (attempt) await assertPaymentRequestChildLink(tx.receiveOperations, attempt, current);
+    const requestOperationId = source?.requestOperationId ?? attempt?.requestOperationId;
+    if (requestOperationId) {
+      const parent = await tx.paymentRequestReceiveOperations.getById(requestOperationId);
+      if (!parent)
+        throw new ProofValidationError('Payment request receive operation was not found');
+      assertPaymentRequestNetAmount(parent.amount, amountsFromReceive(current).netAmount);
+    }
     assertRequest(current);
     const inactiveKeysetIds = await tx.mintMetadata.findInactiveKeysets(
       current.mintUrl,
@@ -256,7 +274,13 @@ export const cancelReceive = defineTransition(
 export const cleanupReceiveInit = defineTransition(
   async (tx, operationId: string): Promise<void> => {
     const current = await tx.receiveOperations.getById(operationId);
-    if (current?.state === 'init') await tx.receiveOperations.delete(operationId);
+    if (current?.state !== 'init') return;
+    const attempt =
+      current.source?.type === 'payment-request'
+        ? await tx.paymentRequestReceiveAttempts.getById(current.source.attemptId)
+        : await tx.paymentRequestReceiveAttempts.getByReceiveOperationId(operationId);
+    if (attempt && attempt.state !== 'rejected' && attempt.state !== 'finalized') return;
+    await tx.receiveOperations.delete(operationId);
   },
 );
 
