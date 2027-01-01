@@ -186,26 +186,45 @@ it('returns the Mint payment check result even if the passive read fails', async
   const check = await act(() => result.current.checkPayment());
   expect(check.category).toBe('waiting');
   await waitFor(() => expect(result.current.readError).toBe(readError));
-  expect(result.current.operation).toBe(pending);
+  expect(result.current.operation).toEqual(pending);
 });
 
-it('forwards a Melt reclaim reason when a pending payment returns to UNPAID', async () => {
+async function pendingMelt(outcome: 'PAID' | 'UNPAID') {
   const { repo, manager, mintUrl, wrapper } = await wallet();
   const quote = await saveMeltQuote(repo, mintUrl);
   const prepared = await manager.ops.melt.prepare({ quote });
   const response = { ...quote, amount: 8, fee_reserve: 0 };
+  const settled =
+    outcome === 'PAID'
+      ? { ...response, state: outcome, change: [], payment_preimage: 'preimage' }
+      : response;
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json({ ...response, state: 'PENDING' }))
-    .mockResolvedValueOnce(Response.json(response));
-  const pending = await manager.ops.melt.execute(prepared.id);
-  const { result } = renderHook(() => useMeltOperation(pending), { wrapper });
+    .mockResolvedValueOnce(Response.json(settled));
+  const { result } = renderHook(() => useMeltOperation(prepared), { wrapper });
+  const pending = await act(() => result.current.execute());
+  expect(pending.state).toBe('pending');
+  expect(result.current.operation).toEqual(pending);
+  return { manager, result, pending };
+}
 
+it('forwards a Melt reclaim reason when a pending payment returns to UNPAID', async () => {
+  const { manager, result, pending } = await pendingMelt('UNPAID');
   await act(() => result.current.reclaim('payment abandoned'));
   expect(await manager.ops.melt.get(pending.id)).toMatchObject({
     state: 'rolled_back',
     error: 'payment abandoned',
   });
   expect(result.current.operation?.state).toBe('rolled_back');
+});
+
+it('follows a pending Melt through a successful finalize and passive read', async () => {
+  const { manager, result, pending } = await pendingMelt('PAID');
+  const get = vi.spyOn(manager.ops.melt, 'get');
+  await act(() => result.current.finalize());
+  expect(get).toHaveBeenCalledWith(pending.id);
+  expect(result.current.operation?.state).toBe('finalized');
+  expect(result.current.readError).toBeNull();
 });
 
 it('publishes the Mint returned by finalize even when it has the same timestamp', async () => {
@@ -239,4 +258,46 @@ it('applies a Melt event at an equal timestamp without reading storage again', a
     error: 'declined',
   });
   expect(get).not.toHaveBeenCalled();
+});
+
+it('catches a Receive cancellation before the preparing observer subscribes', async () => {
+  const { manager, wrapper, token } = await receiveWallet();
+  const { result } = renderHook(() => useReceiveOperation(), { wrapper, reactStrictMode: true });
+  await act(async () => {
+    const incoming = await result.current.prepare({ token });
+    await manager.ops.receive.cancel(incoming.id);
+  });
+  await waitFor(() => expect(result.current.operation?.state).toBe('rolled_back'));
+});
+
+it('confirms an init Receive deletion after a slower refresh returns its stale record', async () => {
+  const { original, init } = await initReceive();
+  const first = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const peer = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const old = createDeferred<void>();
+  const deleted = createDeferred<void>();
+  original.get
+    .mockImplementationOnce(async (id: string) => {
+      const record = await original.read(id);
+      await old.promise;
+      return record;
+    })
+    .mockImplementation(async (id: string) => {
+      const record = await original.read(id);
+      if (!record) await deleted.promise;
+      return record;
+    });
+  let refresh!: ReturnType<typeof peer.result.current.refresh>;
+  act(() => {
+    refresh = peer.result.current.refresh();
+  });
+  await act(() => first.result.current.cancel());
+  await act(async () => {
+    old.resolve();
+    await refresh;
+  });
+  await act(async () => deleted.resolve());
+  for (const { result } of [first, peer]) {
+    expect(result.current).toMatchObject({ operation: null, isLoading: false, readError: null });
+  }
 });

@@ -1,6 +1,6 @@
 import { MemoryRepositories, type PreparedSendOperation } from '@cashu/coco-core';
 import { act, render, renderHook, waitFor } from '@testing-library/react';
-import { useLayoutEffect } from 'react';
+import { startTransition, useLayoutEffect, useState } from 'react';
 import { expect, it, vi } from 'vitest';
 import { fundedWallet } from '../../test/fundedWallet';
 import { interceptOperationReads } from '../../test/operationReads';
@@ -196,3 +196,48 @@ it('lets prepare select a new Send after an initially missing ID', async () => {
   expect(result.current.operation).toBe(prepared);
   expect(result.current.readError).toBeNull();
 });
+
+it.each(['alone', 'with a peer'])(
+  'keeps the new command lock after a queued transition %s',
+  async (mode: string) => {
+    const { old, next, wrapper, get, read } = await setup();
+    if (mode === 'with a peer') renderHook(() => useSendOperation(next), { wrapper });
+    const gate = createDeferred<void>();
+    let block = true;
+    get.mockImplementation(async (id: string) => {
+      if (block && id === next.id) {
+        block = false;
+        await gate.promise;
+      }
+      return read(id);
+    });
+    let cancel: Promise<void> | undefined;
+    const { result } = renderHook(
+      () => {
+        const [bound, setBound] = useState(old);
+        const send = useSendOperation(bound);
+        const { cancel: cancelSend } = send;
+        useLayoutEffect(() => {
+          if (bound === next) cancel ??= cancelSend();
+        }, [bound, cancelSend]);
+        return { send, setBound };
+      },
+      { wrapper },
+    );
+    let refresh!: ReturnType<typeof result.current.send.refresh>;
+    act(() => {
+      startTransition(() => {
+        refresh = result.current.send.refresh();
+      });
+      result.current.setBound(next);
+    });
+    expect(result.current.send.pending).toBe('cancel');
+    await act(async () => {
+      await expect(result.current.send.refresh()).rejects.toThrow('already in progress');
+      gate.resolve();
+      await Promise.all([refresh, cancel]);
+    });
+    expect(result.current.send.operation?.state).toBe('rolled_back');
+    expect(result.current.send.pending).toBeNull();
+  },
+);

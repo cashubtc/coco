@@ -50,6 +50,14 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
     function release(id: string, entry: Entry<T>) {
       if (entries.get(id) !== entry) return;
       entries.delete(id);
+      // StrictMode reconnects immediately and can reuse the same read. Across
+      // a real gap it may predate a missed event, so reconnect with a new read.
+      const request = entry.read;
+      if (request && !request.confirmDeletion) {
+        queueMicrotask(() => {
+          if (!entry.listeners.size && entry.read === request) entry.read = undefined;
+        });
+      }
       if (!entries.size) {
         unsubscribe?.();
         unsubscribe = undefined;
@@ -78,7 +86,6 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         const operation = await kind.read(manager, id);
         if (entry.read !== request) return;
         if (!operation) {
-          if (before !== entry.snapshot) return;
           if (!request.confirmDeletion) throw new Error(`Operation ${id} not found`);
           // A cancelled init Receive is gone. A new observer of the same ID
           // should start its own read without changing this successful deletion.
@@ -87,16 +94,11 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
           return;
         }
         const current = entry.snapshot.operation;
-        // Preserve an event over an equal legacy Send or Receive read. Mint
-        // and Melt accept timestamp ties in delivery order.
-        if (
-          kind.order === 'revision' &&
-          before !== entry.snapshot &&
-          current &&
-          compare(operation, current) === 0
-        )
-          return;
-        apply(entry, operation, true);
+        // Rechecking a Send or Receive at the same revision and timestamp
+        // keeps the current object. Mint and Melt apply ties in delivery order.
+        const sameRevision =
+          kind.order === 'revision' && current && compare(operation, current) === 0;
+        apply(entry, sameRevision ? current : operation, true);
       } catch (error) {
         if (entry.read !== request || before !== entry.snapshot) return;
         const readError = error instanceof Error ? error : new Error(String(error));
@@ -127,13 +129,16 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
       function subscribe(notify: Listener) {
         if (id === null || local.snapshot === empty) return () => {};
         const latest = getSnapshot();
-        const entry = entries.get(id) ?? local;
+        const shared = entries.get(id);
+        const entry = shared ?? local;
         local = entry;
         entries.set(id, entry);
         unsubscribe ??= kind.listen(manager, observe);
         entry.listeners.add(notify);
         if (latest !== entry.snapshot) publish(entry, latest);
-        if (!initial && !entry.read) void read(entry, id);
+        // Reconcile the gap before subscribing, including work prepared by this
+        // hook and lifecycle changes while React had the observer hidden.
+        if ((!initial || !shared) && !entry.read) void read(entry, id);
 
         return () => {
           entry.listeners.delete(notify);

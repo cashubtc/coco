@@ -36,7 +36,8 @@ type SendProps = {
 };
 
 function SendButton({ mintUrl, id, reportError }: SendProps) {
-  const { operation, isLoading, readError, pending, prepare, execute } = useSendOperation(id);
+  const { operation, isLoading, readError, pending, prepare, execute, refresh } =
+    useSendOperation(id);
 
   if (isLoading) return <p>Loading Send…</p>;
   if (readError && !operation) return <p role="alert">Could not load this Send.</p>;
@@ -53,10 +54,17 @@ function SendButton({ mintUrl, id, reportError }: SendProps) {
 
   return (
     <>
-      {readError && <p role="alert">Showing the last known state.</p>}
+      {readError && (
+        <p role="alert">
+          Showing the last known state.{' '}
+          <button disabled={pending !== null} onClick={() => refresh().catch(reportError)}>
+            Refresh
+          </button>
+        </p>
+      )}
       {operation.state === 'prepared' ? (
         <button
-          disabled={pending !== null}
+          disabled={pending !== null || readError !== null}
           onClick={() => execute({ memo: 'Lunch' }).catch(reportError)}
         >
           Confirm {operation.amount.toString()} {operation.unit}

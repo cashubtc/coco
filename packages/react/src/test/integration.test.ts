@@ -28,6 +28,9 @@ beforeEach(async () => {
 afterEach(async () => {
   cleanup();
   await manager?.dispose();
+  // Commands can settle before their passive reads. A Wallet transaction
+  // waits for outstanding IndexedDB reads before we delete the database.
+  if (repo?.db.isOpen()) await repo.withTransaction(async () => {});
   await repo?.db.delete();
 });
 

@@ -10,6 +10,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { openSession } from '../../test/session';
 import { interceptOperationReads } from '../../test/operationReads';
 import { createDeferred, createHookWrapper } from '../../test/testUtils';
+import { ManagerCtx } from '../contexts/ManagerContext';
 import { ManagerProvider } from '../providers/Manager';
 import { useSendOperation, type SendOperationExecuteResult } from './useSendOperation';
 
@@ -363,4 +364,49 @@ it('keeps an event that arrives before the initial read fails', async () => {
   expect(result.current.operation).toEqual(operation);
   expect(result.current.readError).toBeNull();
   expect(result.current.isLoading).toBe(false);
+});
+
+it.each(['an object', 'a loading ID'])(
+  'reconciles %s after the only observer missed an event while hidden',
+  async (source: string) => {
+    const { manager, prepared, wrapper, delayRead } = await wallet();
+    const gate = source === 'a loading ID' ? delayRead() : undefined;
+    function Observer() {
+      const { operation } = useSendOperation(gate ? prepared.id : prepared);
+      return <output>{operation?.state}</output>;
+    }
+    const page = (mode: 'visible' | 'hidden') => (
+      <Activity mode={mode}>
+        <Observer />
+      </Activity>
+    );
+    const view = render(page('visible'), { wrapper });
+    if (gate) await gate.started;
+    view.rerender(page('hidden'));
+    await act(() => manager.ops.send.execute(prepared.id));
+    view.rerender(page('visible'));
+    if (gate) await act(async () => gate.release());
+    await waitFor(() => expect(view.container.textContent).toBe('pending'));
+  },
+);
+
+it('isolates stores even when a custom context provider replaces its Manager in place', async () => {
+  const a = await wallet();
+  const b = await wallet(4);
+  let manager = a.manager;
+  const { result, rerender } = renderHook(() => useSendOperation(a.prepared.id), {
+    wrapper: ({ children }) => (
+      <ManagerCtx.Provider
+        value={{ manager, ready: true, error: null, waitUntilReady: async () => manager }}
+      >
+        {children}
+      </ManagerCtx.Provider>
+    ),
+  });
+  await waitFor(() => expect(result.current.operation).toEqual(a.prepared));
+  manager = b.manager;
+  rerender();
+  await waitFor(() => expect(result.current.operation).toEqual(b.prepared));
+  await act(() => a.manager.ops.send.execute(a.prepared.id));
+  expect(result.current.operation).toEqual(b.prepared);
 });

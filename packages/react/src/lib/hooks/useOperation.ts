@@ -31,46 +31,52 @@ export function useOperation<
     pending: Command | null;
   };
   const bindingId = typeof binding === 'string' ? binding : (binding?.id ?? null);
+  // Local to this binding. Both the lock and the observer change synchronously
+  // so commands can be chained before React commits (await prepare(); execute()).
   function fromBinding() {
-    const selection: Selection = {
+    let selection: Selection = {
       observer: store.observer(bindingId, typeof binding === 'string' ? null : (binding ?? null)),
       pending: null,
     };
-    return { bindingId, selection, active: { current: selection } };
+    let notify: (() => void) | undefined;
+    return {
+      bindingId,
+      store,
+      getSelection: () => selection,
+      select(next: Selection) {
+        selection = next;
+        notify?.();
+      },
+      subscribe(listener: () => void) {
+        notify = listener;
+        return () => {
+          notify = undefined;
+        };
+      },
+    };
   }
 
-  // Retarget during render so even a child's layout effect gets commands for
-  // the new ID. An abandoned render can't change the active binding.
+  // Retarget during render so a child layout effect sees the new ID. Command
+  // updates stay out of this state queue, even when React replays a transition.
   const [state, setState] = useState(fromBinding);
-  const target = state.bindingId === bindingId ? state : fromBinding();
+  const target = state.bindingId === bindingId && state.store === store ? state : fromBinding();
   if (state !== target) setState(target);
-  const { active, selection } = target;
-
-  // Commands can be chained before React commits, e.g. await prepare(); execute().
-  // Keep the synchronous lock with its binding, including across A -> B -> A.
-  const select = useCallback(
-    (next: Selection) => {
-      active.current = next;
-      setState((previous) =>
-        previous.active === active ? { ...previous, selection: next } : previous,
-      );
-    },
-    [active],
-  );
+  const { getSelection, select } = target;
+  const selection = useSyncExternalStore(target.subscribe, getSelection, getSelection);
 
   const run = useCallback(
     async <Result>(name: Command, action: (running: Selection) => Promise<Result>) => {
-      const previous = active.current;
+      const previous = getSelection();
       if (previous.pending !== null) throw new Error('Operation already in progress');
       const running = { ...previous, pending: name };
       select(running);
       try {
         return await action(running);
       } finally {
-        if (active.current === running) select(previous);
+        if (getSelection() === running) select(previous);
       }
     },
-    [active, select],
+    [getSelection, select],
   );
 
   const reset = useCallback(() => {
@@ -85,7 +91,7 @@ export function useOperation<
       run('prepare', async (running) => {
         const operation = await ops.prepare(input);
         store.observe(operation);
-        if (active.current === running) {
+        if (getSelection() === running) {
           select({
             observer: store.observer(operation.id, operation),
             pending: null,
@@ -93,34 +99,31 @@ export function useOperation<
         }
         return operation;
       }),
-    [active, ops, run, select, store],
+    [getSelection, ops, run, select, store],
   );
 
-  const actions = useMemo(
-    () =>
-      bindActions(
-        ops,
-        (name, command, options) =>
-          (...args) =>
-            run(name, async ({ observer }) => {
-              const operation = observer.getSnapshot().operation;
-              if (!operation) throw new Error(`No current operation available for ${name}`);
+  const actions = useMemo(() => {
+    const bind: BindAction<T, keyof Actions & string> =
+      (name, command, options) =>
+      (...args) =>
+        run(name, async ({ observer }) => {
+          const operation = observer.getSnapshot().operation;
+          if (!operation) throw new Error(`No current operation available for ${name}`);
 
-              // Settle against the original observer even if the caller moves on.
-              // Passive reads never delay or replace the command's own outcome.
-              try {
-                const result = await command.call(ops, operation.id, ...args);
-                if (options?.record) observer.update(options.record(result));
-                else observer.reread(options?.deletes?.(operation));
-                return result;
-              } catch (error) {
-                observer.reread();
-                throw error;
-              }
-            }),
-      ),
-    [bindActions, ops, run],
-  );
+          // Settle against the original observer even if the caller moves on.
+          // Passive reads never delay or replace the command's own outcome.
+          try {
+            const result = await command.call(ops, operation.id, ...args);
+            if (options?.record) observer.update(options.record(result));
+            else observer.reread(options?.deletes?.(operation));
+            return result;
+          } catch (error) {
+            observer.reread();
+            throw error;
+          }
+        });
+    return bindActions(ops, bind);
+  }, [bindActions, ops, run]);
 
   const { subscribe, getSnapshot } = selection.observer;
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

@@ -42,6 +42,11 @@ Depending on the state, it can contact the mint and advance the operation.
 
 Components following the same kind and ID on one Manager share the record
 and lifecycle updates. Concurrent observers join an initial read in progress.
+The first observer reads the local record when it subscribes, even if a
+supplied operation is already visible. This picks up changes that happened
+before the subscription or while React had the last observer hidden.
+The visible record stays in place during this read.
+
 Each hook owns its selection and `pending`. For example, `pending === 'execute'`
 means this hook is running `execute()`. A Send may remain in
 `operation.state === 'pending'` long after that command returns.
