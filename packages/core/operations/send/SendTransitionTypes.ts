@@ -10,6 +10,7 @@ import type {
   RolledBackSendOperation,
   RollingBackSendOperation,
 } from './SendOperation.ts';
+import type { SendAuthorization } from './SendSwap.ts';
 
 export interface PrepareSendInput {
   operation: InitSendOperation;
@@ -50,6 +51,7 @@ export interface ExecuteExactSendResult {
 }
 
 export interface BeginSendExecutionInput {
+  authorization?: SendAuthorization;
   operationId: string;
   updatedAt: number;
   /** Normalized before entering the retried transaction. */
@@ -57,6 +59,7 @@ export interface BeginSendExecutionInput {
 }
 
 export interface ClaimSendRecoveryInput {
+  expected?: ExecutingSendOperation;
   operationId: string;
   expectedRevision: number;
   updatedAt: number;
@@ -87,6 +90,7 @@ export interface BeginSendExecutionResult {
 }
 
 export interface ApplySendResultInput {
+  expected?: ExecutingSendOperation;
   operationId: string;
   updatedAt: number;
   keepProofs: CoreProof[];
@@ -105,6 +109,7 @@ export interface ApplySendResult {
 }
 
 export interface FailSendExecutionInput {
+  expected?: ExecutingSendOperation;
   operationId: string;
   expectedRevision: number;
   updatedAt: number;
@@ -179,6 +184,7 @@ export interface BeginSendReclaimResult {
 }
 
 export interface CompleteSendReclaimInput {
+  expected?: RollingBackSendOperation;
   operationId: string;
   updatedAt: number;
   reason: string;
@@ -194,6 +200,7 @@ export interface CompleteSendReclaimResult {
 }
 
 export interface AbandonSendReclaimInput {
+  expected?: RollingBackSendOperation;
   operationId: string;
   /** Revision of the `rolling_back` record whose mint evidence justified the abandonment. */
   expectedRevision: number;

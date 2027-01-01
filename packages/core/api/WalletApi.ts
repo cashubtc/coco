@@ -16,6 +16,7 @@ import type { BalanceQueries } from '../proofs/BalanceQueries.ts';
 import { WalletBalancesApi } from './WalletBalancesApi.ts';
 import type { SweepReport } from '../models/Sweep.ts';
 import { ProofValidationError } from '../models/Error.ts';
+import { bearerTokenProof } from '../tokens/BearerToken.ts';
 import { normalizeMintUrl } from '../utils.ts';
 import { normalizeUnitList } from '../amounts.ts';
 import { normalizeKeysetUnit } from '../proofs/KeysetSelection.ts';
@@ -173,13 +174,14 @@ export class WalletApi {
   }
 
   /**
-   * Encode a token to a string.
+   * Encode a token to a string. For v3 bearer proofs, include the transferable spending key
+   * and omit transaction witnesses. Other v3 spending conditions are unsupported.
    * @param token - The token to encode
    * @param opts - Optional encoding options
    * @returns Encoded token string
    */
   encodeToken(token: Token, opts?: { removeDleq?: boolean }): string {
-    return getEncodedToken(token, opts);
+    return getEncodedToken({ ...token, proofs: token.proofs.map(bearerTokenProof) }, opts);
   }
 
   /**

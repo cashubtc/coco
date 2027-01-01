@@ -29,9 +29,9 @@ import type {
 import {
   assertSameReceiveRequest,
   authorizedInputs,
-  withoutV3Witness,
   type ReceiveAuthorization,
 } from './ReceiveSwap.ts';
+import { withoutV3Witness } from '../Swap.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
 import { defineTransition } from '../../transactions/Transition.ts';
 

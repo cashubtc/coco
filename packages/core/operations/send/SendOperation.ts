@@ -33,6 +33,7 @@ export type SendOperationState =
 import type { Amount, Token } from '@cashu/cashu-ts';
 import { getSecretsFromSerializedOutputData, type SerializedOutputData } from '../../utils';
 import { normalizeUnit, type UnitAmount } from '../../amounts.ts';
+import type { SwapWitnesses } from '../Swap.ts';
 import type { SendMethod, SendMethodData } from './SendMethodHandler';
 
 // ============================================================================
@@ -89,8 +90,17 @@ interface SendOperationBase<M extends SendMethod = SendMethod> {
   /** Reclaim's separate output plan; never replaces the original Send request. */
   reclaimData?: {
     inputProofSecrets: string[];
-    outputData: SerializedOutputData;
+    outputData: SendSwapPlan;
   };
+}
+
+export interface SendSwapPlan extends SerializedOutputData {
+  /**
+   * Ordered by inputProofSecrets. Only reclaim writes an explicit null after allocation,
+   * since it stays rolling_back both before and after signing. Missing v3 witnesses on
+   * recovery never permit signing again.
+   */
+  witnesses?: SwapWitnesses | null;
 }
 
 /**
@@ -117,7 +127,7 @@ interface PreparedData {
    * - Blinding factors
    * - Secrets (for deriving proof secrets)
    */
-  outputData?: SerializedOutputData;
+  outputData?: SendSwapPlan;
 }
 
 /**

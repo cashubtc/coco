@@ -1,6 +1,7 @@
 import {
   Amount,
   deriveKeysetId,
+  getDecodedToken,
   getEncodedToken,
   OutputData,
   type OutputDataCreator,
@@ -148,6 +149,19 @@ describe('initializeCoco', () => {
       meltSettlementProcessor: { disabled: true },
     },
   } satisfies Pick<CocoConfig, 'watchers' | 'processors'>;
+
+  it('encodes only transferable v3 bearer authority', async () => {
+    const { wallet } = await createManager({ ...baseConfig, ...disabledRuntime });
+    const { bearer, receiver } = v3Proofs();
+    const token = { mint: bearer.mintUrl, unit: 'sat', proofs: [{ ...bearer, witness: 'stale' }] };
+    const encoded = wallet.encodeToken(token);
+    expect(encoded).toStartWith('cashuB');
+    const [proof] = getDecodedToken(encoded, [bearer.id]).proofs;
+    expect(proof?.spend_info).toEqual(bearer.spend_info);
+    expect(proof?.witness).toBeUndefined();
+    const ambiguous = { ...bearer, spend_info: { ...receiver.spend_info, ...bearer.spend_info } };
+    expect(() => wallet.encodeToken({ ...token, proofs: [ambiguous] })).toThrow('bearer');
+  });
 
   function makeOutput(marker: string, id = keysetId): OutputDataLike {
     return {

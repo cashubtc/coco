@@ -1,15 +1,18 @@
 import {
   OutputData,
+  isBlsKeyset,
   type OutputDataCreator,
   type Proof,
   type Token,
   type ProofState as CashuProofState,
 } from '@cashu/cashu-ts';
+import { bearerTokenProof } from '@core/tokens/BearerToken.ts';
 import type { MintService } from '@core/services/MintService.ts';
 import type { ProofQueries } from '@core/proofs/ProofQueries.ts';
 import {
   assertSubmittableOutputKeysets,
   createKeyChain,
+  getOutputKeysetIds,
   selectActiveOutputKeyset,
 } from '@core/proofs/KeysetSelection.ts';
 import { feeCoveredSendAmount } from '@core/proofs/ProofSelection.ts';
@@ -17,6 +20,7 @@ import type { MintMetadata } from '@core/mints/MintMetadata.ts';
 import {
   applySendResult,
   beginSendExecution,
+  claimSendReclaim,
   cancelPreparedSend,
   executeExactSend,
   failSendExecution,
@@ -33,7 +37,6 @@ import {
 
 import type {
   ApplySendResult,
-  BeginSendReclaimResult,
   CancelPreparedSendResult,
   ExecuteExactSendResult,
   CompletePendingSendInput,
@@ -82,7 +85,23 @@ import { OperationIdLock } from '../OperationIdLock';
 import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 import type { SendOperationQueries } from './SendOperationQueries.ts';
 import type { SendRemote, SendRemoteSession } from './SendRemote.ts';
+import { signSendSwap } from './SendSwap.ts';
 import { canCompleteWithInput, sendOutputPolicy } from './SendValidation.ts';
+
+// SDK, storage and transport errors can echo private request material. Keep legacy diagnostics
+// for established flows, and expose only a category or mint code for v3.
+function sendErrorDetail(operation: SendOperation, error: unknown): string {
+  if (
+    (operation.state !== 'init' &&
+      (operation.outputData?.witnesses ||
+        getOutputKeysetIds(operation.outputData, operation.reclaimData?.outputData).some(
+          isBlsKeyset,
+        ))) ||
+    ('token' in operation && operation.token?.proofs.some(({ id }) => isBlsKeyset(id)))
+  )
+    return error instanceof MintOperationError ? `Mint error ${error.code}` : 'Send failed';
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** Informational observation target; applying evidence always rechecks the persisted Send. */
 export interface SendProofObservationTarget {
@@ -414,14 +433,23 @@ export class SendOperationService {
       operation.outputData,
     );
     const remote = this.remote.open(metadata, operation.unit);
-    const updatedAt = Date.now();
-    const memo = options?.memo ? this.normalizeMemo(options.memo) : undefined;
+    const executingInput = {
+      operationId: operation.id,
+      memo: options?.memo ? this.normalizeMemo(options.memo) : undefined,
+      // Legacy-only mints need no extra proof read before execution.
+      authorization: metadata.keysets.some(({ id }) => isBlsKeyset(id))
+        ? await signSendSwap(
+            operation,
+            await this.proofQueries.getProofsBySecrets(
+              operation.mintUrl,
+              operation.inputProofSecrets,
+            ),
+          )
+        : undefined,
+      updatedAt: Date.now(),
+    };
     const begun = await this.transactionRunner.run((tx) =>
-      tx.perform(beginSendExecution, {
-        operationId: operation.id,
-        updatedAt,
-        memo,
-      }),
+      tx.perform(beginSendExecution, executingInput),
     );
     return this.submitPersistedSwap(begun.operation, begun.request, remote, 'initial');
   }
@@ -443,10 +471,11 @@ export class SendOperationService {
       const updatedAt = Date.now();
       const failed = await this.transactionRunner.run((tx) =>
         tx.perform(failSendExecution, {
+          expected: operation,
           operationId: operation.id,
           expectedRevision: operation.revision ?? 0,
           updatedAt,
-          error: error.message,
+          error: sendErrorDetail(operation, error),
         }),
       );
       return { status: 'FAILED', result: failed, error };
@@ -461,7 +490,7 @@ export class SendOperationService {
     });
     const token: Token = {
       mint: request.mintUrl,
-      proofs: result.send,
+      proofs: result.send.map(bearerTokenProof),
       unit: request.unit,
       ...(operation.executionMemo ? { memo: operation.executionMemo } : {}),
     };
@@ -469,6 +498,7 @@ export class SendOperationService {
     const appliedAt = Date.now();
     const applied = await this.transactionRunner.run((tx) =>
       tx.perform(applySendResult, {
+        expected: operation,
         operationId: operation.id,
         updatedAt: appliedAt,
         keepProofs,
@@ -712,7 +742,7 @@ export class SendOperationService {
           } catch (resolveError) {
             this.logger?.warn('Could not settle a failed Send reclaim; leaving it for recovery', {
               operationId,
-              error: resolveError instanceof Error ? resolveError.message : String(resolveError),
+              error: sendErrorDetail(begun.operation, resolveError),
             });
           }
         }
@@ -755,7 +785,7 @@ export class SendOperationService {
   private async beginReclaim(
     operation: PendingSendOperation | RollingBackSendOperation,
     metadata: MintMetadata,
-  ): Promise<BeginSendReclaimResult> {
+  ) {
     const updatedAt = Date.now();
     const activeKeys = selectActiveOutputKeyset(
       operation.mintUrl,
@@ -769,6 +799,7 @@ export class SendOperationService {
     const begun = await this.transactionRunner.run(async (tx) => {
       if (operation.state === 'rolling_back') {
         await tx.perform(abandonSendReclaim, {
+          expected: operation,
           operationId: operation.id,
           expectedRevision: operation.revision ?? 0,
           updatedAt,
@@ -787,7 +818,22 @@ export class SendOperationService {
         operationId: operation.id,
       });
     }
-    return begun;
+    return this.claimReclaim(begun.operation, begun.inputProofs);
+  }
+
+  private async claimReclaim(operation: RollingBackSendOperation, inputProofs: Proof[]) {
+    const plan = operation.reclaimData;
+    if (
+      !plan ||
+      (plan.outputData.witnesses === undefined && !inputProofs.some(({ id }) => isBlsKeyset(id)))
+    )
+      return { operation, inputProofs };
+    const authorization =
+      plan.outputData.witnesses === null ? await signSendSwap(operation, inputProofs) : undefined;
+    const updatedAt = Date.now();
+    return this.transactionRunner.run((tx) =>
+      tx.perform(claimSendReclaim, { expected: operation, authorization, updatedAt }),
+    );
   }
 
   /** Submit the committed reclaim request, if the reclaim has one, and apply the result. */
@@ -814,6 +860,7 @@ export class SendOperationService {
     });
     return this.transactionRunner.run((tx) =>
       tx.perform(completeSendReclaim, {
+        expected: operation,
         operationId: operation.id,
         updatedAt,
         reason,
@@ -883,9 +930,15 @@ export class SendOperationService {
       if (!options.replayStoredRequest) {
         return { status: 'unresolved', reason: 'request_not_replayed' };
       }
+      const claimed = await this.claimReclaim(operation, inputProofs);
       return {
         status: 'rolled_back',
-        result: await this.submitSendReclaim(operation, inputProofs, remote, reason),
+        result: await this.submitSendReclaim(
+          claimed.operation,
+          claimed.inputProofs,
+          remote,
+          reason,
+        ),
       };
     }
     if (!allSpent) {
@@ -899,6 +952,7 @@ export class SendOperationService {
       const updatedAt = Date.now();
       const result = await this.transactionRunner.run(async (tx) => {
         await tx.perform(abandonSendReclaim, {
+          expected: operation,
           operationId: operation.id,
           expectedRevision: operation.revision ?? 0,
           updatedAt,
@@ -1042,7 +1096,7 @@ export class SendOperationService {
         } catch (e) {
           this.logger?.error('Error recovering executing operation', {
             operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
+            error: sendErrorDetail(op, e),
           });
         }
       }
@@ -1056,7 +1110,7 @@ export class SendOperationService {
         } catch (e) {
           this.logger?.error('Error checking pending operation', {
             operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
+            error: sendErrorDetail(op, e),
           });
         }
       }
@@ -1069,7 +1123,7 @@ export class SendOperationService {
         } catch (e) {
           this.logger?.error('Error recovering rolling_back operation', {
             operationId: op.id,
-            error: e instanceof Error ? e.message : String(e),
+            error: sendErrorDetail(op, e),
           });
         }
         rollingBackCount++;
@@ -1171,15 +1225,23 @@ export class SendOperationService {
     const allUnspent = inputStates.every((state) => state.state === 'UNSPENT');
     const allSpent = inputStates.every((state) => state.state === 'SPENT');
 
+    if (!allUnspent && !allSpent) {
+      this.logger?.warn('Executing Send outcome remains ambiguous; preserving recovery material', {
+        operationId: latest.id,
+      });
+      return;
+    }
+
+    const claimedAt = Date.now();
+    const claimed = await this.transactionRunner.run((tx) =>
+      tx.perform(claimSendRecovery, {
+        expected: latest,
+        operationId: latest.id,
+        expectedRevision: latest.revision ?? 0,
+        updatedAt: claimedAt,
+      }),
+    );
     if (allUnspent) {
-      const claimedAt = Date.now();
-      const claimed = await this.transactionRunner.run((tx) =>
-        tx.perform(claimSendRecovery, {
-          operationId: latest.id,
-          expectedRevision: latest.revision ?? 0,
-          updatedAt: claimedAt,
-        }),
-      );
       const outcome = await this.submitPersistedSwap(
         claimed.operation,
         claimed.request,
@@ -1198,21 +1260,6 @@ export class SendOperationService {
       return;
     }
 
-    if (!allSpent) {
-      this.logger?.warn('Executing Send outcome remains ambiguous; preserving recovery material', {
-        operationId: latest.id,
-      });
-      return;
-    }
-
-    const claimedAt = Date.now();
-    const claimed = await this.transactionRunner.run((tx) =>
-      tx.perform(claimSendRecovery, {
-        operationId: latest.id,
-        expectedRevision: latest.revision ?? 0,
-        updatedAt: claimedAt,
-      }),
-    );
     const recoveryOperation = claimed.operation;
 
     const outputSecrets = getSecretsFromSerializedOutputData(recoveryOperation.outputData!);
@@ -1254,13 +1301,16 @@ export class SendOperationService {
     );
     const token: Token = {
       mint: recoveryOperation.mintUrl,
-      proofs: outputSecrets.sendSecrets.map((secret) => recoveredBySecret.get(secret)!),
+      proofs: outputSecrets.sendSecrets.map((secret) =>
+        bearerTokenProof(recoveredBySecret.get(secret)!),
+      ),
       unit: recoveryOperation.unit,
       ...(recoveryOperation.executionMemo ? { memo: recoveryOperation.executionMemo } : {}),
     };
     const appliedAt = Date.now();
     const applied = await this.transactionRunner.run((tx) =>
       tx.perform(applySendResult, {
+        expected: recoveryOperation,
         operationId: recoveryOperation.id,
         updatedAt: appliedAt,
         keepProofs,
