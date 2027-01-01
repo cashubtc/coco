@@ -4,10 +4,34 @@ import type {
   PaymentRequestReceiveOperationRepository,
 } from '@core/repositories';
 import type {
+  PaymentRequestReceiveAttempt,
   ParsedPaymentRequestPayload,
   PaymentRequestReceiveOperation,
   PaymentRequestReceiveSource,
 } from './PaymentRequestReceiveOperation.ts';
+import type { ReceiveOperation } from '../receive/ReceiveOperation.ts';
+
+/** Old wallets can have only one side of the link. Never adopt another payment's child. */
+export async function assertPaymentRequestChildLink(
+  children: { getById(id: string): Promise<ReceiveOperation | null> },
+  attempt: PaymentRequestReceiveAttempt,
+  child: ReceiveOperation,
+) {
+  const source = child.source;
+  if (
+    source?.type === 'payment-request' &&
+    (source.attemptId !== attempt.id || source.requestOperationId !== attempt.requestOperationId)
+  ) {
+    throw new PaymentRequestError('Receive child belongs to a different payment request attempt');
+  }
+  if (
+    attempt.receiveOperationId &&
+    attempt.receiveOperationId !== child.id &&
+    (await children.getById(attempt.receiveOperationId))
+  ) {
+    throw new PaymentRequestError('Payment request attempt is linked to another Receive child');
+  }
+}
 
 type DeliveryReader = {
   paymentRequestReceiveOperations: Pick<

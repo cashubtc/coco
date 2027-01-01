@@ -299,6 +299,47 @@ export function runReceiveRecoveryTests(
       }, 30000);
     }
 
+    it('leaves a legacy child untouched when its attempt belongs to another request', async () => {
+      const { manager, incoming, request, payload, repositories, wire, restart } =
+        await paymentRequest();
+      const other = await incoming.create({ amount: 7, unit, mints: [mintUrl] });
+      const prepared = await manager.ops.receive.prepare({ token: payload });
+      await repositories.receiveOperationRepository.update({
+        ...prepared,
+        source: {
+          type: 'payment-request',
+          requestOperationId: request.id,
+          attemptId: 'legacy',
+          transport: 'inband',
+        },
+      });
+      await repositories.paymentRequestReceiveAttemptRepository.create({
+        id: 'legacy',
+        requestOperationId: other.id,
+        requestId: other.requestId,
+        transport: 'inband',
+        payloadHash: 'legacy',
+        mintUrl,
+        unit,
+        grossAmount: prepared.amount,
+        state: 'validating',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+
+      const { manager: reopened, repositories: store } = await restart();
+      expect((await store.paymentRequestReceiveAttemptRepository.getById('legacy'))?.state).toBe(
+        'validating',
+      );
+      await expect(reopened.ops.receive.execute(prepared.id)).rejects.toThrow(
+        'different payment request',
+      );
+      expect((await reopened.ops.receive.get(prepared.id))?.state).toBe('prepared');
+      expect((await reopened.paymentRequests.incoming.get(other.id))?.state).toBe('active');
+      expect(wire.swaps).toHaveLength(0);
+      expect(await spendable(reopened)).toBe('0');
+    }, 30000);
+
     it('accepts redelivery after restart when both the legacy child and payload are missing', async () => {
       const { request, repositories, wire, restart, payload } = await paymentRequest();
       const source = { transport: 'post' as const, transportMessageId: 'old-delivery' };

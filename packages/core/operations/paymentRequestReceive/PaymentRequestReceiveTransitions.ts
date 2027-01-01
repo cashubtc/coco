@@ -16,7 +16,11 @@ import type {
   PaymentRequestReceiveAttempt,
   PaymentRequestReceiveOperation,
 } from './PaymentRequestReceiveOperation.ts';
-import { locateDelivery, type PaymentRequestDelivery } from './PaymentRequestReceiveQueries.ts';
+import {
+  assertPaymentRequestChildLink,
+  locateDelivery,
+  type PaymentRequestDelivery,
+} from './PaymentRequestReceiveQueries.ts';
 
 export const createPaymentRequestReceive = defineTransition(
   async (tx, operation: PaymentRequestReceiveOperation & { requestId: string }) => {
@@ -138,6 +142,7 @@ export const loadPaymentRequestAttempt = defineTransition(async (tx, input: Atte
     !linked && input.findLegacyChild
       ? await tx.receiveOperations.getByPaymentRequestAttemptId(attempt.id)
       : linked;
+  if (child) await assertPaymentRequestChildLink(tx.receiveOperations, attempt, child);
   return { attempt, operation, child };
 });
 

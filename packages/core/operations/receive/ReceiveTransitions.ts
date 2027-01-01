@@ -1,10 +1,6 @@
 import { Amount, isBlsKeyset, sumProofs } from '@cashu/cashu-ts';
 import { normalizeUnit } from '@core/amounts.ts';
 import {
-  amountsFromReceive,
-  assertPaymentRequestNetAmount,
-} from '../paymentRequestReceive/PaymentRequestReceiveOperation.ts';
-import {
   OutputKeysetInactiveError,
   ProofValidationError,
   ReceiveOperationConflictError,
@@ -21,6 +17,11 @@ import type {
 } from '@core/operations/receive/ReceiveOperation.ts';
 import type { CoreProof } from '@core/types.ts';
 import { getSecretsFromSerializedOutputData } from '@core/utils.ts';
+import {
+  amountsFromReceive,
+  assertPaymentRequestNetAmount,
+} from '../paymentRequestReceive/PaymentRequestReceiveOperation.ts';
+import { assertPaymentRequestChildLink } from '../paymentRequestReceive/PaymentRequestReceiveQueries.ts';
 import type {
   PrepareReceiveInput,
   PrepareReceiveResult,
@@ -104,11 +105,12 @@ export const beginReceiveExecution = defineTransition(
         `Cannot execute Receive in state '${current.state}'`,
       );
     // Direct execution of an older prepared child must observe the same first-swap limit.
-    const requestOperationId =
-      current.source?.type === 'payment-request'
-        ? current.source.requestOperationId
-        : (await tx.paymentRequestReceiveAttempts.getByReceiveOperationId(current.id))
-            ?.requestOperationId;
+    const source = current.source?.type === 'payment-request' ? current.source : undefined;
+    const attempt = source
+      ? await tx.paymentRequestReceiveAttempts.getById(source.attemptId)
+      : await tx.paymentRequestReceiveAttempts.getByReceiveOperationId(current.id);
+    if (attempt) await assertPaymentRequestChildLink(tx.receiveOperations, attempt, current);
+    const requestOperationId = source?.requestOperationId ?? attempt?.requestOperationId;
     if (requestOperationId) {
       const parent = await tx.paymentRequestReceiveOperations.getById(requestOperationId);
       if (!parent)
