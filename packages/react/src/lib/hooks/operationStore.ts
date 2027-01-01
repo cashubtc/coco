@@ -10,6 +10,7 @@ export interface OperationRecord {
 
 interface OperationKind<T> {
   order: 'revision' | 'updatedAt';
+  canBeDeleted?(record: T): boolean;
   read(manager: Manager, id: string): Promise<T | null>;
   listen(manager: Manager, observe: (record: T) => void): () => void;
 }
@@ -23,8 +24,10 @@ interface Snapshot<T> {
 interface Entry<T> {
   snapshot: Snapshot<T>;
   listeners: Set<Listener>;
-  read?: { confirmDeletion: boolean };
+  read?: { subscribed: boolean };
 }
+
+class MissingOperationError extends Error {}
 
 const empty = { operation: null, isLoading: false, readError: null };
 
@@ -53,9 +56,9 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
       // StrictMode reconnects immediately and can reuse the same read. Across
       // a real gap it may predate a missed event, so reconnect with a new read.
       const request = entry.read;
-      if (request && !request.confirmDeletion) {
+      if (request) {
         queueMicrotask(() => {
-          if (!entry.listeners.size && entry.read === request) entry.read = undefined;
+          if (!entry.listeners.size) request.subscribed = false;
         });
       }
       if (!entries.size) {
@@ -76,24 +79,23 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
       if (entry) apply(entry, operation);
     }
 
-    // A newer command can supersede an in-flight read. If a cancellation
-    // deleted the record, its replacement read can still confirm the deletion.
-    async function read(entry: Entry<T>, id: string, confirmDeletion = false) {
-      const request = { confirmDeletion: confirmDeletion || !!entry.read?.confirmDeletion };
+    async function read(entry: Entry<T>, id: string) {
+      const request = { subscribed: entry.listeners.size > 0 };
       entry.read = request;
       const before = entry.snapshot;
       try {
         const operation = await kind.read(manager, id);
-        if (entry.read !== request) return;
-        if (!operation) {
-          if (!request.confirmDeletion) throw new Error(`Operation ${id} not found`);
-          // A cancelled init Receive is gone. A new observer of the same ID
-          // should start its own read without changing this successful deletion.
+        // A missing legacy Receive draft confirms deletion, even if another
+        // read started or failed in the meantime. A new ID has no such record.
+        const current = entry.snapshot.operation;
+        if (!operation && current && kind.canBeDeleted?.(current)) {
+          entry.read = undefined;
           release(id, entry);
           publish(entry, empty);
           return;
         }
-        const current = entry.snapshot.operation;
+        if (entry.read !== request) return;
+        if (!operation) throw new MissingOperationError(`Operation ${id} not found`);
         // Rechecking a Send or Receive at the same revision and timestamp
         // keeps the current object. Mint and Melt apply ties in delivery order.
         const sameRevision =
@@ -122,13 +124,26 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         if (!shared || shared === local) return local.snapshot;
         const current = shared.snapshot.operation;
         const previous = local.snapshot.operation;
+        // A fresh observer may already have confirmed that a draft disappeared
+        // while this one was hidden. Keep its missing-ID error separate.
+        if (
+          !current &&
+          previous &&
+          kind.canBeDeleted?.(previous) &&
+          shared.snapshot.readError instanceof MissingOperationError
+        ) {
+          return empty;
+        }
         if (previous && (!current || compare(previous, current) > 0)) return local.snapshot;
         return shared.snapshot;
       }
 
       function subscribe(notify: Listener) {
-        if (id === null || local.snapshot === empty) return () => {};
         const latest = getSnapshot();
+        if (id === null || latest === empty) {
+          local.snapshot = empty;
+          return () => {};
+        }
         const shared = entries.get(id);
         const entry = shared ?? local;
         local = entry;
@@ -138,7 +153,7 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         if (latest !== entry.snapshot) publish(entry, latest);
         // Reconcile the gap before subscribing, including work prepared by this
         // hook and lifecycle changes while React had the observer hidden.
-        if ((!initial || !shared) && !entry.read) void read(entry, id);
+        if ((!initial || !shared) && !entry.read?.subscribed) void read(entry, id);
 
         return () => {
           entry.listeners.delete(notify);
@@ -149,12 +164,15 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
       // Commands may finish before React subscribes (await prepare(); execute())
       // or after this observer leaves while another one still follows the ID.
       function update(operation: T) {
-        if (local.snapshot !== empty) apply(entries.get(operation.id) ?? local, operation, true);
+        if (local.snapshot === empty) return;
+        // A delayed refresh may return a deleted draft. It cannot seed a new
+        // subscription after its original observers have all left.
+        const entry = kind.canBeDeleted?.(operation) ? local : (entries.get(operation.id) ?? local);
+        apply(entry, operation, true);
       }
 
-      function reread(confirmDeletion = false) {
-        if (id !== null && local.snapshot !== empty)
-          void read(entries.get(id) ?? local, id, confirmDeletion);
+      function reread() {
+        if (id !== null && local.snapshot !== empty) void read(entries.get(id) ?? local, id);
       }
 
       return { getSnapshot, subscribe, update, reread };

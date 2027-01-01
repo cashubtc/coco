@@ -14,6 +14,7 @@ export type UseReceiveOperationResult = OperationHookResult<ReceiveOps, Action>;
 
 const getStore = createOperationStore<ReceiveOperation>({
   order: 'revision',
+  canBeDeleted: (operation) => operation.state === 'init',
   read: (manager, id) => manager.ops.receive.get(id),
   listen(manager, observe) {
     const events = [
@@ -28,9 +29,9 @@ const getStore = createOperationStore<ReceiveOperation>({
 
 function bindActions(ops: ReceiveOps, bind: BindAction<ReceiveOperation, Action>) {
   return {
-    execute: bind('execute', ops.execute, { record: (operation) => operation }),
-    refresh: bind('refresh', ops.refresh, { record: (operation) => operation }),
-    cancel: bind('cancel', ops.cancel, { deletes: (operation) => operation.state === 'init' }),
+    execute: bind('execute', ops.execute, (operation) => operation),
+    refresh: bind('refresh', ops.refresh, (operation) => operation),
+    cancel: bind('cancel', ops.cancel),
   };
 }
 

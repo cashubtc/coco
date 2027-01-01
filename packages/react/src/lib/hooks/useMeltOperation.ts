@@ -29,8 +29,8 @@ const getStore = createOperationStore<MeltOperation>({
 
 function bindActions(ops: MeltOps, bind: BindAction<MeltOperation, Action>) {
   return {
-    execute: bind('execute', ops.execute, { record: (operation) => operation }),
-    refresh: bind('refresh', ops.refresh, { record: (operation) => operation }),
+    execute: bind('execute', ops.execute, (operation) => operation),
+    refresh: bind('refresh', ops.refresh, (operation) => operation),
     cancel: bind('cancel', ops.cancel),
     reclaim: bind('reclaim', ops.reclaim),
     finalize: bind('finalize', ops.finalize),

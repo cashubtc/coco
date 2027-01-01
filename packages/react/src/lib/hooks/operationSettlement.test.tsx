@@ -1,9 +1,10 @@
 import { MemoryRepositories, NetworkError, type InitReceiveOperation } from '@cashu/coco-core';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
+import { Activity } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fundedWallet, saveMeltQuote, saveMintQuote } from '../../test/fundedWallet';
 import { interceptOperationReads } from '../../test/operationReads';
-import { createDeferred, createHookWrapper } from '../../test/testUtils';
+import { createHookWrapper } from '../../test/testUtils';
 import { ManagerProvider } from '../providers/Manager';
 import { useMeltOperation } from './useMeltOperation';
 import { useMintOperation } from './useMintOperation';
@@ -21,11 +22,11 @@ async function wallet(repo = new MemoryRepositories()) {
 
 async function receiveWallet() {
   const repo = new MemoryRepositories();
-  const { read, get } = interceptOperationReads(repo, 'receive');
+  const reads = interceptOperationReads(repo, 'receive');
   const session = await wallet(repo);
   const input = { ...session.proofs[0], secret: 'incoming' };
   const token = { mint: session.mintUrl, unit: 'sat', proofs: [input] };
-  return { ...session, get, read, token };
+  return { ...session, ...reads, token };
 }
 
 it('shows a committed rolling_back Send to both observers when reclaim rejects without an event', async () => {
@@ -97,32 +98,132 @@ async function initReceive() {
   };
   // Insert after startup recovery, which would otherwise remove these legacy drafts.
   await original.repo.receiveOperationRepository.create(init);
-  return { original, init };
+  function delayConfirmation() {
+    original.get.mockImplementationOnce(original.read); // Core's pre-cancel lookup.
+    return original.delayRead();
+  }
+  return { original, init, delayConfirmation };
 }
 
-it('keeps a confirmed init Receive deletion when another command races its reread', async () => {
+const deleted = { operation: null, isLoading: false, readError: null };
+
+it.each(['succeeds', 'fails'])(
+  'keeps a confirmed init Receive deletion when a competing reread %s',
+  async (outcome: string) => {
+    const { original, init, delayConfirmation } = await initReceive();
+    const { wrapper, get, read } = original;
+    const first = renderHook(() => useReceiveOperation(init), { wrapper });
+    const peer = renderHook(() => useReceiveOperation(init), { wrapper });
+    const confirmation = delayConfirmation();
+    await act(() => first.result.current.cancel());
+    await confirmation.started;
+    const error = new Error('storage interrupted');
+    if (outcome === 'fails') get.mockImplementationOnce(read).mockRejectedValueOnce(error);
+    await act(async () => {
+      await expect(peer.result.current.refresh()).rejects.toThrow('not found');
+    });
+    if (outcome === 'fails') expect(first.result.current.readError).toBe(error);
+    else expect(first.result.current).toMatchObject(deleted);
+    await act(async () => confirmation.release());
+    for (const { result } of [first, peer]) expect(result.current).toMatchObject(deleted);
+  },
+);
+
+it('confirms deletion on retry after the post-cancel read fails', async () => {
   const { original, init } = await initReceive();
-  const first = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
-  const peer = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
-  const pending = createDeferred<void>();
-  original.get.mockImplementation(async (id: string) => {
-    const record = await original.read(id);
-    if (!record) await pending.promise;
-    return record;
-  });
+  const { wrapper, get, read } = original;
+  const first = renderHook(() => useReceiveOperation(init), { wrapper });
+  const peer = renderHook(() => useReceiveOperation(init), { wrapper });
+  const error = new Error('storage interrupted');
+  get.mockImplementationOnce(read).mockRejectedValueOnce(error);
   await act(() => first.result.current.cancel());
-  original.get.mockImplementation(original.read);
+  expect(peer.result.current).toMatchObject({ operation: init, readError: error });
+  expect(await read(init.id)).toBeNull();
   await act(async () => {
     await expect(peer.result.current.refresh()).rejects.toThrow('not found');
-    pending.resolve();
   });
-  for (const { result } of [first, peer]) {
-    expect(result.current).toMatchObject({ operation: null, isLoading: false, readError: null });
-  }
+  for (const { result } of [first, peer]) expect(result.current).toMatchObject(deleted);
+});
+
+it('keeps a delayed refresh from restoring a deleted draft in a fresh ID observer', async () => {
+  const { original, init } = await initReceive();
+  const mount = () => renderHook(() => useReceiveOperation(init.id), { wrapper: original.wrapper });
+  const first = mount();
+  await waitFor(() => expect(first.result.current.operation).toMatchObject(init));
+  const delayed = original.delayRead();
+  let refresh!: ReturnType<typeof first.result.current.refresh>;
+  act(() => {
+    refresh = first.result.current.refresh();
+  });
+  await delayed.started;
+  first.unmount();
+  const next = mount();
+  await waitFor(() => expect(next.result.current.operation).toMatchObject(init));
+  await act(() => next.result.current.cancel());
+  const reopened = mount();
+  await waitFor(() => expect(reopened.result.current.readError?.message).toContain(init.id));
+  await act(async () => {
+    delayed.release();
+    await expect(refresh).resolves.toMatchObject(init);
+  });
+  expect(next.result.current).toMatchObject(deleted);
+  expect(reopened.result.current.operation).toBeNull();
+  expect(reopened.result.current.readError?.message).toContain(init.id);
+});
+
+it.each(['alone', 'with a fresh ID observer'])(
+  'reconciles an init Receive deleted while hidden when it reconnects %s',
+  async (mode: string) => {
+    const { original, init } = await initReceive();
+    const { wrapper } = original;
+    function Observer() {
+      const { operation, readError } = useReceiveOperation(init);
+      return <output>{readError?.message ?? operation?.state ?? 'empty'}</output>;
+    }
+    const page = (mode: 'visible' | 'hidden') => (
+      <Activity mode={mode}>
+        <Observer />
+      </Activity>
+    );
+    const view = render(page('visible'), { wrapper });
+    expect(view.container.textContent).toBe('init');
+    view.rerender(page('hidden'));
+    const peer = renderHook(() => useReceiveOperation(init), { wrapper });
+    await act(() => peer.result.current.cancel());
+    expect(peer.result.current).toMatchObject(deleted);
+    const fresh =
+      mode === 'alone' ? null : renderHook(() => useReceiveOperation(init.id), { wrapper });
+    if (fresh)
+      await waitFor(() => expect(fresh.result.current.readError?.message).toContain(init.id));
+    await act(async () => view.rerender(page('visible')));
+    expect(view.container.textContent).toBe('empty');
+    if (fresh) expect(fresh.result.current.readError?.message).toContain(init.id);
+  },
+);
+
+it('confirms an init Receive deletion after a slower refresh returns its stale record', async () => {
+  const { original, init, delayConfirmation } = await initReceive();
+  const first = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const peer = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const old = original.delayRead();
+  let refresh!: ReturnType<typeof peer.result.current.refresh>;
+  act(() => {
+    refresh = peer.result.current.refresh();
+  });
+  await old.started;
+  const confirmation = delayConfirmation();
+  await act(() => first.result.current.cancel());
+  await confirmation.started;
+  await act(async () => {
+    old.release();
+    await expect(refresh).resolves.toMatchObject(init);
+  });
+  await act(async () => confirmation.release());
+  for (const { result } of [first, peer]) expect(result.current).toMatchObject(deleted);
 });
 
 it('clears a deleted init Receive only for observers still on its original Manager', async () => {
-  const { original, init } = await initReceive();
+  const { original, init, delayConfirmation } = await initReceive();
   const replacement = await wallet();
   await replacement.repo.receiveOperationRepository.create({ ...init, createdAt: 2 });
   const observers = renderHook(() => [useReceiveOperation(init), useReceiveOperation(init.id)], {
@@ -133,30 +234,17 @@ it('clears a deleted init Receive only for observers still on its original Manag
     wrapper: ({ children }) => <ManagerProvider manager={manager}>{children}</ManagerProvider>,
   });
   await waitFor(() => expect(moving.result.current.operation?.createdAt).toBe(1));
-  const missing = createDeferred<void>();
-  const release = createDeferred<void>();
-  original.get.mockImplementation(async (id: string) => {
-    const record = await original.read(id);
-    if (!record) {
-      missing.resolve();
-      await release.promise;
-    }
-    return record;
-  });
+  const confirmation = delayConfirmation();
   await act(async () => {
     await expect(moving.result.current.cancel()).resolves.toBeUndefined();
-    await missing.promise;
+    await confirmation.started;
   });
   expect(moving.result.current.pending).toBeNull();
   manager = replacement.manager;
   moving.rerender();
   await waitFor(() => expect(moving.result.current.operation?.createdAt).toBe(2));
-  await act(async () => release.resolve());
-  for (const observer of observers.result.current) {
-    expect(observer.operation).toBeNull();
-    expect(observer.readError).toBeNull();
-    expect(observer.isLoading).toBe(false);
-  }
+  await act(async () => confirmation.release());
+  for (const observer of observers.result.current) expect(observer).toMatchObject(deleted);
   expect(moving.result.current.operation?.createdAt).toBe(2);
   const reopened = renderHook(() => useReceiveOperation(init.id), { wrapper: original.wrapper });
   await waitFor(() => expect(reopened.result.current.readError?.message).toContain(init.id));
@@ -268,36 +356,4 @@ it('catches a Receive cancellation before the preparing observer subscribes', as
     await manager.ops.receive.cancel(incoming.id);
   });
   await waitFor(() => expect(result.current.operation?.state).toBe('rolled_back'));
-});
-
-it('confirms an init Receive deletion after a slower refresh returns its stale record', async () => {
-  const { original, init } = await initReceive();
-  const first = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
-  const peer = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
-  const old = createDeferred<void>();
-  const deleted = createDeferred<void>();
-  original.get
-    .mockImplementationOnce(async (id: string) => {
-      const record = await original.read(id);
-      await old.promise;
-      return record;
-    })
-    .mockImplementation(async (id: string) => {
-      const record = await original.read(id);
-      if (!record) await deleted.promise;
-      return record;
-    });
-  let refresh!: ReturnType<typeof peer.result.current.refresh>;
-  act(() => {
-    refresh = peer.result.current.refresh();
-  });
-  await act(() => first.result.current.cancel());
-  await act(async () => {
-    old.resolve();
-    await refresh;
-  });
-  await act(async () => deleted.resolve());
-  for (const { result } of [first, peer]) {
-    expect(result.current).toMatchObject({ operation: null, isLoading: false, readError: null });
-  }
 });

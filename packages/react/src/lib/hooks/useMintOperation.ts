@@ -31,10 +31,10 @@ const getStore = createOperationStore<MintOperation>({
 
 function bindActions(ops: MintOps, bind: BindAction<MintOperation, Action>) {
   return {
-    execute: bind('execute', ops.execute, { record: (operation) => operation }),
+    execute: bind('execute', ops.execute, (operation) => operation),
     checkPayment: bind('checkPayment', ops.checkPayment),
-    refresh: bind('refresh', ops.refresh, { record: (operation) => operation }),
-    finalize: bind('finalize', ops.finalize, { record: (operation) => operation }),
+    refresh: bind('refresh', ops.refresh, (operation) => operation),
+    finalize: bind('finalize', ops.finalize, (operation) => operation),
   };
 }
 

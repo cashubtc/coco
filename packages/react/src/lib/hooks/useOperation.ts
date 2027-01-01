@@ -5,10 +5,7 @@ import type { OperationRecord, OperationStore } from './operationStore';
 export type BindAction<T, Name extends string> = <Args extends unknown[], Result>(
   name: Name,
   command: (id: string, ...args: Args) => Promise<Result>,
-  options?: {
-    record?: (result: Result) => T;
-    deletes?: (operation: T) => boolean;
-  },
+  record?: (result: Result) => T,
 ) => (...args: Args) => Promise<Result>;
 
 /** A change of binding ID starts a fresh selection. A local reset or prepare
@@ -104,7 +101,7 @@ export function useOperation<
 
   const actions = useMemo(() => {
     const bind: BindAction<T, keyof Actions & string> =
-      (name, command, options) =>
+      (name, command, record) =>
       (...args) =>
         run(name, async ({ observer }) => {
           const operation = observer.getSnapshot().operation;
@@ -114,8 +111,8 @@ export function useOperation<
           // Passive reads never delay or replace the command's own outcome.
           try {
             const result = await command.call(ops, operation.id, ...args);
-            if (options?.record) observer.update(options.record(result));
-            else observer.reread(options?.deletes?.(operation));
+            if (record) observer.update(record(result));
+            else observer.reread();
             return result;
           } catch (error) {
             observer.reread();

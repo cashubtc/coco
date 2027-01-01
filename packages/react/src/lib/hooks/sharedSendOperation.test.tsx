@@ -390,6 +390,44 @@ it.each(['an object', 'a loading ID'])(
   },
 );
 
+it.each(['ID', 'record'])(
+  'rechecks a Send %s when a passive read started while hidden',
+  async (binding: string) => {
+    const { manager, wrapper, prepared, delayRead } = await wallet();
+    let refresh!: ReturnType<typeof useSendOperation>['refresh'];
+    function Observer() {
+      const send = useSendOperation(binding === 'ID' ? prepared.id : prepared);
+      refresh = send.refresh;
+      return <output>{send.readError?.message ?? send.operation?.state}</output>;
+    }
+    const page = (mode: 'visible' | 'hidden') => (
+      <Activity mode={mode}>
+        <Observer />
+      </Activity>
+    );
+    const view = render(page('visible'), { wrapper });
+    await waitFor(() => expect(view.container.textContent).toBe('prepared'));
+    const command = delayRead();
+    const passive = delayRead();
+    let result!: ReturnType<typeof refresh>;
+    act(() => {
+      result = refresh();
+    });
+    await command.started;
+    view.rerender(page('hidden'));
+    const error = new Error('storage interrupted');
+    await act(async () => {
+      command.reject(error);
+      await expect(result).rejects.toBe(error);
+      await passive.started;
+    });
+    await act(() => manager.ops.send.execute(prepared.id));
+    view.rerender(page('visible'));
+    await act(async () => passive.release());
+    expect(view.container.textContent).toBe('pending');
+  },
+);
+
 it('isolates stores even when a custom context provider replaces its Manager in place', async () => {
   const a = await wallet();
   const b = await wallet(4);
