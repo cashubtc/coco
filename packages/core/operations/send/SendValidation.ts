@@ -108,6 +108,7 @@ export function assertSwapResult(
     input.token.mint !== operation.mintUrl ||
     normalizeUnit(input.token.unit) !== normalizeUnit(operation.unit) ||
     input.token.memo !== operation.executionMemo ||
+    !sumProofs(input.sendProofs).equals(operation.amount) ||
     !sameProofSet(input.token.proofs, input.sendProofs)
   ) {
     throw new ProofValidationError('Swap token does not match the persisted Send request');
