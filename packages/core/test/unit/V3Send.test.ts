@@ -2,7 +2,7 @@ import type { Proof } from '@cashu/cashu-ts';
 import { expect, it, mock } from 'bun:test';
 import { v3Id, v3Keys, v3Proofs, v3Signature } from '../../../adapter-tests/src/fixtures/v3.ts';
 import type { MintRequestFn } from '../../infra/MintRequestProvider.ts';
-import { SendOperationConflictError } from '../../models/Error.ts';
+import { MintOperationError, SendOperationConflictError } from '../../models/Error.ts';
 import {
   RepositoryTransactionConflictError,
   type RepositoryTransactionScope,
@@ -10,7 +10,7 @@ import {
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import type { CoreProof } from '../../types.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
-import { seedReceiveMint } from '../fixtures/ReceiveEnvironment.ts';
+import { receiveKeys, seedReceiveMint } from '../fixtures/ReceiveEnvironment.ts';
 import { v3SendSession } from '../fixtures/V3Swap.ts';
 
 const { bearer, receiver } = v3Proofs();
@@ -47,19 +47,36 @@ async function setup(input: CoreProof = { ...bearer, witness: 'stale' }) {
   });
   await repo.proofRepository.saveProofs(mintUrl, [input]);
   const swaps: Proof[][] = [];
-  const mint = { state: 'UNSPENT', fail: false };
+  const mint = { state: 'UNSPENT', fail: false, retired: false };
   const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
     const body = parseRequestBody(options.requestBody)!;
     if (options.endpoint.endsWith('/checkstate'))
       return { states: (body.Ys as string[]).map((Y) => ({ Y, state: mint.state })) } as T;
     if (!options.endpoint.endsWith('/swap')) throw new Error('Unexpected request');
     swaps.push(body.inputs as Proof[]);
+    if (mint.retired) throw new MintOperationError(12002, 'Keyset is inactive');
     if (mint.fail) throw new Error(bearer.spend_info.k);
     return { signatures: (body.outputs as { B_: string }[]).map((o) => v3Signature(o.B_)) } as T;
   };
   const log = mock(() => {});
   const logger = { debug: log, info: log, warn: log, error: log };
   return { repo, swaps, mint, request, log, ...v3SendSession(repo, request, seed, logger) };
+}
+
+// Both sessions must see the same persisted revision before either acquires the claim.
+async function recoverTogether(repo: MemoryRepositories, request: MintRequestFn) {
+  const observed = Promise.withResolvers<void>();
+  let checks = 0;
+  const simultaneous: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+    const result = await request<T>(options);
+    if (options.endpoint.endsWith('/checkstate')) {
+      if (++checks === 2) observed.resolve();
+      await observed.promise;
+    }
+    return result;
+  };
+  const recover = () => v3SendSession(repo, simultaneous, seed).api.recovery.run();
+  await Promise.all([recover(), recover()]);
 }
 
 it.each(['direct', 'swap'])(
@@ -101,6 +118,60 @@ it.each(['revision', 'input', 'send', 'keep', 'cancel'] as const)(
       change === 'cancel' ? 'rolled_back' : 'prepared',
     );
     expect(await repo.counterRepository.getCounter(mintUrl, v3Id)).toEqual(counter);
+  },
+);
+
+it.each(['live', 'concurrent recovery', 'untrusted', 'reactivated', 'pending'] as const)(
+  'rechecks a retired unsigned reclaim before replacement (%s)',
+  async (scenario) => {
+    const { api, repo, request, swaps, eventBus, mint } = await setup();
+    // The v3 proof can still be spent while only the legacy output keyset is active.
+    const legacy = (await repo.keysetRepository.getKeysetById(mintUrl, receiveKeys))!;
+    const active = (await repo.keysetRepository.getKeysetById(mintUrl, v3Id))!;
+    await repo.keysetRepository.updateKeyset({ ...active, active: false });
+    const prepared = await api.prepare({ mintUrl, amount: 8 });
+    await api.execute(prepared);
+    const rotate = async () => {
+      await repo.keysetRepository.updateKeyset({ ...legacy, active: false });
+      await repo.keysetRepository.updateKeyset(active);
+    };
+    eventBus.once('counter:updated', () => {
+      repo.beforeNext = async () => {
+        await rotate();
+        if (scenario !== 'live') throw new Error('interrupted');
+      };
+    });
+    if (scenario === 'live') await api.reclaim(prepared.id);
+    else {
+      await expect(api.reclaim(prepared.id)).rejects.toThrow('interrupted');
+      const unsigned = await api.get(prepared.id);
+      expect(unsigned?.reclaimData?.outputData.witnesses).toBeNull();
+      if (scenario === 'concurrent recovery') await recoverTogether(repo, request);
+      else {
+        if (scenario === 'untrusted') await repo.mintRepository.setMintTrusted(mintUrl, false);
+        if (scenario === 'pending') mint.state = 'PENDING';
+        const restart = v3SendSession(repo, request, async () => {
+          // The old plan becomes eligible again between preflight and allocation.
+          if (scenario === 'reactivated') await repo.keysetRepository.updateKeyset(legacy);
+          return seed();
+        });
+        await restart.api.recovery.run();
+        expect(await api.get(prepared.id)).toEqual(unsigned);
+        expect(swaps).toHaveLength(0);
+        expect(await repo.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
+        expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
+        return;
+      }
+    }
+    const recovered = await api.get(prepared.id);
+    expect(recovered?.state).toBe('rolled_back');
+    expect(swaps).toHaveLength(1);
+    const witness = recovered?.reclaimData?.outputData.witnesses?.[0];
+    if (!witness) throw new Error('Missing replacement authorization');
+    expect(swaps[0]![0]!.witness).toBe(witness);
+    expect((await repo.counterRepository.getCounter(mintUrl, receiveKeys))?.counter).toBe(1);
+    expect((await repo.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(1);
+    expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toMatchObject([{ id: v3Id }]);
   },
 );
 
@@ -159,7 +230,7 @@ it('recovers a reclaim interrupted between allocation and authorization without 
 });
 
 it.each(['send', 'reclaim'] as const)(
-  'keeps ambiguous %s inputs unavailable and never replaces missing witnesses',
+  'retains a rejected %s replay after rotation and blocks missing or invalid witnesses',
   async (kind) => {
     const { api, repo, mint, swaps, log } = await setup();
     const prepared = await api.prepare({ mintUrl, amount: 8, forceSwap: kind === 'send' });
@@ -172,6 +243,10 @@ it.each(['send', 'reclaim'] as const)(
     }
     await api.recovery.run();
     expect(swaps).toHaveLength(1);
+    // A replay rejection after rotation cannot disprove the first submission.
+    const active = (await repo.keysetRepository.getKeysetById(mintUrl, v3Id))!;
+    await repo.keysetRepository.updateKeyset({ ...active, active: false });
+    mint.retired = true;
     mint.state = 'UNSPENT';
     await api.recovery.run();
     expect(swaps).toEqual([swaps[0]!, swaps[0]!]);
@@ -181,18 +256,60 @@ it.each(['send', 'reclaim'] as const)(
     const plan = kind === 'send' ? saved.outputData : saved.reclaimData?.outputData;
     if (!plan?.witnesses) throw new Error('Missing committed witnesses');
     mint.fail = false;
-    for (const invalid of [[null], [], undefined]) {
+    mint.retired = false;
+    const wrongSignature = JSON.stringify({ signatures: ['00'.repeat(64)] });
+    for (const invalid of [[null], [], undefined, ['malformed'], [wrongSignature]]) {
       plan.witnesses = invalid;
       await repo.sendOperationRepository.update(saved);
       await api.recovery.run();
       expect(swaps).toHaveLength(2);
     }
+    if (kind === 'reclaim') {
+      await repo.sendOperationRepository.update({ ...saved, reclaimData: undefined });
+      await api.recovery.run();
+      expect(swaps).toHaveLength(2);
+      expect((await repo.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(1);
+    }
     expect((await api.get(prepared.id))?.state).toBe(
       kind === 'send' ? 'executing' : 'rolling_back',
     );
     expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
+    expect(await repo.counterRepository.getCounter(mintUrl, receiveKeys)).toBeNull();
   },
 );
+
+it('retains a spent Send on duplicate Restore evidence and lets one session recover it', async () => {
+  const { api, repo, request, swaps, mint } = await setup();
+  const prepared = await api.prepare({ mintUrl, amount: 8, forceSwap: true });
+  mint.fail = true;
+  await expect(api.execute(prepared)).rejects.toThrow();
+  const saved = await api.get(prepared.id);
+  if (saved?.state !== 'executing' || !saved.outputData) throw new Error('Missing Send');
+  await repo.sendOperationRepository.update({
+    ...saved,
+    outputData: { ...saved.outputData, witnesses: undefined },
+  });
+  mint.state = 'SPENT';
+  let restores = 0;
+  const restore: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+    if (!options.endpoint.endsWith('/restore')) return request<T>(options);
+    const body = parseRequestBody(options.requestBody)!;
+    const [output] = body.outputs as { B_: string }[];
+    const signature = v3Signature(output!.B_);
+    if (++restores === 1)
+      return { outputs: [output, output], signatures: [signature, signature] } as T;
+    mint.state = 'UNSPENT';
+    return { outputs: [output], signatures: [signature] } as T;
+  };
+  await v3SendSession(repo, restore, seed).api.recovery.run();
+  expect((await api.get(prepared.id))?.state).toBe('executing');
+  expect(await repo.proofRepository.getReservedProofs()).toHaveLength(1);
+  await recoverTogether(repo, restore);
+  expect(restores).toBe(2);
+  expect(swaps).toHaveLength(1);
+  expect((await api.get(prepared.id))?.state).toBe('pending');
+  expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(0);
+});
 
 it.each(['revision', 'output'] as const)(
   'rejects a changed reclaim %s before committing witnesses',
@@ -260,18 +377,7 @@ it.each(['send', 'reclaim'] as const)(
     expect(swaps).toHaveLength(1);
     mint.state = 'UNSPENT';
     mint.fail = false;
-    const observed = Promise.withResolvers<void>();
-    let checks = 0;
-    const simultaneous: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
-      const result = await request<T>(options);
-      if (options.endpoint.endsWith('/checkstate')) {
-        if (++checks === 2) observed.resolve();
-        await observed.promise;
-      }
-      return result;
-    };
-    const recover = () => v3SendSession(repo, simultaneous, seed).api.recovery.run();
-    await Promise.all([recover(), recover()]);
+    await recoverTogether(repo, request);
     expect(swaps).toEqual([swaps[0]!, swaps[0]!]);
     expect((await api.get(prepared.id))?.state).toBe(kind === 'send' ? 'pending' : 'rolled_back');
     expect(await repo.proofRepository.getAvailableProofs(mintUrl)).toHaveLength(

@@ -86,7 +86,7 @@ import { normalizeUnitAmount, type UnitAmount } from '../../amounts.ts';
 import type { SendOperationQueries } from './SendOperationQueries.ts';
 import type { SendRemote, SendRemoteSession } from './SendRemote.ts';
 import { signSendSwap } from './SendSwap.ts';
-import { canCompleteWithInput, sendOutputPolicy } from './SendValidation.ts';
+import { canCompleteWithInput, sameProofSet, sendOutputPolicy } from './SendValidation.ts';
 
 // SDK, storage and transport errors can echo private request material. Keep legacy diagnostics
 // for established flows, and expose only a category or mint code for v3.
@@ -125,13 +125,20 @@ type UnresolvedReclaimReason =
 
 const UNRESOLVED_RECLAIM_DETAIL: Record<UnresolvedReclaimReason, string> = {
   token_proofs_missing: 'token proof metadata is missing',
-  no_stored_request: 'no stored reclaim request and the token proofs are not all unspent',
+  no_stored_request: 'no stored reclaim request and insufficient evidence to restart it',
   method_without_reclaim: 'the send method has no reclaim',
   proof_states_incomplete: 'proof-state response was incomplete',
   token_proofs_unsettled: 'token proofs are pending or only partly spent',
   request_not_replayed: 'token proofs are unspent and the rejected request was not sent again',
   outputs_partly_restored: 'reclaim outputs were only partly restored',
 };
+
+interface SendReclaimSubmission {
+  status: 'submit';
+  operation: RollingBackSendOperation;
+  inputProofs: Proof[];
+  remote: SendRemoteSession;
+}
 
 type SendReclaimOutcome =
   | { status: 'rolled_back'; result: CompleteSendReclaimResult }
@@ -715,36 +722,11 @@ export class SendOperationService {
           }),
         );
       } else if (operation.state === 'pending' && operation.method === 'default') {
-        const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
-        const remote = this.remote.open(metadata, operation.unit);
-        const begun = await this.beginReclaim(operation, metadata);
-        try {
-          reclaimed = await this.submitSendReclaim(
-            begun.operation,
-            begun.inputProofs,
-            remote,
-            reason,
-          );
-        } catch (error) {
-          failure = { error };
-          // The request may have reached the mint. Make one attempt to settle from mint evidence.
-          // A definitive rejection had no effect there, so the same request is not sent again.
-          try {
-            const outcome = await this.resolveInterruptedReclaim(begun.operation, reason, {
-              replayStoredRequest: !this.isDefinitiveSwapFailure(error),
-            });
-            if (outcome.status === 'rolled_back') {
-              reclaimed = outcome.result;
-              failure = undefined;
-            } else if (outcome.status === 'claimed') {
-              claimed = outcome.result;
-            }
-          } catch (resolveError) {
-            this.logger?.warn('Could not settle a failed Send reclaim; leaving it for recovery', {
-              operationId,
-              error: sendErrorDetail(begun.operation, resolveError),
-            });
-          }
+        const outcome = await this.reclaimPendingSend(operation, reason);
+        if (outcome.status === 'rolled_back') reclaimed = outcome.result;
+        else {
+          claimed = outcome.result;
+          failure = { error: outcome.error };
         }
       } else {
         throw new Error(`Cannot rollback operation in state ${operation.state}`);
@@ -756,6 +738,49 @@ export class SendOperationService {
     if (reclaimed) this.publishReclaimedSend(reclaimed);
     if (claimed) this.publishCompletedSend(claimed);
     if (failure) throw failure.error;
+  }
+
+  private async reclaimPendingSend(operation: PendingSendOperation, reason: string) {
+    const metadata = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    const remote = this.remote.open(metadata, operation.unit);
+    const allocation = await this.allocateReclaim(operation, metadata);
+    let submission: SendReclaimSubmission;
+    try {
+      const begun = await this.claimReclaim(allocation.operation, allocation.inputProofs);
+      submission = { status: 'submit', ...begun, remote };
+    } catch (error) {
+      // A rotation can race authorization. Check the token before replacing its unsigned
+      // allocation. A signing or persistence failure leaves the allocation intact.
+      if (!(error instanceof OutputKeysetInactiveError)) throw error;
+      const next = await this.reconcileReclaim(allocation.operation, reason);
+      if (next.status === 'unresolved') throw error;
+      if (next.status === 'claimed') return { ...next, error };
+      if (next.status === 'rolled_back') return next;
+      submission = next;
+    }
+
+    try {
+      const result = await this.submitSendReclaim(submission, reason);
+      return { status: 'rolled_back' as const, result };
+    } catch (error) {
+      // A definitive rejection rules out this first submission. Otherwise allow at
+      // most one replay of the exact request, and only on fresh UNSPENT evidence.
+      let outcome: SendReclaimOutcome;
+      try {
+        outcome = await this.resolveInterruptedReclaim(submission.operation, reason, {
+          replayStoredRequest: !this.isDefinitiveSwapFailure(error),
+        });
+      } catch (resolveError) {
+        this.logger?.warn('Could not settle a failed Send reclaim; leaving it for recovery', {
+          operationId: operation.id,
+          error: sendErrorDetail(submission.operation, resolveError),
+        });
+        throw error;
+      }
+      if (outcome.status === 'unresolved') throw error;
+      if (outcome.status === 'claimed') return { ...outcome, error };
+      return outcome;
+    }
   }
 
   private publishReclaimedSend(reclaimed: CompleteSendReclaimResult): void {
@@ -779,12 +804,13 @@ export class SendOperationService {
   }
 
   /**
-   * Commit the reclaim request for a `pending` Send. For a `rolling_back` Send, abandon its
-   * reclaim and begin a new one in the same transaction.
+   * Allocate once for a pending Send. Recovery may replace a missing request or a retired,
+   * explicitly unsigned allocation. The intermediate pending state never commits on its own.
    */
-  private async beginReclaim(
+  private async allocateReclaim(
     operation: PendingSendOperation | RollingBackSendOperation,
     metadata: MintMetadata,
+    unspentInputs?: Proof[],
   ) {
     const updatedAt = Date.now();
     const activeKeys = selectActiveOutputKeyset(
@@ -798,6 +824,23 @@ export class SendOperationService {
     const seed = await this.loadSeed();
     const begun = await this.transactionRunner.run(async (tx) => {
       if (operation.state === 'rolling_back') {
+        const plan = operation.reclaimData;
+        if (plan) {
+          // Only explicit null proves no request could have been submitted. The conditional
+          // abandonment below also checks this exact plan and revision in storage.
+          if (plan.outputData.witnesses !== null || !unspentInputs)
+            throw new SendOperationConflictError(operation.id);
+          await tx.mintMetadata.assertTrusted(operation.mintUrl);
+          const ids = getOutputKeysetIds(plan.outputData);
+          const inactive = await tx.mintMetadata.findInactiveKeysets(
+            operation.mintUrl,
+            operation.unit,
+            ids,
+            sendOutputPolicy(operation.method),
+          );
+          if (ids.length !== 1 || inactive.length !== 1)
+            throw new SendOperationConflictError(operation.id);
+        }
         await tx.perform(abandonSendReclaim, {
           expected: operation,
           operationId: operation.id,
@@ -805,12 +848,22 @@ export class SendOperationService {
           updatedAt,
         });
       }
-      return tx.perform(beginSendReclaim, {
+      const allocation = await tx.perform(beginSendReclaim, {
         operationId: operation.id,
         updatedAt,
         activeKeys,
         seed,
       });
+      if (
+        unspentInputs &&
+        (!sameProofSet(allocation.inputProofs, unspentInputs) ||
+          allocation.operation.reclaimData?.outputData.witnesses !== null ||
+          allocation.inputProofs.some(
+            (proof) => proof.usedByOperationId != null && proof.usedByOperationId !== operation.id,
+          ))
+      )
+        throw new SendOperationConflictError(operation.id);
+      return allocation;
     });
     if (begun.counter) this.eventBus.emit('counter:updated', begun.counter);
     if (begun.skippedForFees) {
@@ -818,7 +871,7 @@ export class SendOperationService {
         operationId: operation.id,
       });
     }
-    return this.claimReclaim(begun.operation, begun.inputProofs);
+    return begun;
   }
 
   private async claimReclaim(operation: RollingBackSendOperation, inputProofs: Proof[]) {
@@ -836,11 +889,46 @@ export class SendOperationService {
     );
   }
 
-  /** Submit the committed reclaim request, if the reclaim has one, and apply the result. */
-  private async submitSendReclaim(
+  /** All inputs are confirmed UNSPENT. A signed reclaim can only replay its original Swap. */
+  private async claimUnspentReclaim(
     operation: RollingBackSendOperation,
     inputProofs: Proof[],
+    metadata: MintMetadata,
     remote: SendRemoteSession,
+  ) {
+    const outputs = operation.reclaimData?.outputData;
+    if (outputs?.witnesses !== null)
+      return { ...(await this.claimReclaim(operation, inputProofs)), remote };
+
+    try {
+      assertSubmittableOutputKeysets(
+        'send',
+        operation.id,
+        operation.mintUrl,
+        metadata.keysets,
+        operation.unit,
+        sendOutputPolicy(operation.method),
+        outputs,
+      );
+      return { ...(await this.claimReclaim(operation, inputProofs)), remote };
+    } catch (error) {
+      if (!(error instanceof OutputKeysetInactiveError)) throw error;
+    }
+
+    // The authorization transaction may have observed a newer keyset than our remote.
+    // Try one replacement. Another rotation leaves its unsigned allocation for recovery.
+    const fresh = await this.mintMetadataRefresh.refreshAndCommitIfStale(operation.mintUrl);
+    const replacementRemote = this.remote.open(fresh, operation.unit);
+    const replacement = await this.allocateReclaim(operation, fresh, inputProofs);
+    return {
+      ...(await this.claimReclaim(replacement.operation, replacement.inputProofs)),
+      remote: replacementRemote,
+    };
+  }
+
+  /** Submit the committed reclaim request, if the reclaim has one, and apply the result. */
+  private async submitSendReclaim(
+    { operation, inputProofs, remote }: SendReclaimSubmission,
     reason: string,
   ): Promise<CompleteSendReclaimResult> {
     const proofs = operation.reclaimData
@@ -869,17 +957,25 @@ export class SendOperationService {
     );
   }
 
-  /**
-   * Settle a reclaim that stopped after `rolling_back` was committed. The caller holds the
-   * operation lock. Reclaim outputs the wallet already stores settle it without the mint. Mint
-   * I/O runs outside transactions; evidence that does not decide the outcome leaves the Send and
-   * its reclaim request untouched.
-   */
   private async resolveInterruptedReclaim(
     operation: RollingBackSendOperation,
     reason: string,
-    options: { replayStoredRequest: boolean } = { replayStoredRequest: true },
+    options?: { replayStoredRequest: boolean },
   ): Promise<SendReclaimOutcome> {
+    const next = await this.reconcileReclaim(operation, reason, options);
+    if (next.status !== 'submit') return next;
+    return { status: 'rolled_back', result: await this.submitSendReclaim(next, reason) };
+  }
+
+  /**
+   * Settle from evidence or return one committed request for submission under the operation
+   * lock. Only the live caller handles a first submission failure inline. Recovery never loops.
+   */
+  private async reconcileReclaim(
+    operation: RollingBackSendOperation,
+    reason: string,
+    options: { replayStoredRequest: boolean } = { replayStoredRequest: true },
+  ): Promise<SendReclaimOutcome | SendReclaimSubmission> {
     const plan = operation.reclaimData;
     const secrets = plan ? plan.inputProofSecrets : getSendProofSecrets(operation);
     const stored = await this.proofQueries.getProofsBySecrets(operation.mintUrl, secrets);
@@ -915,31 +1011,26 @@ export class SendOperationService {
 
     if (!plan) {
       // No request was stored, so spent token proofs cannot be attributed to either party.
-      if (!allUnspent || inputProofs.some((proof) => proof.state !== 'inflight')) {
+      // Only legacy Sends predate persisted reclaim requests. A missing v3 plan is not
+      // evidence that the adapter never received a signed one.
+      if (
+        !allUnspent ||
+        inputProofs.some((proof) => proof.state !== 'inflight' || isBlsKeyset(proof.id))
+      ) {
         return { status: 'unresolved', reason: 'no_stored_request' };
       }
       // Nothing was reclaimed or claimed. Start again with a stored request.
-      const begun = await this.beginReclaim(operation, metadata);
-      return {
-        status: 'rolled_back',
-        result: await this.submitSendReclaim(begun.operation, begun.inputProofs, remote, reason),
-      };
+      const allocation = await this.allocateReclaim(operation, metadata);
+      const begun = await this.claimReclaim(allocation.operation, allocation.inputProofs);
+      return { status: 'submit', ...begun, remote };
     }
 
     if (allUnspent) {
       if (!options.replayStoredRequest) {
         return { status: 'unresolved', reason: 'request_not_replayed' };
       }
-      const claimed = await this.claimReclaim(operation, inputProofs);
-      return {
-        status: 'rolled_back',
-        result: await this.submitSendReclaim(
-          claimed.operation,
-          claimed.inputProofs,
-          remote,
-          reason,
-        ),
-      };
+      const claimed = await this.claimUnspentReclaim(operation, inputProofs, metadata, remote);
+      return { status: 'submit', ...claimed };
     }
     if (!allSpent) {
       return { status: 'unresolved', reason: 'token_proofs_unsettled' };
@@ -1204,7 +1295,7 @@ export class SendOperationService {
       latest.inputProofSecrets,
     );
     const inputBySecret = new Map(storedInputs.map((proof) => [proof.secret, proof]));
-    if (inputBySecret.size !== latest.inputProofSecrets.length) {
+    if (!inputBySecret.size || inputBySecret.size !== latest.inputProofSecrets.length) {
       throw new ProofValidationError('Cannot recover Send operation: missing input proof metadata');
     }
     const inputProofs = latest.inputProofSecrets.map(
@@ -1235,13 +1326,14 @@ export class SendOperationService {
     const claimedAt = Date.now();
     const claimed = await this.transactionRunner.run((tx) =>
       tx.perform(claimSendRecovery, {
+        action: allUnspent ? 'replay' : 'restore',
         expected: latest,
         operationId: latest.id,
         expectedRevision: latest.revision ?? 0,
         updatedAt: claimedAt,
       }),
     );
-    if (allUnspent) {
+    if (claimed.action === 'replay') {
       const outcome = await this.submitPersistedSwap(
         claimed.operation,
         claimed.request,
@@ -1262,7 +1354,7 @@ export class SendOperationService {
 
     const recoveryOperation = claimed.operation;
 
-    const outputSecrets = getSecretsFromSerializedOutputData(recoveryOperation.outputData!);
+    const outputSecrets = getSecretsFromSerializedOutputData(recoveryOperation.outputData);
     const expectedSecrets = [...outputSecrets.keepSecrets, ...outputSecrets.sendSecrets];
     const storedOutputs = await this.proofQueries.getProofsBySecrets(
       recoveryOperation.mintUrl,
@@ -1274,7 +1366,12 @@ export class SendOperationService {
         .map((proof) => [proof.secret, proof]),
     );
     if (!expectedSecrets.every((secret) => recoveredBySecret.has(secret))) {
-      const recovered = await remote.restoreOutputs(recoveryOperation.outputData!);
+      // Older Sends can have locally settled change that Restore no longer returns. For a
+      // fresh v3 result require the mint's complete, matching set of unspent outputs.
+      const recovered =
+        !recoveredBySecret.size && inputProofs.some(({ id }) => isBlsKeyset(id))
+          ? await remote.restoreOutputs(recoveryOperation.outputData, { requireComplete: true })
+          : await remote.restoreOutputs(recoveryOperation.outputData);
       for (const proof of recovered) {
         if (!recoveredBySecret.has(proof.secret)) recoveredBySecret.set(proof.secret, proof);
       }

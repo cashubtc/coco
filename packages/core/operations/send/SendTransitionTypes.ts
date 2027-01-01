@@ -9,6 +9,7 @@ import type {
   PreparedSendOperation,
   RolledBackSendOperation,
   RollingBackSendOperation,
+  SendSwapPlan,
 } from './SendOperation.ts';
 import type { SendAuthorization } from './SendSwap.ts';
 
@@ -59,13 +60,16 @@ export interface BeginSendExecutionInput {
 }
 
 export interface ClaimSendRecoveryInput {
+  action: 'restore' | 'replay';
   expected?: ExecutingSendOperation;
   operationId: string;
   expectedRevision: number;
   updatedAt: number;
 }
 
-export type ClaimSendRecoveryResult = BeginSendExecutionResult;
+export type ClaimSendRecoveryResult =
+  | { action: 'restore'; operation: ExecutingSendOperation & { outputData: SendSwapPlan } }
+  | ({ action: 'replay' } & BeginSendExecutionResult);
 
 export interface RecoverLegacyExactSendInput {
   operationId: string;
