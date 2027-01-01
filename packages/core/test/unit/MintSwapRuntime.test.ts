@@ -28,7 +28,7 @@ describe('Mint Swap Manager runtime', () => {
   async function setup(
     options: {
       automatic?: boolean;
-      prepare?: boolean;
+      prepare?: boolean | 'interrupted';
       logger?: CocoConfig['logger'];
     } = {},
   ) {
@@ -37,7 +37,7 @@ describe('Mint Swap Manager runtime', () => {
     installMintSwapProtocol(fixture);
     if (options.prepare) {
       await fixture.create();
-      await fixture.prepare();
+      if (options.prepare !== 'interrupted') await fixture.prepare();
     }
     const manager = await initializeCoco({
       repo,
@@ -60,6 +60,13 @@ describe('Mint Swap Manager runtime', () => {
     expect((await manager.ops.mintSwap.get('swap'))?.state).toBe('prepared');
     expect(fixture.requests).not.toContain('melt');
     expect((await manager.ops.mintSwap.cancel('swap')).state).toBe('cancelled');
+  });
+
+  it('finishes interrupted preparation during startup even with the processor disabled', async () => {
+    const { manager, fixture } = await setup({ automatic: false, prepare: 'interrupted' });
+    expect((await manager.ops.mintSwap.get('swap'))?.state).toBe('prepared');
+    expect((await manager.ops.melt.get('source-child'))?.state).toBe('prepared');
+    expect(fixture.requests).toEqual([]);
   });
 
   it('recovers persisted preparation explicitly with automatic work disabled', async () => {
@@ -124,7 +131,7 @@ describe('Mint Swap Manager runtime', () => {
   });
 
   for (const paid of [true, false]) {
-    it(`recovers PENDING to ${paid ? 'PAID' : 'UNPAID'} on restart with default processing`, async () => {
+    it(`waits for explicit recovery of a ${paid ? 'PAID' : 'UNPAID'} source after restart without watchers`, async () => {
       const { repo, fixture, manager } = await setup({
         automatic: false,
         prepare: true,
@@ -143,6 +150,9 @@ describe('Mint Swap Manager runtime', () => {
         ...mintSwapRuntimeConfig,
       });
       managers.push(reopened);
+      expect((await reopened.ops.mintSwap.get('swap'))?.state).toBe('source_pending');
+      expect(fixture.requests).not.toContain('observe-source');
+      await reopened.ops.mintSwap.recovery.run();
       expect((await reopened.ops.mintSwap.get('swap'))?.state).toBe(
         paid ? 'completed' : 'cancelled',
       );

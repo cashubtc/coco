@@ -162,7 +162,8 @@ describe('Mint Swap automatic recovery', () => {
     await fixture.runner.run((tx) =>
       tx.perform(beginMeltExecution, { operationId: 'source-child', now: 1001 }),
     );
-    fixture.setDestinationState('ISSUED');
+    await fixture.saveSource('PAID');
+    await fixture.saveDestination('ISSUED');
     fixture.setTime(2000);
     const runtime = processor(
       fixture.service(),
@@ -173,7 +174,7 @@ describe('Mint Swap automatic recovery', () => {
     expect((await fixture.repositories.mintSwap.operationRepository.getById('swap'))?.state).toBe(
       'completed',
     );
-    expect(fixture.requests).not.toContain('melt');
+    expect(fixture.requests).toEqual(['recover-mint']);
   });
 
   it('rechecks future Retry-After under the parent lock for stale scan candidates', async () => {
@@ -223,6 +224,8 @@ describe('Mint Swap automatic recovery', () => {
     const command = service.execute('swap');
     await entered.promise;
     await service.reconcileInBackground('swap');
+    await service.repairDue();
+    await service.reconcileDuePending();
     const before = await service.getOperation('swap');
     expect(before?.state).toBe('prepared');
     release.resolve();
@@ -230,6 +233,8 @@ describe('Mint Swap automatic recovery', () => {
     const unlock = await fixture.dependencies.sourceOperationLock.acquire('source-child');
     const current = await service.getOperation('swap');
     await service.reconcileInBackground('swap');
+    await service.repairDue();
+    await service.reconcileDuePending();
     expect(await service.getOperation('swap')).toEqual(current);
     unlock();
   });
