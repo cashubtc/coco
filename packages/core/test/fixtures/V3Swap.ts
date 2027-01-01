@@ -50,3 +50,28 @@ export function v3SendSession(
   );
   return { api, eventBus: context.eventBus };
 }
+
+// Only the transport is interrupted. Every delivered request goes to the pinned CDK mint.
+export function captureSwaps(send: MintRequestFn) {
+  const swaps: string[] = [];
+  const network = { interrupt: 'none' as 'none' | 'before' | 'after' | 'offline' };
+  const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
+    if (network.interrupt === 'offline') throw new Error('offline');
+    const swap = options.endpoint.endsWith('/swap');
+    if (swap) {
+      const body = options.requestBody;
+      swaps.push(typeof body === 'string' ? body : JSON.stringify(body));
+      if (network.interrupt === 'before') {
+        network.interrupt = 'offline';
+        throw new Error('lost request');
+      }
+    }
+    const result = await send<T>(options);
+    if (swap && network.interrupt === 'after') {
+      network.interrupt = 'offline';
+      throw new Error('lost response');
+    }
+    return result;
+  };
+  return { request, swaps, network };
+}

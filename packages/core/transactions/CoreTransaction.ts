@@ -76,7 +76,7 @@ export interface CoreTransaction {
   >;
   readonly sendOperations: Pick<
     SendOperationRepository,
-    'getById' | 'getByMintUrl' | 'create' | 'transition' | 'delete'
+    'getById' | 'getByMintUrl' | 'getPending' | 'create' | 'transition' | 'delete'
   >;
 }
 

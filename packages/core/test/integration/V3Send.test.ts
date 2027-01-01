@@ -13,7 +13,7 @@ import { expect, it } from 'bun:test';
 import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
 import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import { MintAdapter } from '../../infra/MintAdapter.ts';
-import { MintRequestProvider, type MintRequestFn } from '../../infra/MintRequestProvider.ts';
+import { MintRequestProvider } from '../../infra/MintRequestProvider.ts';
 import type { SendSwapPlan } from '../../operations/send/SendOperation.ts';
 import { StoredBalanceQueries } from '../../proofs/BalanceQueries.ts';
 import type { Repositories } from '../../repositories';
@@ -23,7 +23,7 @@ import { mintEight } from '../fixtures/MintEight.ts';
 import { parseRequestBody } from '../fixtures/MintRequestBody.ts';
 import { rotate, seedV3Mint } from '../fixtures/V3Mint.ts';
 import { v3ReceiveSession } from '../fixtures/V3Receive.ts';
-import { v3SendSession } from '../fixtures/V3Swap.ts';
+import { captureSwaps as capture, v3SendSession } from '../fixtures/V3Swap.ts';
 
 const mintUrl = process.env.MINT_URL!;
 const mixed = process.env.MINT_PROFILE === 'mixed';
@@ -43,31 +43,6 @@ async function balance(repo: Repositories, spendable: number, reserved = 0) {
   expect(snapshot.spendable.toNumber()).toBe(spendable);
   expect(snapshot.reserved.toNumber()).toBe(reserved);
   expect(snapshot.total.toNumber()).toBe(spendable + reserved);
-}
-
-// Only the transport is interrupted. Every delivered request goes to the pinned CDK mint.
-function capture(send: MintRequestFn) {
-  const swaps: string[] = [];
-  const network = { interrupt: 'none' as 'none' | 'before' | 'after' | 'offline' };
-  const request: MintRequestFn = async <T>(options: Parameters<MintRequestFn>[0]) => {
-    if (network.interrupt === 'offline') throw new Error('offline');
-    const swap = options.endpoint.endsWith('/swap');
-    if (swap) {
-      const body = options.requestBody;
-      swaps.push(typeof body === 'string' ? body : JSON.stringify(body));
-      if (network.interrupt === 'before') {
-        network.interrupt = 'offline';
-        throw new Error('lost request');
-      }
-    }
-    const result = await send<T>(options);
-    if (swap && network.interrupt === 'after') {
-      network.interrupt = 'offline';
-      throw new Error('lost response');
-    }
-    return result;
-  };
-  return { request, swaps, network };
 }
 
 function checkWire(body: string, plan: SendSwapPlan, secrets: string[]) {

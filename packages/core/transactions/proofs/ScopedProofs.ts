@@ -63,7 +63,11 @@ export interface MeltSendProofsInput extends Omit<OwnedProofsInput, 'ownership'>
 
 /** Proof reads and mutations within an existing transaction; never opens or commits one. */
 export interface ScopedProofs extends ProofQueries {
-  importRestored(mintUrl: string, proofs: CoreProof[]): Promise<RestoredProofChanges>;
+  importRestored(
+    mintUrl: string,
+    proofs: CoreProof[],
+    deferredSecrets?: ReadonlySet<string>,
+  ): Promise<RestoredProofChanges>;
   saveCreated(mintUrl: string, proofs: CoreProof[]): Promise<void>;
   selectAndReserve(input: SelectAndReserveProofsInput): Promise<{
     sendAmount: Amount;
@@ -109,7 +113,11 @@ export class RepositoryScopedProofs implements ScopedProofs {
     private readonly selectProofs: SelectProofs = selectProofsRGLI,
   ) {}
 
-  async importRestored(mintUrl: string, proofs: CoreProof[]): Promise<RestoredProofChanges> {
+  async importRestored(
+    mintUrl: string,
+    proofs: CoreProof[],
+    deferredSecrets?: ReadonlySet<string>,
+  ): Promise<RestoredProofChanges> {
     mintUrl = normalizeMintUrl(mintUrl);
     if (
       new Set(proofs.map((proof) => proof.secret)).size !== proofs.length ||
@@ -138,27 +146,27 @@ export class RepositoryScopedProofs implements ScopedProofs {
         assertBearerAuthority(incoming);
       }
       const stored = existing.get(incoming.secret);
-      if (stored) {
-        if (
-          stored.id !== incoming.id ||
+      if (
+        stored &&
+        (stored.id !== incoming.id ||
           !stored.amount.equals(incoming.amount) ||
           stored.C !== incoming.C ||
           !sameSpendInfo(stored.spend_info, incoming.spend_info) ||
-          stored.unit !== incoming.unit
-        ) {
-          throw new ProofValidationError('Conflicting proof already exists for restored output');
-        }
-        // Only mint-held proofs no operation references are released without an operation's decision.
-        if (
-          stored.state === 'pending' &&
-          stored.usedByOperationId == null &&
-          stored.createdByOperationId == null &&
-          incoming.state !== 'pending'
-        ) {
-          updated.push({ ...stored, state: incoming.state });
-        }
-      } else if (incoming.state !== 'spent') {
-        inserted.push(incoming);
+          stored.unit !== incoming.unit)
+      ) {
+        throw new ProofValidationError('Conflicting proof already exists for restored output');
+      }
+      // Check immutable data even when the owning operation must decide the state.
+      if (deferredSecrets?.has(incoming.secret)) continue;
+      if (!stored) {
+        if (incoming.state !== 'spent') inserted.push(incoming);
+      } else if (
+        stored.state === 'pending' &&
+        stored.usedByOperationId == null &&
+        stored.createdByOperationId == null &&
+        incoming.state !== 'pending'
+      ) {
+        updated.push({ ...stored, state: incoming.state });
       }
     }
     for (const proof of updated) {

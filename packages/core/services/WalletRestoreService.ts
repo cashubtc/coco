@@ -1,5 +1,7 @@
 import { type Proof, Mint, Wallet, sumProofs, type OutputDataCreator } from '@cashu/cashu-ts';
 import { mapProofToCoreProof, normalizeMintUrl } from '@core/utils';
+import { checkProofStates } from '../infra/ProofState.ts';
+import { ProofValidationError } from '../models/Error.ts';
 import type { ReceiveOperationService } from '../operations/receive/ReceiveOperationService.ts';
 import type { SweepKeysetResult, SweepKeysetSummary } from '../models/Sweep.ts';
 import type { CoreTransactionRunner } from '../transactions/CoreTransaction.ts';
@@ -63,14 +65,9 @@ export class WalletRestoreService {
         counter: this.restoreStartCounter,
         keysetId,
       });
-      const states = proofs.length ? await sweepWallet.checkProofsStates(proofs) : [];
-      if (
-        !Array.isArray(states) ||
-        states.length !== proofs.length ||
-        states.some((state) => !state || !['UNSPENT', 'PENDING', 'SPENT'].includes(state.state))
-      ) {
-        throw new Error('Malformed state check');
-      }
+      if (proofs.some((proof) => proof.id !== keysetId))
+        throw new ProofValidationError('Swept proof belongs to a different keyset');
+      const states = await checkProofStates(sweepWallet, proofs);
       const available: Proof[] = [];
       const pending: Proof[] = [];
       for (const [index, state] of states.entries()) {
@@ -144,14 +141,7 @@ export class WalletRestoreService {
     const normalizedUnit = normalizeUnit(unit, { defaultUnit: DEFAULT_UNIT });
     const { proofs, lastCounterWithSignature } = await this.scanKeyset(wallet, keysetId);
     // All remote work completes before opening the local transaction.
-    const states = proofs.length ? await wallet.checkProofsStates(proofs) : [];
-    if (
-      !Array.isArray(states) ||
-      states.length !== proofs.length ||
-      states.some((state) => !state || !['UNSPENT', 'PENDING', 'SPENT'].includes(state.state))
-    ) {
-      throw new Error('Malformed state check');
-    }
+    const states = await checkProofStates(wallet, proofs);
     const candidates = proofs.flatMap((proof, index) =>
       mapProofToCoreProof(
         mintUrl,
