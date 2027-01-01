@@ -83,9 +83,8 @@ it('rejects with the original error and keeps the last record if the follow-up r
   expect(result.current.pending).toBeNull();
 });
 
-it('clears a deleted init Receive only for observers still on its original Manager', async () => {
+async function initReceive() {
   const original = await receiveWallet();
-  const replacement = await wallet();
   const init: InitReceiveOperation = {
     id: 'legacy',
     state: 'init',
@@ -98,6 +97,33 @@ it('clears a deleted init Receive only for observers still on its original Manag
   };
   // Insert after startup recovery, which would otherwise remove these legacy drafts.
   await original.repo.receiveOperationRepository.create(init);
+  return { original, init };
+}
+
+it('keeps a confirmed init Receive deletion when another command races its reread', async () => {
+  const { original, init } = await initReceive();
+  const first = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const peer = renderHook(() => useReceiveOperation(init), { wrapper: original.wrapper });
+  const pending = createDeferred<void>();
+  original.get.mockImplementation(async (id: string) => {
+    const record = await original.read(id);
+    if (!record) await pending.promise;
+    return record;
+  });
+  await act(() => first.result.current.cancel());
+  original.get.mockImplementation(original.read);
+  await act(async () => {
+    await expect(peer.result.current.refresh()).rejects.toThrow('not found');
+    pending.resolve();
+  });
+  for (const { result } of [first, peer]) {
+    expect(result.current).toMatchObject({ operation: null, isLoading: false, readError: null });
+  }
+});
+
+it('clears a deleted init Receive only for observers still on its original Manager', async () => {
+  const { original, init } = await initReceive();
+  const replacement = await wallet();
   await replacement.repo.receiveOperationRepository.create({ ...init, createdAt: 2 });
   const observers = renderHook(() => [useReceiveOperation(init), useReceiveOperation(init.id)], {
     wrapper: original.wrapper,

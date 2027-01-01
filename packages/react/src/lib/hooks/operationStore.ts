@@ -23,7 +23,7 @@ interface Snapshot<T> {
 interface Entry<T> {
   snapshot: Snapshot<T>;
   listeners: Set<Listener>;
-  read?: symbol;
+  read?: { confirmDeletion: boolean };
 }
 
 const empty = { operation: null, isLoading: false, readError: null };
@@ -68,10 +68,10 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
       if (entry) apply(entry, operation);
     }
 
-    // Only the most recent read can report a failure or confirm a deletion. A
-    // lifecycle event can supply the record while the first read is outstanding.
-    async function read(entry: Entry<T>, id: string, allowMissing = false) {
-      const request = Symbol();
+    // A newer command can supersede an in-flight read. If a cancellation
+    // deleted the record, its replacement read can still confirm the deletion.
+    async function read(entry: Entry<T>, id: string, confirmDeletion = false) {
+      const request = { confirmDeletion: confirmDeletion || !!entry.read?.confirmDeletion };
       entry.read = request;
       const before = entry.snapshot;
       try {
@@ -79,7 +79,7 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         if (entry.read !== request) return;
         if (!operation) {
           if (before !== entry.snapshot) return;
-          if (!allowMissing) throw new Error(`Operation ${id} not found`);
+          if (!request.confirmDeletion) throw new Error(`Operation ${id} not found`);
           // A cancelled init Receive is gone. A new observer of the same ID
           // should start its own read without changing this successful deletion.
           release(id, entry);
@@ -147,9 +147,9 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         if (local.snapshot !== empty) apply(entries.get(operation.id) ?? local, operation, true);
       }
 
-      function reread(allowMissing = false) {
+      function reread(confirmDeletion = false) {
         if (id !== null && local.snapshot !== empty)
-          void read(entries.get(id) ?? local, id, allowMissing);
+          void read(entries.get(id) ?? local, id, confirmDeletion);
       }
 
       return { getSnapshot, subscribe, update, reread };
