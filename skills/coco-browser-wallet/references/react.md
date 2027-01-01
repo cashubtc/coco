@@ -44,25 +44,26 @@ awaitable teardown handle. When switching Wallets or closing IndexedDB requires 
 use the app-owned session path below so the owner can await `dispose()` before closing the database.
 
 If the app already owns an initialized Coco Session, pass `manager={coco}` instead of `config`.
-The app retains responsibility for calling `dispose()` in that mode. Choose one ownership path
-for a session.
+The app retains responsibility for calling `dispose()` in that mode. Both `ManagerProvider` and
+`CocoCashuProvider` remount their children when the Manager changes. Keep IDs scoped to the Wallet
+when explicitly resuming work in a new Coco Session.
 
 ## Choose a hook
 
 `CocoCashuProvider` supplies the manager, mint, and balance providers used below. For custom
 composition, load the [Providers guide](https://cashubtc.github.io/coco/pages/react-providers).
 
-| Need                                                       | Hook                                                                                    |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Access the core APIs on the existing session               | `useManager()`                                                                          |
-| List Known Mints and manage trust                          | `useMints()`                                                                            |
-| List Trusted Mints and manage trust                        | `useTrustedMints()`                                                                     |
-| Query balances with optional mint, unit, and trust filters | `useBalances(scope?)`                                                                   |
-| Query balances for Trusted Mints                           | `useTrustedBalance()`                                                                   |
-| Read the balance provider's existing snapshot              | `useBalanceContext()`                                                                   |
-| Browse history by page or load more                        | `usePaginatedHistory(pageSize?)`                                                        |
-| Bind an ecash send or receive                              | `useSendOperation(initialOperationOrId?)`, `useReceiveOperation(initialOperationOrId?)` |
-| Bind a quote-backed mint or melt                           | `useMintOperation(initialOperationOrId?)`, `useMeltOperation(initialOperationOrId?)`    |
+| Need                                                       | Hook                                                                      |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Access the core APIs on the existing session               | `useManager()`                                                            |
+| List Known Mints and manage trust                          | `useMints()`                                                              |
+| List Trusted Mints and manage trust                        | `useTrustedMints()`                                                       |
+| Query balances with optional mint, unit, and trust filters | `useBalances(scope?)`                                                     |
+| Query balances for Trusted Mints                           | `useTrustedBalance()`                                                     |
+| Read the balance provider's existing snapshot              | `useBalanceContext()`                                                     |
+| Browse history by page or load more                        | `usePaginatedHistory(pageSize?)`                                          |
+| Bind an ecash send or receive                              | `useSendOperation(operationOrId?)`, `useReceiveOperation(operationOrId?)` |
+| Bind a quote-backed mint or melt                           | `useMintOperation(operationOrId?)`, `useMeltOperation(operationOrId?)`    |
 
 `useBalanceContext()` consumes the provider's snapshot; `useBalances(scope?)` owns a separate
 query/subscription and returns a `refresh()` action. Use the scoped hook when the view needs its
@@ -71,33 +72,33 @@ declarations for individual return values and action signatures.
 
 ## Bind UI to operations
 
-Use `useSendOperation`, `useReceiveOperation`, `useMintOperation`, and `useMeltOperation` for their
-respective flows. Each hook owns one local operation binding:
+Each hook follows one operation. Use the same ID in multiple components on a Manager to share
+records and lifecycle updates. Changing the ID selects another operation immediately.
 
-- `prepare(input)` creates and binds an operation. Once bound, call `execute()`, `cancel()`,
-  `refresh()`, or the other supported follow-up actions without an operation ID.
-- Render durable state from `currentOperation`. `executeResult` contains execute-specific data,
-  including a send's Token object. Obtain `const coco = useManager()` at the top level of the
-  component and encode the returned token with `coco.wallet.encodeToken(token)`.
-- `isLoading`, `status`, and `error` describe the local async action, not settlement. Disable
-  conflicting buttons while loading and catch rejected action promises in event handlers.
-- For a resume screen, pass the persisted operation or ID as the initial hook argument. That
-  argument is initial-only; remount with a new key to switch operations.
-  For a resumed send, check `currentOperation?.state === 'pending'` and that
-  `currentOperation.token` exists before encoding it with `coco.wallet.encodeToken()` for delivery.
-  `executeResult` is local hook state and is not restored after reload. The persisted token is the
-  canonical copy for P2PK sends.
-- `reset()` clears the local binding. Cancel an eligible prepared operation through its action
-  before resetting when the user intends to abandon it; resetting alone leaves durable work.
-
-The operation hooks observe operation events; app-level polling is unnecessary for ordinary
-state updates.
+- Omit the argument to start unbound. `prepare(input)` creates and selects a new operation even
+  if one is already selected. Decide which controls to show from `operation?.state`.
+- Check `isLoading` and `readError` before offering a new operation when `operation` is null.
+  An initially missing ID is a read error. A later read failure can leave a record visible.
+  Show a warning alongside that record.
+- Disable conflicting actions while `pending !== null`. Catch command rejections in handlers.
+  The command's own outcome is independent of any subsequent local read. Call `refresh()` for an
+  explicit check or recovery. A rejected Send reclaim can leave the Send in `rolling_back`.
+- Follow-up commands supply the selected ID. Send `execute({ memo })` returns `{ operation, token }`.
+  Receive and Melt accept `cancel(reason)`. Melt also accepts `reclaim(reason)`.
+- For a resumed Send, check `operation?.state === 'pending'` and that `operation.token` exists
+  before encoding it with `coco.wallet.encodeToken(operation.token)` for delivery. The persisted
+  token is the canonical copy for P2PK sends.
+- `reset()` clears only this hook's selection. Submitted commands continue. A late `prepare()`
+  cannot overwrite a newer selection. Cancel eligible prepared work explicitly when the user
+  intends to abandon it.
 
 ## Use core APIs for flows without dedicated hooks
 
 Call `const coco = useManager()` at the top level of the component, then use that session from
 event handlers or effects. These flows have no dedicated React hooks; apply their shared guidance:
 
+- `coco.ops` for operation lists and quote lookups, such as `coco.ops.send.listPrepared()` and
+  `coco.ops.mint.listByQuote({ mintUrl, quoteId })`.
 - `coco.quotes` for quote creation, import, lookup, listing, and refresh. Read
   [Shared mint and melt lifecycle](../../coco-wallet/references/quote-operations.md), then pass a
   quote to `useMintOperation().prepare()` or `useMeltOperation().prepare()` through the hook

@@ -1,0 +1,198 @@
+import { MemoryRepositories, type PreparedSendOperation } from '@cashu/coco-core';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
+import { expect, it, vi } from 'vitest';
+import { fundedWallet } from '../../test/fundedWallet';
+import { interceptOperationReads } from '../../test/operationReads';
+import { createDeferred, createHookWrapper } from '../../test/testUtils';
+import { useSendOperation, type SendOperationExecuteResult } from '../index';
+
+async function setup() {
+  const repo = new MemoryRepositories();
+  const trust = vi.fn(repo.mintRepository.isTrustedMint);
+  repo.mintRepository = new Proxy(repo.mintRepository, {
+    get: (target, key) => (key === 'isTrustedMint' ? trust : Reflect.get(target, key)),
+  });
+  const { read, get } = interceptOperationReads(repo, 'send');
+  const { manager, mintUrl } = await fundedWallet(repo);
+  const old = await manager.ops.send.prepare({ mintUrl, amount: 8 });
+  const next = await manager.ops.send.prepare({ mintUrl, amount: 4 });
+  const wrapper = createHookWrapper(manager);
+  const mount = () =>
+    renderHook((binding) => useSendOperation(binding), {
+      initialProps: old,
+      reactStrictMode: true,
+      wrapper,
+    });
+  return { manager, mintUrl, old, next, wrapper, mount, trust, get, read };
+}
+
+const interleavings = [
+  { change: 'reset', outcome: 'resolves' },
+  { change: 'reset', outcome: 'rejects' },
+  { change: 'retarget', outcome: 'resolves' },
+  { change: 'retarget', outcome: 'rejects' },
+] as const;
+
+it.each(interleavings)(
+  'preserves the next selection and its lock when prepare $outcome after $change',
+  async ({ change, outcome }: (typeof interleavings)[number]) => {
+    const { mintUrl, next, mount, trust, manager } = await setup();
+    const { result, rerender } = mount();
+    const first = createDeferred<boolean>();
+    const second = createDeferred<boolean>();
+    trust.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    let initial!: Promise<PreparedSendOperation>;
+    act(() => {
+      initial = result.current.prepare({ mintUrl, amount: 2 });
+    });
+    expect(result.current.pending).toBe('prepare');
+    expect(result.current.isLoading).toBe(false);
+    await expect(result.current.execute()).rejects.toThrow('already in progress');
+
+    if (change === 'reset') act(() => result.current.reset());
+    else rerender(next);
+    const selected = change === 'reset' ? null : next;
+    expect(result.current.operation).toBe(selected);
+    expect(result.current.pending).toBeNull();
+
+    let replacement!: Promise<PreparedSendOperation>;
+    act(() => {
+      replacement = result.current.prepare({ mintUrl, amount: 1 });
+    });
+    await act(async () => {
+      if (outcome === 'rejects') {
+        const error = new Error('first preparation failed');
+        first.reject(error);
+        await expect(initial).rejects.toBe(error);
+      } else {
+        first.resolve(true);
+        const prepared = await initial;
+        expect(await manager.ops.send.get(prepared.id)).toEqual(prepared);
+      }
+    });
+    expect(result.current.operation).toBe(selected);
+    expect(result.current.pending).toBe('prepare');
+    expect(result.current.readError).toBeNull();
+    await expect(result.current.prepare({ mintUrl, amount: 1 })).rejects.toThrow(
+      'already in progress',
+    );
+    const prepared = await act(() => {
+      second.resolve(true);
+      return replacement;
+    });
+    expect(result.current.operation).toEqual(prepared);
+    expect(result.current.pending).toBeNull();
+  },
+);
+
+it.each(interleavings)(
+  'settles execute for its original caller and observers when it $outcome after $change',
+  async ({ change, outcome }: (typeof interleavings)[number]) => {
+    const { mount, get, read, next, old } = await setup();
+    const { result, rerender } = mount();
+    const other = mount();
+    const gate = createDeferred<void>();
+    get.mockImplementationOnce(async (id: string) => {
+      await gate.promise;
+      return read(id);
+    });
+    let execution!: Promise<SendOperationExecuteResult>;
+    act(() => {
+      execution = result.current.execute({ memo: 'Lunch' });
+    });
+    expect(result.current.pending).toBe('execute');
+    expect(other.result.current.pending).toBeNull();
+    if (change === 'reset') act(() => result.current.reset());
+    else rerender(next);
+    expect(result.current.pending).toBeNull();
+    await act(async () => {
+      if (outcome === 'rejects') {
+        const error = new Error('interrupted');
+        gate.reject(error);
+        await expect(execution).rejects.toBe(error);
+      } else {
+        gate.resolve();
+        const { operation, token } = await execution;
+        expect(operation.id).toBe(old.id);
+        expect(token.memo).toBe('Lunch');
+      }
+    });
+    expect(result.current.operation).toBe(change === 'reset' ? null : next);
+    expect(result.current.readError).toBeNull();
+    expect(other.result.current.operation?.state).toBe(
+      outcome === 'rejects' ? 'prepared' : 'pending',
+    );
+  },
+);
+
+it('allows reset, prepare and execute before React commits the new selection', async () => {
+  const { mintUrl, mount } = await setup();
+  const { result } = mount();
+  const { reset, prepare, execute } = result.current;
+  const sent = await act(async () => {
+    reset();
+    const operation = await prepare({ mintUrl, amount: { amount: 2, unit: 'SAT' } });
+    const sent = await execute({ memo: 'Lunch' });
+    expect(sent.operation.id).toBe(operation.id);
+    return sent;
+  });
+  expect(result.current.operation).toEqual(sent.operation);
+  expect(result.current.pending).toBeNull();
+});
+
+it('targets the new binding from a child layout effect before the parent effect runs', async () => {
+  const { manager, wrapper, old, next } = await setup();
+  let cancellation!: Promise<void>;
+  function Cancel({ cancel }: { cancel: () => Promise<void> }) {
+    useLayoutEffect(() => {
+      cancellation = cancel();
+    }, [cancel]);
+    return null;
+  }
+  function Screen({ send }: { send: PreparedSendOperation }) {
+    const { cancel } = useSendOperation(send);
+    return send.id === next.id ? <Cancel cancel={cancel} /> : null;
+  }
+  const screen = render(<Screen send={old} />, { wrapper });
+  screen.rerender(<Screen send={next} />);
+  await act(() => cancellation);
+  expect((await manager.ops.send.get(old.id))?.state).toBe('prepared');
+  expect((await manager.ops.send.get(next.id))?.state).toBe('rolled_back');
+});
+
+it('discards the pending prepare when the binding changes away and back to the same ID', async () => {
+  const { mintUrl, mount, trust, old, next } = await setup();
+  const { result, rerender } = mount();
+  const gate = createDeferred<boolean>();
+  trust.mockReturnValueOnce(gate.promise);
+  let preparation!: Promise<PreparedSendOperation>;
+  act(() => {
+    preparation = result.current.prepare({ mintUrl, amount: 2 });
+  });
+  rerender(next);
+  rerender(old);
+  expect(result.current.pending).toBeNull();
+  const prepared = await act(() => {
+    gate.resolve(true);
+    return preparation;
+  });
+  expect(prepared.id).not.toBe(old.id);
+  expect(result.current.operation).toBe(old);
+  expect(result.current.pending).toBeNull();
+});
+
+it('lets prepare select a new Send after an initially missing ID', async () => {
+  const { mintUrl, wrapper } = await setup();
+  const { result } = renderHook(() => useSendOperation('missing'), {
+    wrapper,
+    reactStrictMode: true,
+  });
+  await waitFor(() => expect(result.current.readError?.message).toContain('missing'));
+  await act(async () => {
+    await expect(result.current.execute()).rejects.toThrow('No current operation');
+  });
+  const prepared = await act(() => result.current.prepare({ mintUrl, amount: 2 }));
+  expect(result.current.operation).toBe(prepared);
+  expect(result.current.readError).toBeNull();
+});

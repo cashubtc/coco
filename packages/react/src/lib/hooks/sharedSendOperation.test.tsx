@@ -8,6 +8,7 @@ import { act, cleanup, render, renderHook, waitFor } from '@testing-library/reac
 import { Activity, useLayoutEffect, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { openSession } from '../../test/session';
+import { interceptOperationReads } from '../../test/operationReads';
 import { createDeferred, createHookWrapper } from '../../test/testUtils';
 import { ManagerProvider } from '../providers/Manager';
 import { useSendOperation, type SendOperationExecuteResult } from './useSendOperation';
@@ -53,12 +54,7 @@ async function wallet(value = 8) {
       usedByOperationId: prepared.id,
     },
   ]);
-  const read = repo.sendOperationRepository.getById;
-  const get = vi.fn(read);
-  // Delay delivery after the repository's read lock is released, so writes can commit.
-  repo.sendOperationRepository = new Proxy(repo.sendOperationRepository, {
-    get: (target, key) => (key === 'getById' ? get : Reflect.get(target, key)),
-  });
+  const { get, delayRead } = interceptOperationReads(repo, 'send');
   const seed = crypto.getRandomValues(new Uint8Array(64));
   async function startSession() {
     const manager = await openSession(repo, seed);
@@ -67,18 +63,6 @@ async function wallet(value = 8) {
   }
   const manager = await startSession();
   get.mockClear();
-
-  function delayRead() {
-    const started = createDeferred<void>();
-    const release = createDeferred<void>();
-    get.mockImplementationOnce(async (id: string) => {
-      const snapshot = await read(id);
-      started.resolve();
-      await release.promise;
-      return snapshot;
-    });
-    return { started: started.promise, release: release.resolve };
-  }
 
   return { manager, startSession, prepared, get, delayRead, wrapper: createHookWrapper(manager) };
 }
@@ -109,8 +93,8 @@ it('shares a read across StrictMode observers and keeps the remaining observer s
   });
   const third = renderHook(() => useSendOperation(prepared.id), { wrapper });
 
-  await waitFor(() => expect(first.result.current.currentOperation).toEqual(prepared));
-  expect(second.result.current.currentOperation).toBe(first.result.current.currentOperation);
+  await waitFor(() => expect(first.result.current.operation).toEqual(prepared));
+  expect(second.result.current.operation).toBe(first.result.current.operation);
   expect(get).toHaveBeenCalledTimes(1);
   expect(on).toHaveBeenCalledTimes(registrations);
 
@@ -119,22 +103,22 @@ it('shares a read across StrictMode observers and keeps the remaining observer s
   await act(async () => {
     await manager.ops.send.execute(prepared.id);
   });
-  expect(first.result.current.currentOperation).toBeNull();
-  expect(third.result.current.currentOperation?.state).toBe('pending');
+  expect(first.result.current.operation).toBeNull();
+  expect(third.result.current.operation?.state).toBe('pending');
   third.unmount();
   for (const unsubscribe of on.mock.results) expect(unsubscribe.value).toHaveBeenCalledOnce();
 
   // A new observer after the last one left starts a fresh subscription without a cached token.
   const next = renderHook(() => useSendOperation(prepared), { wrapper });
   expect(on.mock.calls.length).toBeGreaterThan(registrations);
-  expect(next.result.current.currentOperation).toEqual(prepared);
+  expect(next.result.current.operation).toEqual(prepared);
 });
 
 it('keeps the latest Send when React hides and reconnects the only observer', async () => {
   const { manager, prepared, wrapper } = await wallet();
   function Observer() {
-    const { currentOperation } = useSendOperation(prepared);
-    return <output>{currentOperation?.state}</output>;
+    const { operation } = useSendOperation(prepared);
+    return <output>{operation?.state}</output>;
   }
   const page = (mode: 'visible' | 'hidden') => (
     <Activity mode={mode}>
@@ -155,10 +139,10 @@ it('keeps the latest Send when React hides and reconnects the only observer', as
   // An unrelated mount starts fresh. Reconnecting reconciles the two snapshots.
   view.rerender(page('hidden'));
   const peer = renderHook(() => useSendOperation(prepared), { wrapper });
-  expect(peer.result.current.currentOperation?.state).toBe('prepared');
+  expect(peer.result.current.operation?.state).toBe('prepared');
   view.rerender(page('visible'));
   expect(view.container.textContent).toBe('pending');
-  expect(peer.result.current.currentOperation?.state).toBe('pending');
+  expect(peer.result.current.operation?.state).toBe('pending');
 });
 
 it('shares an action result even when the initiating observer resets before it arrives', async () => {
@@ -179,10 +163,10 @@ it('shares an action result even when the initiating observer resets before it a
     read.release();
     await refresh;
   });
-  expect(first.result.current.currentOperation).toBeNull();
-  expect(first.result.current.status).toBe('idle');
-  expect(second.result.current.currentOperation?.state).toBe('rolled_back');
-  expect(second.result.current.status).toBe('idle');
+  expect(first.result.current.operation).toBeNull();
+  expect(first.result.current.pending).toBeNull();
+  expect(second.result.current.operation?.state).toBe('rolled_back');
+  expect(second.result.current.pending).toBeNull();
 });
 
 it('orders object bindings and delayed reads by revision, including legacy records', async () => {
@@ -202,7 +186,7 @@ it('orders object bindings and delayed reads by revision, including legacy recor
   );
   await act(async () => read.release());
   for (const observer of [first, second, older, legacy]) {
-    expect(observer.result.current.currentOperation).toBe(newer);
+    expect(observer.result.current.operation).toBe(newer);
   }
 });
 
@@ -211,18 +195,18 @@ it('resumes a persisted Send by ID when returning to the original Manager', asyn
   const other = await startSession();
   const provider = changingManager(manager);
   const { result, rerender } = renderHook(() => useSendOperation(prepared.id), provider);
-  await waitFor(() => expect(result.current.currentOperation).toEqual(prepared));
+  await waitFor(() => expect(result.current.operation).toEqual(prepared));
   provider.switchTo(other);
   rerender();
-  await waitFor(() => expect(result.current.status).toBe('success'));
+  await waitFor(() => expect(result.current.operation).toEqual(prepared));
   await act(async () => {
     await other.ops.send.cancel(prepared.id);
   });
-  expect(result.current.currentOperation?.state).toBe('rolled_back');
+  expect(result.current.operation?.state).toBe('rolled_back');
 
   provider.switchTo(manager);
   rerender();
-  await waitFor(() => expect(result.current.currentOperation?.state).toBe('rolled_back'));
+  await waitFor(() => expect(result.current.operation?.state).toBe('rolled_back'));
 });
 
 it('isolates identical IDs across Managers even when a previous read completes late', async () => {
@@ -234,14 +218,14 @@ it('isolates identical IDs across Managers even when a previous read completes l
   await read.started;
   provider.switchTo(b.manager);
   rerender();
-  await waitFor(() => expect(result.current.currentOperation).toEqual(b.prepared));
+  await waitFor(() => expect(result.current.operation).toEqual(b.prepared));
   const other = renderHook(() => useSendOperation(a.prepared), { wrapper: a.wrapper });
   await act(async () => {
     read.release();
     await a.manager.ops.send.execute(a.prepared.id);
   });
-  expect(other.result.current.currentOperation?.state).toBe('pending');
-  expect(result.current.currentOperation).toEqual(b.prepared);
+  expect(other.result.current.operation?.state).toBe('pending');
+  expect(result.current.operation).toEqual(b.prepared);
 });
 
 it('does not rejoin an abandoned read on a same-turn round trip between Managers', async () => {
@@ -258,7 +242,7 @@ it('does not rejoin an abandoned read on a same-turn round trip between Managers
   provider.switchTo(a.manager);
   rerender();
   await act(async () => read.release());
-  expect(result.current.currentOperation?.state).toBe('rolled_back');
+  expect(result.current.operation?.state).toBe('rolled_back');
 });
 
 it('starts with an independent action lock and keeps a late result on the original Manager', async () => {
@@ -266,7 +250,7 @@ it('starts with an independent action lock and keeps a late result on the origin
   const b = await wallet(4);
   const provider = changingManager(a.manager);
   const { result, rerender } = renderHook(() => useSendOperation(a.prepared.id), provider);
-  await waitFor(() => expect(result.current.currentOperation).toEqual(a.prepared));
+  await waitFor(() => expect(result.current.operation).toEqual(a.prepared));
   const other = renderHook(() => useSendOperation(a.prepared), { wrapper: a.wrapper });
   const read = a.delayRead();
   let execution!: Promise<SendOperationExecuteResult>;
@@ -275,25 +259,26 @@ it('starts with an independent action lock and keeps a late result on the origin
   });
   await read.started;
   rerender();
-  expect(result.current.isLoading).toBe(true);
+  expect(result.current.pending).toBe('execute');
+  expect(result.current.isLoading).toBe(false);
   await expect(result.current.cancel()).rejects.toThrow('Operation already in progress');
 
   provider.switchTo(b.manager);
   rerender();
-  await waitFor(() => expect(result.current.currentOperation).toEqual(b.prepared));
+  await waitFor(() => expect(result.current.operation).toEqual(b.prepared));
   expect(result.current.isLoading).toBe(false);
   await act(() => result.current.cancel());
-  expect(result.current.currentOperation?.state).toBe('rolled_back');
+  expect(result.current.operation?.state).toBe('rolled_back');
 
   const completed = await act(async () => {
     read.release();
     return execution;
   });
   expect(completed.operation.state).toBe('pending');
-  expect(other.result.current.currentOperation?.state).toBe('pending');
-  expect(result.current.currentOperation?.state).toBe('rolled_back');
-  expect(result.current.executeResult).toBeNull();
-  expect(result.current.error).toBeNull();
+  expect(other.result.current.operation?.state).toBe('pending');
+  expect(result.current.operation?.state).toBe('rolled_back');
+  expect(result.current.pending).toBeNull();
+  expect(result.current.readError).toBeNull();
 });
 
 it('clears the previous token while the replacement Manager loads the same ID', async () => {
@@ -301,22 +286,22 @@ it('clears the previous token while the replacement Manager loads the same ID', 
   const b = await wallet(4);
   const provider = changingManager(a.manager);
   const { result, rerender } = renderHook(() => useSendOperation(a.prepared.id), provider);
-  await waitFor(() => expect(result.current.currentOperation).toEqual(a.prepared));
+  await waitFor(() => expect(result.current.operation).toEqual(a.prepared));
   const executed = await act(() => result.current.execute());
-  expect(result.current.executeResult?.token).toBe(executed.token);
+  expect(result.current.operation).toMatchObject({ state: 'pending', token: executed.token });
 
   const read = b.delayRead();
   provider.switchTo(b.manager);
   rerender();
   await read.started;
-  expect(result.current.currentOperation).toBeNull();
-  expect(result.current.executeResult).toBeNull();
+  expect(result.current.operation).toBeNull();
+  expect(result.current.pending).toBeNull();
   expect(result.current.isLoading).toBe(true);
   await act(async () => read.release());
-  expect(result.current.currentOperation).toEqual(b.prepared);
+  expect(result.current.operation).toEqual(b.prepared);
 });
 
-it('keeps a layout-effect execution loading when an ID observer mounts with a shared record', async () => {
+it('keeps a layout-effect execution pending when an ID observer mounts with a shared record', async () => {
   const { prepared, wrapper, delayRead } = await wallet();
   const first = renderHook(() => useSendOperation(prepared), { wrapper });
   const read = delayRead();
@@ -324,10 +309,10 @@ it('keeps a layout-effect execution loading when an ID observer mounts with a sh
   const { result } = renderHook(
     () => {
       const send = useSendOperation(prepared.id);
-      const { currentOperation, execute } = send;
+      const { operation, execute } = send;
       useLayoutEffect(() => {
-        if (currentOperation) execution ??= execute();
-      }, [currentOperation, execute]);
+        if (operation) execution ??= execute();
+      }, [operation, execute]);
       return send;
     },
     { wrapper },
@@ -336,16 +321,17 @@ it('keeps a layout-effect execution loading when an ID observer mounts with a sh
     await read.started;
   });
   expect(execution).toBeDefined();
-  expect(result.current.isLoading).toBe(true);
+  expect(result.current.pending).toBe('execute');
+  expect(result.current.isLoading).toBe(false);
   await expect(result.current.cancel()).rejects.toThrow('Operation already in progress');
   await act(async () => {
     read.release();
     await execution;
   });
-  expect(result.current.status).toBe('success');
-  expect(result.current.currentOperation?.state).toBe('pending');
-  expect(first.result.current.currentOperation).toBe(result.current.currentOperation);
-  expect(first.result.current.executeResult).toBeNull();
+  expect(result.current.pending).toBeNull();
+  expect(result.current.operation?.state).toBe('pending');
+  expect(first.result.current.operation).toBe(result.current.operation);
+  expect(first.result.current.pending).toBeNull();
 });
 
 it('recovers all ID observers when a later read succeeds after a shared failure', async () => {
@@ -355,15 +341,15 @@ it('recovers all ID observers when a later read succeeds after a shared failure'
   const mount = () => renderHook(() => useSendOperation(prepared.id), { wrapper });
   const first = mount();
   const second = mount();
-  await waitFor(() => expect(first.result.current.error).toBe(unavailable));
-  expect(second.result.current.error).toBe(unavailable);
+  await waitFor(() => expect(first.result.current.readError).toBe(unavailable));
+  expect(second.result.current.readError).toBe(unavailable);
   expect(get).toHaveBeenCalledOnce();
 
   const reopened = mount();
-  await waitFor(() => expect(reopened.result.current.currentOperation).toEqual(prepared));
+  await waitFor(() => expect(reopened.result.current.operation).toEqual(prepared));
   for (const { result } of [first, second]) {
-    expect(result.current.error).toBeNull();
-    expect(result.current.currentOperation).toBe(reopened.result.current.currentOperation);
+    expect(result.current.readError).toBeNull();
+    expect(result.current.operation).toBe(reopened.result.current.operation);
   }
 });
 
@@ -374,7 +360,7 @@ it('keeps an event that arrives before the initial read fails', async () => {
   const { result } = renderHook(() => useSendOperation(prepared.id), { wrapper });
   const { operation } = await act(() => manager.ops.send.execute(prepared.id));
   await act(async () => blocked.reject(new Error('Delayed read failed')));
-  expect(result.current.currentOperation).toEqual(operation);
-  expect(result.current.error).toBeNull();
+  expect(result.current.operation).toEqual(operation);
+  expect(result.current.readError).toBeNull();
   expect(result.current.isLoading).toBe(false);
 });

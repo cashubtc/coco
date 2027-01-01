@@ -20,39 +20,62 @@ npm install @cashu/coco-react @cashu/coco-core react
 
 ## Usage
 
+This example assumes a funded test Wallet. Pass its repository and mint URL,
+and supply an optional Send ID to resume a transfer.
+
 ```tsx
+import type { CocoConfig } from '@cashu/coco-core';
 import { CocoCashuProvider, localStorageSeedGetter, useSendOperation } from '@cashu/coco-react';
 
 const seedGetter = localStorageSeedGetter();
 
-function SendButton() {
-  const { prepare, execute, currentOperation, executeResult, isLoading } = useSendOperation();
-  const awaitingConfirmation = currentOperation?.state === 'prepared';
+type SendProps = {
+  mintUrl: string;
+  id?: string;
+  reportError: (error: unknown) => void;
+};
 
-  async function handleSend() {
-    if (awaitingConfirmation) {
-      await execute();
-      return;
-    }
+function SendButton({ mintUrl, id, reportError }: SendProps) {
+  const { operation, isLoading, readError, pending, prepare, execute } = useSendOperation(id);
 
-    await prepare({ mintUrl: 'https://mint.example', amount: 100 });
+  if (isLoading) return <p>Loading Send…</p>;
+  if (readError && !operation) return <p role="alert">Could not load this Send.</p>;
+  if (!operation) {
+    return (
+      <button
+        disabled={pending !== null}
+        onClick={() => prepare({ mintUrl, amount: 100 }).catch(reportError)}
+      >
+        Prepare 100 sat
+      </button>
+    );
   }
 
   return (
-    <button disabled={isLoading} onClick={() => void handleSend()}>
-      {awaitingConfirmation ? 'Confirm send' : executeResult ? 'Sent' : 'Prepare send'}
-    </button>
+    <>
+      {readError && <p role="alert">Showing the last known state.</p>}
+      {operation.state === 'prepared' ? (
+        <button
+          disabled={pending !== null}
+          onClick={() => execute({ memo: 'Lunch' }).catch(reportError)}
+        >
+          Confirm {operation.amount.toString()} {operation.unit}
+        </button>
+      ) : (
+        <p>Send is {operation.state}</p>
+      )}
+    </>
   );
 }
 
-export function App() {
+export function App({ repo, ...props }: SendProps & { repo: CocoConfig['repo'] }) {
   return (
     <CocoCashuProvider
       config={{ repo, seedGetter }}
       fallback={<div>Loading wallet...</div>}
       errorFallback={<div>Wallet failed to load.</div>}
     >
-      <SendButton />
+      <SendButton {...props} />
     </CocoCashuProvider>
   );
 }
@@ -72,29 +95,33 @@ environments without `window.navigator.locks`.
 > production, provide a `seedGetter` backed by storage appropriate for your application's threat
 > model.
 
-If your application already owns the manager lifecycle, pass an initialized
-manager instead:
+If your app supplies an initialized Manager, the app must dispose it.
+`CocoCashuProvider` disposes only Managers it creates from `config`.
 
 ```tsx
 <CocoCashuProvider manager={manager}>
-  <SendButton />
+  <SendButton mintUrl={mintUrl} id={selectedSendId} reportError={reportError} />
 </CocoCashuProvider>
 ```
 
-The `config` prop is initial-only. Remount the provider with a new React `key`
-when you intentionally need to initialize with a different config.
+Passing a different Manager to `ManagerProvider` or `CocoCashuProvider`
+remounts its children. The `config` prop is initial-only. Use a new React
+`key` to initialize from a different config.
 
-Each operation hook stays bound to one local operation flow for the lifetime of
-that hook instance. It starts unbound until you call the hook's creation action
-such as `prepare()`, and you can also initialize it from an existing operation
-or operation id for resume screens. That initial hook argument is only used on
-the first render; if a mounted component needs to switch to a different
-operation, remount the hook or component with a new React `key`.
+## Following an operation
 
-Components following the same Send on one Manager share `currentOperation`.
-To resume a pending Send, pass its ID to `useSendOperation(id)` and render
-`currentOperation.token` after checking that the state is `pending`. Each hook
-keeps its own `executeResult`, action status, and error. Calling `reset()` in
-one component leaves the others subscribed.
+The four operation hooks accept an ID or operation object. Change the ID to
+follow another operation in place. Omit the argument to start unbound.
+`prepare(input)` creates and selects a new operation, even when another is selected.
+`reset()` clears the local selection. Submitted commands continue and
+persisted operations stay in the Wallet.
 
-See the docs in `packages/docs` for provider composition and hook usage details.
+Observers of the same operation on one Manager share `operation`. For Send,
+`await execute({ memo })` returns `{ operation, token }`. To resume delivery,
+check for `operation.state === 'pending'` and an available `operation.token`.
+
+Use `isLoading` and `readError` for reads. Each hook tracks its own running
+command in `pending`. Catch command errors on the returned promise. Use
+`useManager().ops` to list operations or find them by quote.
+
+See the [hook guide and migration table](https://cashubtc.github.io/coco/pages/react-hooks#migrating-operation-hooks).

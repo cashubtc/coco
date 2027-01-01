@@ -4,29 +4,34 @@ The `@cashu/coco-react` package provides React providers and hooks around a
 Coco `Manager` so UI code can access balance, mints, history, and
 operation-oriented send, receive, mint, and melt flows.
 
-The canonical lifecycle surface lives under `manager.ops.*` in core. The React
-package mirrors that model directly with:
+Use `useSendOperation`, `useReceiveOperation`, `useMintOperation` or
+`useMeltOperation` to follow one operation. Pass an ID to resume persisted
+work. When a user chooses another operation, pass its ID to the same hook.
 
-- `useSendOperation()`
-- `useReceiveOperation()`
-- `useMintOperation()`
-- `useMeltOperation()`
+```tsx
+import { useSendOperation } from '@cashu/coco-react';
 
-Each hook exposes the same durable-operation story:
+export function SendStatus({ id }: { id: string }) {
+  const { operation, isLoading, readError } = useSendOperation(id);
+  if (isLoading) return <p>Loading Send…</p>;
+  if (!operation) return <p>Could not load this Send.</p>;
 
-- `currentOperation` for the persisted operation state you should render from
-- `executeResult` for the last execute-specific result, not the general
-  operation state
-- optional initial binding via an operation or `operationId` on first render
-- internal mount-time hydration when initialized with an `operationId`
-- no-arg follow-up actions that operate on the currently bound operation
-- `status`, `error`, `isLoading`, and `isError` for local async state
+  return (
+    <p>
+      {operation.state}
+      {readError && ' (last known state)'}
+    </p>
+  );
+}
+```
 
-The optional hook argument is initial-only. If your UI stays mounted while the
-target operation changes, remount the hook or component with a new React `key`.
-Use `refresh()` for stale persisted operations or recovery UI, not as normal
-happy-path polling. Lifecycle events update the bound `currentOperation`
-automatically when watchers, processors, or explicit actions move it forward.
+To start a new flow, omit the ID and call `prepare(input)` from an event
+handler. The hook selects the new operation. Other components observing the
+same operation see lifecycle updates automatically. Each hook reports its own
+running command in `pending`. Catch command errors on the returned promise.
+
+See the [hook guide](./react-hooks.md) for all four workflows and the
+[migration table](./react-hooks.md#migrating-operation-hooks) for breaking changes.
 
 ## Installation
 
@@ -61,10 +66,10 @@ export function App() {
 `CocoCashuProvider` is a convenience wrapper that composes `ManagerProvider`,
 `MintProvider`, and `BalanceProvider`.
 
-The `config` prop is initial-only. If you need to rebuild Coco with a different
-configuration, remount `CocoCashuProvider` with a new React `key`.
+The provider disposes the Manager it creates. It reads `config` only on mount.
+Use a new React `key` to initialize with a different configuration.
 
-If your application already owns initialization, pass an existing manager:
+If your app supplies the Manager, the app is responsible for disposal.
 
 ```tsx
 <CocoCashuProvider manager={manager}>
@@ -72,6 +77,9 @@ If your application already owns initialization, pass an existing manager:
 </CocoCashuProvider>
 ```
 
-For operation hooks, `ManagerProvider` is the only required context. The mint
-and balance providers are only needed for derived-data hooks such as
-`useBalances()`, `useTrustedBalance()`, and `useMints()`.
+Both `CocoCashuProvider` and `ManagerProvider` preserve child state while the
+Manager stays the same. Passing a different Manager remounts all children
+under its Coco Session. Pass only IDs that belong to that Wallet.
+
+Operation hooks require only `ManagerProvider`. See [Providers and Contexts](./react-providers.md)
+for custom provider composition.

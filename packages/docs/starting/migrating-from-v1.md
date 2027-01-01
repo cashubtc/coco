@@ -401,22 +401,20 @@ trace the payload that produced the receive.
 
 ## React hook migration
 
-The React operation hooks mirror `manager.ops.*`, so quote-related hook helpers
-changed with the core operation APIs.
+Use `const manager = useManager()` at the top level of your component.
+For the current React hooks, move quote and list queries to the Manager.
 
-- `useMintOperation().importQuote` was removed. Import quotes through
-  `manager.quotes.mint.import(...)`, then call `useMintOperation().prepare(...)`
-  when the UI is ready to track redemption as a mint operation.
-- `useMintOperation().getByQuote` was removed. Use
-  `useMintOperation().listByQuote({ mintUrl, quoteId })`.
-- `useMintOperation().listByQuote(...)` now takes one object argument with
-  `{ mintUrl, quoteId }`.
-- `useMeltOperation().getByQuote(...)` and
-  `useMeltOperation().listByQuote(...)` now take one object argument with
-  `{ mintUrl, quoteId }`.
+- Import a Mint Quote with `manager.quotes.mint.import(...)`. Pass the quote
+  to `mint.prepare({ quote, amount })` on your `useMintOperation()` result.
+- Replace Mint hook quote lookups with
+  `manager.ops.mint.listByQuote({ mintUrl, quoteId })`. A reusable quote may
+  have multiple Mint Operations.
+- Use `manager.ops.melt.getByQuote({ mintUrl, quoteId })` or
+  `manager.ops.melt.listByQuote({ mintUrl, quoteId })` for Melt lookups.
 
-Hook `prepare(...)` methods also follow the core quote-first flow: create or
-load the canonical quote first, then pass `quote` to the operation hook.
+Pass the selected operation ID to the hook and render `operation`. See
+[Migrating operation hooks](../pages/react-hooks.md#migrating-operation-hooks)
+for changes to loading, errors, commands and TypeScript types.
 
 ## Manager lifecycle migration
 

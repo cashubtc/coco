@@ -1,171 +1,228 @@
 # Hooks
 
-Hooks are built on top of the providers and the core `Manager` API. Make sure
-your component tree is wrapped with `ManagerProvider` or
-`CocoCashuProvider`.
+Use the operation hooks inside [ManagerProvider or CocoCashuProvider](./react-providers.md).
+Each hook follows one Send, Receive, Mint or Melt. For existing apps, see
+[Migrating operation hooks](#migrating-operation-hooks).
 
 ## Operation Hook Contract
 
-The operation hooks intentionally mirror `manager.ops.*` instead of inventing a
-separate React-only workflow model. One hook instance owns one active operation.
+Pass an ID to load a persisted operation or an operation object to show a
+record immediately. Change the ID to switch operations in place. Omit the
+argument to start without a selection.
 
-- `currentOperation` is the authoritative operation record to render from.
-- `executeResult` is only for execute-specific returned data, such as the token
-  returned by `useSendOperation().execute()`.
-- Creation methods such as `prepare(...)` bind the hook to the operation they
-  create.
-- Follow-up methods such as `execute()`, `checkPayment()`, `finalize()`,
-  `cancel()`, `reclaim()`, and `refresh()` operate on the currently bound
-  operation, so app code should not pass an `operationId` to those methods.
-- The optional hook argument is initial-only. Use it to seed a resume screen from
-  an operation object or load one persisted operation by id on mount.
-- The hooks subscribe to lifecycle events and update the bound operation when the
-  manager emits a newer state for that operation id.
-- `refresh()` is for stale persisted operations, recovery screens, or explicit
-  user refresh actions. It is not needed as happy-path polling.
-- `reset()` clears the hook's local binding, `executeResult`, `status`, and
-  `error`. It does not roll back or delete the persisted operation.
-- `status`, `error`, `isLoading`, and `isError` describe the hook's current local
-  async action. If a second stateful action is started while one is already
-  running, the second call rejects and does not replace the loading/error state
-  from the first action.
+| Field            | When to use it                                                                                                   |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `operation`      | Render the latest observed record. It is `null` until a record is available.                                     |
+| `isLoading`      | Show a spinner during the first read of a selected ID when there is no record yet.                               |
+| `readError`      | Report a failed read, including an initially missing ID. A successful read or selection change clears it.        |
+| `pending`        | Disable conflicting controls while this hook runs a command. Its value is the command name or `null`.            |
+| `prepare(input)` | Create and select a new operation. Your UI decides when to offer this, even if an operation is already selected. |
+| `reset()`        | Clear this hook's selection, read error and pending state. The persisted operation remains in the Wallet.        |
 
-For state-machine details, see [Send Operations](./send-operations.md),
-[Receive Operations](./receive-operations.md), [Mint Operations](./mint-operations.md),
-and [Melt Operations](./melt-operations.md).
+Follow-up commands use the selected ID automatically. A second command on the same
+hook and selection rejects while the first runs. Changing the ID or calling
+`reset()` lets you start a new command immediately. Work already submitted
+still settles for the caller and updates observers of the original ID. A late
+`prepare()` result cannot replace the new selection.
+
+### Reads and command errors
+
+Catch command errors on the returned promise. A command that returns an
+operation publishes it immediately. After a bound command rejects or returns
+no operation, the hook reads the local record with `manager.ops.<kind>.get(id)`.
+This includes `cancel()`, `reclaim()`, Send and Melt `finalize()`, and Mint
+`checkPayment()`. Mint `finalize()` returns the operation directly.
+
+The command settles independently of that read. If the read fails, observers
+keep the last record and receive a `readError`. Show a warning alongside the
+record in that case. Use `refresh()` for an explicit check or recovery action.
+Depending on the state, it can contact the mint and advance the operation.
+
+### Shared observation
+
+Components following the same kind and ID on one Manager share the record
+and lifecycle updates. Concurrent observers join an initial read in progress.
+Each hook owns its selection and `pending`. For example, `pending === 'execute'`
+means this hook is running `execute()`. A Send may remain in
+`operation.state === 'pending'` long after that command returns.
+
+Resetting or unmounting one observer leaves the rest subscribed. Replacing
+the Manager remounts the provider subtree. Resume work by passing an ID
+that belongs to the active Wallet.
+
+The hooks apply lifecycle event records directly. Send and Receive compare
+`revision` first (zero for older records without it), then `updatedAt`. Mint
+and Melt accept records with an equal or later `updatedAt`, so a timestamp
+tie cannot establish which transition happened last.
+
+Core emits no event when Receive enters `executing` or Send enters
+`rolling_back`. Other observers may only see the change after the command
+settles. For example, a rejected Send reclaim can leave the Send in
+`rolling_back`. Check the observed state before offering another action.
 
 ## useSendOperation
 
-Use this for the full send lifecycle, including resume, reclaim, and finalize
-flows.
+Call `send.prepare({ mintUrl, amount: 100 })` to prepare a new Send. To
+review or resume an existing [Send](./send-operations.md), pass its ID.
+`execute({ memo })` returns `{ operation, token }`. After a reload, use the
+persisted token on a pending Send for delivery.
 
 ```tsx
-import { useSendOperation } from '@cashu/coco-react';
+import { useManager, useSendOperation } from '@cashu/coco-react';
 
-const {
-  prepare,
-  execute,
-  currentOperation,
-  executeResult,
-  refresh,
-  cancel,
-  reclaim,
-  finalize,
-  listPrepared,
-  listInFlight,
-  status,
-  error,
-  reset,
-  isLoading,
-  isError,
-} = useSendOperation();
+type SendReviewProps = {
+  id: string;
+  deliver: (encodedToken: string) => void;
+  reportError: (error: unknown) => void;
+};
 
-await prepare({ mintUrl, amount: 100 });
-// after the user reviews the prepared operation:
-const { operation, token } = await execute();
+export function SendReview({ id, deliver, reportError }: SendReviewProps) {
+  const manager = useManager();
+  const send = useSendOperation(id);
+  const { operation, isLoading, readError, pending } = send;
+
+  if (isLoading) return <p>Loading Send…</p>;
+  if (!operation) return <p>{readError ? 'Could not load this Send.' : 'No Send selected.'}</p>;
+
+  const token = operation.state === 'pending' && operation.token;
+  const disabled = pending !== null || readError !== null;
+  return (
+    <>
+      <p>Send is {operation.state}</p>
+      {readError && (
+        <p role="alert">
+          Showing the last known state.{' '}
+          <button disabled={pending !== null} onClick={() => send.refresh().catch(reportError)}>
+            Refresh
+          </button>
+        </p>
+      )}
+      {operation.state === 'prepared' && (
+        <button
+          disabled={disabled}
+          onClick={() => send.execute({ memo: 'Lunch' }).catch(reportError)}
+        >
+          Confirm {operation.amount.toString()} {operation.unit}
+        </button>
+      )}
+      {token && (
+        <button disabled={disabled} onClick={() => deliver(manager.wallet.encodeToken(token))}>
+          Share token
+        </button>
+      )}
+    </>
+  );
+}
 ```
 
-`currentOperation` is the persisted operation state you render from. Once the
-hook is bound, methods such as `execute()`, `refresh()`, `cancel()`,
-`reclaim()`, and `finalize()` operate on that bound operation. You can also
-start from persisted work with `useSendOperation(initialOperationOrId)`.
-
-Two components following the same Send on the same Manager share the latest
-observed `currentOperation`. An operation object supplied on mount, a storage
-read, a lifecycle event, or a successful action can update both components.
-A higher persistence revision takes precedence over `updatedAt`. Legacy
-records without a revision count as revision zero.
-
-On a resume screen, read the pending token from `currentOperation.token`.
-Only the hook that executed the Send has an `executeResult`. Each hook owns
-its action status and errors. Resetting or unmounting one observer leaves
-the others subscribed. Replacing the Manager remounts the provider subtree.
-To resume a Send in the new session, pass its ID to `useSendOperation(id)`.
-
-The `initialOperationOrId` argument is initial-only. If a component stays
-mounted and you need to switch the hook to a different persisted operation,
-remount the hook or component with a new React `key`. Changing the hook
-argument on a later render does not rebind the hook.
+Use `cancel()` for a prepared Send, `reclaim()` to try to recover a pending
+Send, and `finalize()` when you know the recipient has claimed it.
 
 ## useReceiveOperation
 
-Use this to decode, prepare, execute, resume, and cancel receives via
-`manager.ops.receive.*`.
+Use `prepare({ token })` to inspect a [Receive](./receive-operations.md) before
+accepting it. Both an encoded token and a decoded token are valid. In a component,
+wire the following handlers to separate user actions and handle their promises.
+The reason passed to `cancel(reason)` is optional.
 
 ```tsx
-import { useReceiveOperation } from '@cashu/coco-react';
+const receive = useReceiveOperation();
 
-const { prepare, execute, currentOperation, refresh, cancel } = useReceiveOperation();
-
-const preparedReceive = await prepare({ token });
-
-if (preparedReceive.state === 'prepared') {
-  await execute();
-}
+const review = (token: string) => receive.prepare({ token });
+const accept = () => receive.execute();
+const decline = () => receive.cancel('Declined by recipient');
 ```
+
+Cancelling a Receive in `init` deletes its row. Once the read confirms
+deletion, every observer shows `operation: null`, `isLoading: false` and
+`readError: null`. Opening a missing ID from scratch still reports a read error.
 
 ## useMintOperation
 
-Use this for quote-backed mint lifecycles and remote payment checks. Quote
-creation, import, lookup, listing, and refresh stay on
-`manager.quotes.mint`; the hook binds only to a local mint operation after
-`prepare()`.
+Create or import a quote with `manager.quotes.mint`, then prepare a pending
+[Mint Operation](./mint-operations.md). In a component, this handler returns
+the BOLT11 invoice to display for payment.
 
 ```tsx
-import { useManager, useMintOperation } from '@cashu/coco-react';
-
 const manager = useManager();
-const {
-  prepare,
-  execute,
-  checkPayment,
-  finalize,
-  currentOperation,
-  executeResult,
-  listPending,
-  listInFlight,
-} = useMintOperation();
+const mint = useMintOperation();
 
-const quote = await manager.quotes.mint.create({
-  mintUrl,
-  amount: 100,
-  method: 'bolt11',
-});
-
-const pendingMint = await prepare({ quote, amount: 100 });
-
-if (pendingMint.state === 'pending') {
-  await checkPayment();
+async function requestInvoice(mintUrl: string) {
+  const quote = await manager.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 100 });
+  await mint.prepare({ quote, amount: 100 });
+  return quote.request;
 }
 ```
 
-`prepare()` binds the hook to a pending mint operation. Import existing quotes
-with `manager.quotes.mint.import(...)`, then call `prepare(...)` if the UI is
-ready to track redemption as an operation. Keep using
-`manager.quotes.mint.refresh(...)` when a component only needs quote-level
-state, such as an onchain quote receiving more funds.
+`mint.checkPayment()` checks a pending Mint Operation and can trigger
+redemption. `mint.execute()` and `mint.finalize()` return the updated
+operation. For the quote alone, use `manager.quotes.mint.refresh({ mintUrl, quoteId })`.
 
 ## useMeltOperation
 
-Use this for outbound payment flows such as bolt11 melts.
+Prepare a [Melt Operation](./melt-operations.md) for review in a component. Call
+`melt.execute()` only after the user confirms the payment.
 
 ```tsx
-import { useManager, useMeltOperation } from '@cashu/coco-react';
-
 const manager = useManager();
-const { prepare, execute, refresh, finalize, reclaim, currentOperation } = useMeltOperation();
+const melt = useMeltOperation();
 
-const quote = await manager.quotes.melt.create({
-  mintUrl,
-  method: 'bolt11',
-  methodData: { invoice },
-});
-
-const preparedMelt = await prepare({ quote });
-
-if (preparedMelt.state === 'prepared') {
-  await execute();
+async function reviewInvoice(mintUrl: string, invoice: string) {
+  const quote = await manager.quotes.melt.create({
+    mintUrl,
+    method: 'bolt11',
+    methodData: { invoice },
+  });
+  return melt.prepare({ quote });
 }
+```
+
+`melt.cancel(reason)` cancels a prepared Melt. `melt.reclaim(reason)` attempts
+to roll back a pending Melt when safe. Both reasons are optional strings.
+Use `melt.refresh()` to check settlement or `melt.finalize()` when ready to finalize.
+
+## Migrating operation hooks
+
+Apply these changes to all four hooks. The persisted records need no migration.
+
+| Previous API                     | Replacement                                                                              |
+| -------------------------------- | ---------------------------------------------------------------------------------------- |
+| `currentOperation`               | `operation`                                                                              |
+| `executeResult`                  | Use the resolved value of `execute()` or render `operation`.                             |
+| `status`, `isError`, `error`     | Check `pending` for commands and `readError` for reads. Catch rejected command promises. |
+| `isLoading` during commands      | Use `pending !== null` or check a specific name such as `pending === 'execute'`.         |
+| React `key` to change operation  | Change the hook argument's ID. A new Manager remounts the whole subtree automatically.   |
+| `reset()` before preparing again | Optional. A successful `prepare()` selects the new operation.                            |
+| List and quote helpers           | Call the corresponding Manager methods below.                                            |
+
+Get `const manager = useManager()` at the top of the component and run these
+queries in a handler or effect.
+
+| Query                   | Manager API                                                                                                |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Prepared operations     | `manager.ops.send.listPrepared()`, `manager.ops.receive.listPrepared()`, `manager.ops.melt.listPrepared()` |
+| In-flight operations    | `manager.ops.<kind>.listInFlight()` for any of the four kinds                                              |
+| Pending Mint Operations | `manager.ops.mint.listPending()`                                                                           |
+| Operations for a quote  | `manager.ops.mint.listByQuote({ mintUrl, quoteId })`, `manager.ops.melt.listByQuote({ mintUrl, quoteId })` |
+| Single Melt for a quote | `manager.ops.melt.getByQuote({ mintUrl, quoteId })`                                                        |
+
+These queries return snapshots. Pass a selected result's ID to the hook to
+follow it.
+
+For TypeScript, replace the old `OperationHookResult<TOperation, TExecuteResult>`
+with the result type for the hook you use, such as `UseSendOperationResult`.
+Use its `pending` field in place of `OperationHookStatus` for command names.
+Derive list and quote types from the Manager methods in place of the removed
+hook query aliases.
+
+```ts
+import type { Manager } from '@cashu/coco-core';
+import type { UseSendOperationResult } from '@cashu/coco-react';
+
+type SendPending = UseSendOperationResult['pending'];
+type ListByQuote = Manager['ops']['mint']['listByQuote'];
+type MintLookup = Parameters<ListByQuote>[0];
+type MintMatches = Awaited<ReturnType<ListByQuote>>;
 ```
 
 ## Derived-data Hooks
