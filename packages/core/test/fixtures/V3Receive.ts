@@ -8,6 +8,7 @@ import { ReceiveOperationService } from '../../operations/receive/ReceiveOperati
 import { prepareProofsForReceiving } from '../../proofs/ProofPreparation.ts';
 import type { Repositories } from '../../repositories';
 import { resolveTokenWithKeysets } from '../../tokens/TokenDecoding.ts';
+import { generateSubId } from '../../utils.ts';
 import { v3SwapContext } from './V3Swap.ts';
 
 /** Test-only composition below the metadata and token gates. Use the actual Receive lifecycle. */
@@ -29,21 +30,31 @@ export function v3ReceiveSession(
     mintQueries: repo.mintRepository,
     remote: new CashuReceiveRemote(adapter, { getRequestFn: () => request }),
   });
+  async function draft(token: Token | string, operationId: string) {
+    const { keysets } = await mintMetadataRefresh.refreshAndCommitIfStale(mintUrl);
+    const decoded = resolveTokenWithKeysets(token, keysets);
+    const proofs = await prepareProofsForReceiving(decoded, keysets, signer.forPreparation());
+    return createReceiveOperation(
+      operationId,
+      mintUrl,
+      { amount: sumProofs(proofs), unit: decoded.unit! },
+      proofs,
+    );
+  }
   return {
     api: new ReceiveOpsApi(service),
     eventBus,
+    mintMetadataRefresh,
+    service,
+    transactionRunner,
+    receive: {
+      init: (token: Token | string) => draft(token, generateSubId()),
+      prepare: service.prepare.bind(service),
+      execute: service.execute.bind(service),
+      getOperation: service.getOperation.bind(service),
+    },
     async prepare(token: Token | string, operationId = 'receive') {
-      const { keysets } = await mintMetadataRefresh.refreshAndCommitIfStale(mintUrl);
-      const decoded = resolveTokenWithKeysets(token, keysets);
-      const proofs = await prepareProofsForReceiving(decoded, keysets, signer.forPreparation());
-      return service.prepare(
-        createReceiveOperation(
-          operationId,
-          mintUrl,
-          { amount: sumProofs(proofs), unit: decoded.unit! },
-          proofs,
-        ),
-      );
+      return service.prepare(await draft(token, operationId));
     },
   };
 }

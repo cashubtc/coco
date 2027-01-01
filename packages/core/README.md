@@ -465,6 +465,11 @@ retires.
 - `encodeToken(token: Token, opts?: { removeDleq?: boolean }): string`
 - `encodePaymentRequest(paymentRequest: PaymentRequest, version?: 'creqA' | 'creqB'): string`
 
+Restore respects saved Send requests. If a Swap response was lost, Restore leaves both the
+outgoing token and change to Send recovery. Startup or `ops.send.recovery.run()` can then settle
+the reserved inputs and credit the change. A fresh store with only the Wallet Seed has no record
+of which unspent proofs were shared.
+
 Sweep returns `{ mintUrl, keysets }`. Each keyset result identifies its `keysetId` and `unit`,
 with status `transferred`, `noop`, `skipped`, `failed`, or `unresolved`. Pending observations are
 reported as `pending: { count, amount }`; skips distinguish `pending` from `uneconomic`.

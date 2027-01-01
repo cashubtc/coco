@@ -6,14 +6,21 @@ import { assertProofStateInput, isValidCheckState, type ProofStateInput } from '
 export async function checkProofStates(
   wallet: Pick<Wallet, 'checkProofsStates'>,
   proofs: readonly ProofStateInput[],
-  operation: 'Receive' | 'Send',
+  operation?: 'Receive' | 'Send',
 ): Promise<ProofState[]> {
+  if (!proofs.length) return [];
   const inputs = proofs.map((proof) => {
     assertProofStateInput(proof);
     return { id: proof.id, secret: proof.secret };
   });
   const states = await wallet.checkProofsStates(inputs);
-  if (states.length !== proofs.length || states.some((s) => !isValidCheckState(s?.state)))
-    throw new ProofValidationError(`Invalid ${operation} proof-state evidence`);
+  if (
+    !Array.isArray(states) ||
+    states.length !== proofs.length ||
+    states.some((s) => !isValidCheckState(s?.state))
+  )
+    throw new ProofValidationError(
+      operation ? `Invalid ${operation} proof-state evidence` : 'Malformed state check',
+    );
   return states;
 }

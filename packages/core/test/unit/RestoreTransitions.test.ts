@@ -7,6 +7,7 @@ import type { Repositories } from '../../repositories/index.ts';
 import { overrideTransactions } from '../overrideTransactions.ts';
 import { v3Id, v3Proofs, verifiesV3Swap } from '../../../adapter-tests/src/fixtures/v3.ts';
 import { testMintKeypairs, testMintKeysetId } from '../fixtures/MintMetadata.ts';
+import { preparedSend } from '../fixtures/SendOperation.ts';
 import { ProofValidationError } from '../../models/Error.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { RepositoryCoreTransactionRunner } from '../../transactions/CoreTransaction.ts';
@@ -46,6 +47,32 @@ describe.each(['memory', 'sqlite'] as const)('Restore transactions (%s)', (adapt
         tx.perform(applyRestoreResult, { mintUrl, keysetId: v3Id, proofs, nextCounter }),
       );
     }
+
+    it('checks the Send plan and stored proof before deferring a restored output to Send recovery', async () => {
+      const send = preparedSend('send', [proof], [bearer]);
+      send.outputData!.send[0]!.spendInfo = info;
+      await repositories.sendOperationRepository.create({ ...send, state: 'executing' });
+      await expect(restore([different])).rejects.toThrow(ProofValidationError);
+      await expect(restore([{ ...bearer, amount: Amount.from(4) }])).rejects.toThrow(
+        ProofValidationError,
+      );
+      expect(await repositories.counterRepository.getCounter(mintUrl, v3Id)).toBeNull();
+      expect((await restore([bearer])).inserted).toEqual([]);
+      expect(
+        await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret),
+      ).toBeNull();
+
+      const pending = { ...bearer, state: 'pending' as const };
+      await repositories.proofRepository.saveProofs(mintUrl, [pending]);
+      expect((await restore([bearer])).updated).toEqual([]);
+      await expect(restore([{ ...bearer, C: receiver.C }], 60)).rejects.toThrow(
+        ProofValidationError,
+      );
+      expect(await repositories.proofRepository.getProofBySecret(mintUrl, bearer.secret)).toEqual(
+        pending,
+      );
+      expect((await repositories.counterRepository.getCounter(mintUrl, v3Id))?.counter).toBe(50);
+    });
 
     it('inserts, rechecks and promotes a verified pending proof without reusing any position', async () => {
       const pending = { ...bearer, state: 'pending' as const };

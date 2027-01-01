@@ -9,6 +9,7 @@ import './MixedProofStateTracking.test.ts';
 import './V3Receive.test.ts';
 import './V3Mint.test.ts';
 import './V3Send.test.ts';
+import './V3Restore.test.ts';
 import './MintQuoteNotifications.test.ts';
 import './MintSwapIntegration.test.ts';
 import { describe, it, beforeEach, afterEach, expect } from 'bun:test';

@@ -44,6 +44,12 @@ It scans each keyset in batches no larger than the mint's advertised NUT-06 `max
 Repeating it preserves existing proof state and operation ownership. Each keyset commits independently;
 a failure on a later keyset leaves earlier successful keysets committed.
 
+If the mint accepted a Send but the response was lost, Restore leaves the saved Send's outputs
+for Send recovery. The inputs stay reserved until recovery settles the Swap. Only the change
+becomes available. Recovery runs at startup and can also be requested with
+`await coco.ops.send.recovery.run()`. With only a Wallet Seed, a fresh store cannot distinguish
+unclaimed outgoing tokens from other unspent proofs.
+
 Newly discovered proofs that the mint reports as `PENDING` are stored as `pending`, excluded from
 spendable, reserved, and total balances. Repeat Restore to reconcile them: unowned pending proofs
 become `ready` on `UNSPENT` or `spent` on `SPENT`. Until then, they remain unavailable. Automatic

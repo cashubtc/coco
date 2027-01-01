@@ -1,4 +1,4 @@
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, sumProofs } from '@cashu/cashu-ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,6 +9,7 @@ import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
 import type { Repositories } from '../../repositories/index.ts';
 import { initializeCoco, type Manager } from '../../Manager.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
+import { restoreStore } from '../fixtures/RestoreStore.ts';
 
 const mintUrl = process.env.MINT_URL ?? 'http://localhost:3338';
 // scripts/test-integration.sh uses 100ppk normally and zero fees with --custom-unit.
@@ -24,6 +25,7 @@ const config = {
   processors: {
     mintOperationProcessor: { disabled: true },
     meltSettlementProcessor: { disabled: true },
+    mintSwapOperationProcessor: { disabled: true },
   },
   // Sweeps are request-heavy; the default limit would queue them behind each other.
   requestRateLimit: { disabled: true },
@@ -36,16 +38,16 @@ async function session(seed: Uint8Array, repo: Repositories = new MemoryReposito
   return coco;
 }
 
-async function fund(coco: Manager, unit = 'sat') {
+async function fund(coco: Manager, unit = 'sat', amount = 64) {
   await coco.mint.addMint(mintUrl, { trusted: true });
   const quote = await coco.quotes.mint.create({
     mintUrl,
-    amount: { amount: Amount.from(64), unit },
+    amount: { amount: Amount.from(amount), unit },
     method: 'bolt11',
   });
   const operation = await coco.ops.mint.prepare({
     quote: { mintUrl, method: 'bolt11', quoteId: quote.quoteId },
-    amount: Amount.from(64),
+    amount: Amount.from(amount),
   });
   let result = await coco.ops.mint.execute(operation.id);
   for (let attempt = 0; result.state !== 'finalized' && attempt < 30; attempt++) {
@@ -176,3 +178,78 @@ describe('wallet.sweep with real Receive and storage', () => {
     60000,
   );
 });
+
+if (!process.env.CUSTOM_UNIT && (process.env.MINT_PROFILE ?? 'legacy') === 'legacy') {
+  describe.each(['memory', 'sqlite'] as const)(
+    'wallet.restore with a split Send on %s',
+    (adapter) => {
+      it.each(['Restore first', 'Send recovery first'])(
+        'keeps the outgoing token out of the balance after a lost response (%s)',
+        async (order) => {
+          const store = restoreStore(adapter);
+          const seed = crypto.getRandomValues(new Uint8Array(64));
+          const original = globalThis.fetch;
+          try {
+            const coco = await session(seed, await store.open());
+            await fund(coco, 'sat', 8);
+            const prepared = await coco.ops.send.prepare({ mintUrl, amount: 5, forceSwap: true });
+            expect(prepared.inputAmount.toNumber()).toBe(8);
+            expect(prepared.fee.toNumber()).toBe(1);
+
+            let swaps = 0;
+            let offline = false;
+            globalThis.fetch = (async (input, init) => {
+              const url = input instanceof Request ? input.url : String(input);
+              if (offline && url.startsWith(mintUrl)) throw new Error('offline');
+              const response = await original(input, init);
+              if (url === mintUrl + '/v1/swap' && response.ok && ++swaps === 1) {
+                await response.arrayBuffer();
+                offline = true;
+                throw new Error('lost accepted Send response');
+              }
+              return response;
+            }) as typeof fetch;
+            await expect(coco.ops.send.execute(prepared)).rejects.toThrow();
+            offline = false;
+            expect(swaps).toBe(1);
+            expect((await coco.ops.send.get(prepared.id))?.state).toBe('executing');
+            if (order === 'Restore first') {
+              await coco.wallet.restore(mintUrl);
+              await coco.wallet.restore(mintUrl);
+            }
+            expect(await coco.wallet.balances.total()).toMatchObject({
+              spendable: Amount.zero(),
+              reserved: Amount.from(8),
+              total: Amount.from(8),
+            });
+
+            // initializeCoco runs Send recovery on startup.
+            await coco.dispose();
+            sessions.splice(sessions.indexOf(coco), 1);
+            const restart = await session(seed, await store.open());
+            const pending = await restart.ops.send.get(prepared.id);
+            if (pending?.state !== 'pending' || !pending.token)
+              throw new Error('Expected pending token');
+            expect(sumProofs(pending.token.proofs).toNumber()).toBe(5);
+            for (let i = 0; i < 2; i++) {
+              await restart.wallet.restore(mintUrl);
+              await restart.ops.send.recovery.run();
+              expect(await restart.wallet.balances.total()).toMatchObject({
+                spendable: Amount.from(2),
+                reserved: Amount.zero(),
+                total: Amount.from(2),
+              });
+              expect(await restart.ops.send.get(prepared.id)).toEqual(pending);
+            }
+            expect(swaps).toBe(1);
+          } finally {
+            globalThis.fetch = original;
+            for (const coco of sessions.splice(0)) await coco.dispose();
+            store.close();
+          }
+        },
+        60_000,
+      );
+    },
+  );
+}
