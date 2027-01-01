@@ -8,6 +8,7 @@ import {
   pointFromHexG1,
   pointFromHexG2,
   schnorrVerifyDigest,
+  sumProofs,
   verifyUnblindedSignatureBls,
 } from '@cashu/cashu-ts';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -26,14 +27,15 @@ import {
   MintQuoteValidationError,
   ProofValidationError,
 } from '../../models/Error.ts';
+import type { BatchMintOperation } from '../../operations/batchMint/BatchMintOperation.ts';
 import { toCachedKeyset } from '../../proofs/KeysetSelection.ts';
 import { MemoryRepositories } from '../../repositories/memory/MemoryRepositories.ts';
 import { MintOperationProcessor } from '../../services/watchers/MintOperationProcessor.ts';
-import { createBatchMintHarness, foreignKey } from '../fixtures/BatchMintHarness.ts';
+import { createBatchMintHarness, foreignKey, ownedKey } from '../fixtures/BatchMintHarness.ts';
 import { FakeBatchMint } from '../fixtures/BatchMintMint.ts';
 import { makeOutputDataCreator } from '../fixtures/OutputDataCreator.ts';
 import { outputKeysetServices } from '../fixtures/OutputKeysetHarness.ts';
-import { v3MintTranscript } from '../fixtures/V3MintTranscript.ts';
+import { v3BatchMintTranscript, v3MintTranscript } from '../fixtures/V3MintTranscript.ts';
 
 // Public NUT-00 partial mint vector (NUT-02 v3 vector 1):
 // https://github.com/cashubtc/nuts/blob/91c7cde16c5dbd16b5aff9251be5b5924f8838c3/tests/00-tests.md#L286-L301
@@ -145,6 +147,228 @@ async function createV3Context(adapter: 'memory' | 'sqlite') {
     },
   };
 }
+
+describe.each(['memory', 'sqlite'] as const)('v3 Batch Mint authorization (%s)', (adapter) => {
+  let ctx: Awaited<ReturnType<typeof createV3Context>>;
+  beforeEach(async () => {
+    ctx = await createV3Context(adapter);
+  });
+  afterEach(async () => {
+    await ctx.dispose();
+  });
+
+  const secondId = 'another-quote';
+  const members = [
+    { quoteId, amount: 3 },
+    { quoteId: secondId, amount: 4 },
+  ];
+  const counter = () => ctx.h.repo.counterRepository.getCounter(mintUrl, v3Id);
+  const ready = async () =>
+    sumProofs(await ctx.h.repo.proofRepository.getAllReadyProofs()).toNumber();
+
+  function expectSignedBatch(batch: BatchMintOperation) {
+    const outputs = batch.outputData.keep.map(({ blindedMessage: o }) => ({
+      ...o,
+      amount: Number(o.amount),
+    }));
+    const terms = [
+      { quoteId, draw: 3, lockKey: pubkey, issued: 7 },
+      { quoteId: secondId, draw: 4, lockKey: ownedKey.publicKeyHex, issued: 0 },
+    ];
+    const valid = v3BatchMintTranscript(terms, outputs);
+    const reordered = v3BatchMintTranscript(terms, [...outputs].reverse());
+    const reversed = v3BatchMintTranscript([...terms].reverse(), outputs);
+    const changed = v3BatchMintTranscript([terms[0]!, { ...terms[1]!, issued: 4 }], outputs);
+    for (const request of ctx.h.mint.batchRequests) {
+      expect(request.quotes).toEqual([quoteId, secondId]);
+      expect(request.quote_amounts).toEqual([3, 4]);
+      expect(request.outputs).toEqual(outputs);
+      for (const [i, { lockKey }] of terms.entries()) {
+        const verify = (digest: Uint8Array) =>
+          schnorrVerifyDigest(request.signatures![i]!, digest, lockKey);
+        expect(verify(valid.inputs[i]!.inputDigest)).toBe(true);
+        expect(verify(valid.digest)).toBe(false);
+        expect(verify(reordered.inputs[i]!.inputDigest)).toBe(false);
+        expect(verify(reversed.inputs[1 - i]!.inputDigest)).toBe(false);
+        expect(verify(changed.inputs[i]!.inputDigest)).toBe(false);
+      }
+    }
+  }
+
+  async function fund(method: Method) {
+    // Three issued elsewhere, then four issued here. The mint's position is seven.
+    const first = await ctx.addQuote(method, 16, 3);
+    expect((await ctx.mint.execute(await ctx.prepare(method))).state).toBe('finalized');
+    const second = await ctx.h.quote({
+      method,
+      quote: secondId,
+      pubkey: ownedKey.publicKeyHex,
+      amountPaid: 12,
+    });
+    return [first, second];
+  }
+
+  it.each(['bolt12', 'onchain'] as const)(
+    'retains both %s positions after lost acceptance and stale replay, then restores once',
+    async (method) => {
+      const quotes = await fund(method);
+      const { mint, repo } = ctx.h;
+      mint.batchBehaviors.push('issue-then-drop');
+      const batch = await ctx.mint.batch.execute({ mintUrl, method, members });
+      expect(batch.state).toBe('executing');
+      expect(quotes.map((q) => q.amountIssued)).toEqual([10, 4]);
+      expect(await ready()).toBe(4);
+      const allocated = await counter();
+      expect(allocated?.counter).toBe(4);
+
+      await ctx.restartSession();
+      const stored = await ctx.mint.batch.get(batch.id);
+      expect(stored?.members.map((m) => m.startingAmountIssued?.toNumber())).toEqual([7, 0]);
+      for (const quote of quotes) {
+        quote.amountPaid += 8;
+        await ctx.services.quoteLifecycle.refreshMintQuote(mintUrl, method, quote.quote);
+      }
+      const start = mint.requests.length;
+      await ctx.mint.batch.recovery.run();
+      expect(mint.requests.slice(start).map((r) => r.path)).toEqual([`/v1/mint/${method}/batch`]);
+      expect(await ctx.mint.batch.get(batch.id)).toMatchObject({
+        state: 'executing',
+        error: expect.stringContaining('invalid signature'),
+      });
+      for (const { quoteId } of members) {
+        await expect(
+          ctx.mint.prepare({ quote: { mintUrl, method, quoteId }, amount: 1 }),
+        ).rejects.toMatchObject({ reason: 'quote_busy' });
+      }
+      expect(await ready()).toBe(4);
+
+      // Only a subsequent ordered duplicate-output rejection permits NUT-09 (ADR-0016).
+      mint.batchBehaviors.push({ code: 11003 });
+      await ctx.mint.batch.recovery.run();
+      await ctx.mint.batch.recovery.run();
+      expect((await ctx.mint.batch.get(batch.id))?.state).toBe('finalized');
+      expect(mint.requests.filter((r) => r.path === '/v1/restore')).toHaveLength(1);
+      expect(ctx.requests(method)).toHaveLength(1);
+      expect(mint.batchRequests).toHaveLength(3);
+      expectSignedBatch(batch);
+      const proofs = await repo.proofRepository.getProofsByOperationId(mintUrl, batch.id);
+      expect(proofs).toHaveLength(3);
+      expect(proofs.every((p) => p.id === v3Id && p.spend_info?.k && p.state === 'ready')).toBe(
+        true,
+      );
+      expect(await ready()).toBe(11);
+      expect(await counter()).toEqual(allocated);
+      expect(quotes.map((q) => q.amountIssued)).toEqual([10, 4]);
+    },
+  );
+
+  it('replays a lost request after top-ups without polling or replacing any member', async () => {
+    const method = 'bolt12';
+    const quotes = await fund(method);
+    ctx.h.mint.batchBehaviors.push('network');
+    const batch = await ctx.mint.batch.execute({ mintUrl, method, members });
+    expect(batch.state).toBe('executing');
+    await ctx.restartSession();
+    for (const quote of quotes) quote.amountPaid += 12;
+    const start = ctx.h.mint.requests.length;
+    await ctx.mint.batch.recovery.run();
+    expect(ctx.h.mint.requests.slice(start).map((r) => r.path)).toEqual(['/v1/mint/bolt12/batch']);
+    expect((await ctx.mint.batch.get(batch.id))?.state).toBe('finalized');
+    expect(ctx.h.mint.batchRequests).toHaveLength(2);
+    expectSignedBatch(batch);
+    expect(quotes.map((q) => q.amountIssued)).toEqual([10, 4]);
+    expect(await ready()).toBe(11);
+    const next = await ctx.mint.execute(await ctx.prepare(method));
+    expect(next.state === 'finalized' && next.startingAmountIssued?.equals(10)).toBe(true);
+  });
+
+  it('fails an initial stale signature atomically and consumes the allocated positions', async () => {
+    const method = 'onchain';
+    const quotes = await fund(method);
+    ctx.h.mint.onBatchReceived = () => {
+      quotes[1]!.amountIssued = 1;
+    };
+    const result = await ctx.mint.batch.execute({ mintUrl, method, members });
+    expect(result).toMatchObject({ state: 'failed', terminalFailure: { code: '20008' } });
+    expect(quotes.map((q) => q.amountIssued)).toEqual([7, 1]);
+    expect(await ready()).toBe(4);
+    expect(ctx.h.mint.batchRequests).toHaveLength(1);
+    expect((await counter())?.counter).toBe(4);
+    ctx.h.mint.onBatchReceived = undefined;
+    const next = await ctx.mint.batch.execute({ mintUrl, method, members });
+    expect(next.state).toBe('finalized');
+    expect(next.members.map((m) => m.startingAmountIssued?.toNumber())).toEqual([7, 1]);
+    expect((await counter())?.counter).toBe(7);
+    expect(ctx.requests(method)).toHaveLength(1);
+  });
+
+  it('rejects a foreign lock before allocating outputs or reserving any member', async () => {
+    const method = 'onchain';
+    await ctx.addQuote(method, 12);
+    await ctx.h.quote({ method, quote: secondId, amountPaid: 8, pubkey: foreignKey.publicKeyHex });
+    await expect(ctx.mint.batch.execute({ mintUrl, method, members })).rejects.toBeInstanceOf(
+      MintQuoteKeyError,
+    );
+    expect(await counter()).toBeNull();
+    expect(await ctx.mint.batch.listInFlight()).toHaveLength(0);
+    expect(ctx.h.mint.batchRequests).toHaveLength(0);
+  });
+
+  it('replays a legacy locked and unlocked batch without positions on a mixed mint', async () => {
+    const method = 'bolt11';
+    await ctx.h.quote({ method, quote: quoteId, amount: 3, amountPaid: 3, pubkey });
+    await ctx.h.quote({ method, quote: secondId, amount: 4, amountPaid: 4 });
+    ctx.h.mint.batchBehaviors.push('network');
+    const batch = await ctx.mint.batch.execute({ mintUrl, method, members });
+    expect(batch.state).toBe('executing');
+    await ctx.restartSession();
+    await ctx.mint.batch.recovery.run();
+    const result = await ctx.mint.batch.get(batch.id);
+    expect(result?.state).toBe('finalized');
+    for (const member of result!.members) expect(member).not.toHaveProperty('startingAmountIssued');
+    expect(ctx.h.mint.batchRequests).toHaveLength(2);
+    for (const request of ctx.h.mint.batchRequests) {
+      expect(request.outputs.every((o) => o.id === ctx.h.mint.keysetId())).toBe(true);
+      expect(request.signatures).toEqual([expect.any(String), null]);
+    }
+    expect(await ready()).toBe(7);
+  });
+
+  if (adapter === 'sqlite') {
+    it('rolls back the entire admission if storage drops even a zero position', async () => {
+      const method = 'onchain';
+      await fund(method);
+      const before = await counter();
+      ctx.db!.exec(`CREATE TRIGGER omit_position AFTER INSERT ON coco_cashu_batch_mint_members
+        WHEN NEW.ordinal = 1 BEGIN
+          UPDATE coco_cashu_batch_mint_members SET startingAmountIssued = NULL
+          WHERE operationId = NEW.operationId AND ordinal = NEW.ordinal;
+        END`);
+      await expect(ctx.mint.batch.execute({ mintUrl, method, members })).rejects.toThrow(
+        'did not preserve the authorized request',
+      );
+      expect(ctx.h.mint.batchRequests).toHaveLength(0);
+      expect(await counter()).toEqual(before);
+      expect(await ctx.mint.batch.listInFlight()).toHaveLength(0);
+    });
+
+    it('keeps an incomplete saved v3 request reserved without guessing a missing zero', async () => {
+      const method = 'bolt12';
+      await fund(method);
+      ctx.h.mint.batchBehaviors.push('network');
+      const batch = await ctx.mint.batch.execute({ mintUrl, method, members });
+      ctx.db!.run(
+        'UPDATE coco_cashu_batch_mint_members SET startingAmountIssued = NULL WHERE operationId = ? AND ordinal = 1',
+        [batch.id],
+      );
+      await ctx.restartSession();
+      await ctx.mint.batch.recovery.run();
+      expect(ctx.h.mint.batchRequests).toHaveLength(1);
+      expect((await ctx.mint.batch.get(batch.id))?.state).toBe('executing');
+      await expect(ctx.prepare(method)).rejects.toMatchObject({ reason: 'quote_busy' });
+    });
+  }
+});
 
 describe.each(['memory', 'sqlite'] as const)('Individual v3 Mint recovery (%s)', (adapter) => {
   let ctx: Awaited<ReturnType<typeof createV3Context>>;

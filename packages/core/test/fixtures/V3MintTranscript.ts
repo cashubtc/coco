@@ -19,17 +19,30 @@ export function v3MintTranscript(
   issued: number,
   outputs: { id: string; amount: number; B_: string }[],
 ) {
-  const input = record(
-    0x12,
-    concatBytes(
-      record(1, amount(draw)),
-      record(2, new TextEncoder().encode(quoteId)),
-      record(3, hexToBytes(lockKey)),
-      record(4, amount(issued)),
+  const { transcript, digest, inputs } = v3BatchMintTranscript(
+    [{ quoteId, lockKey, draw, issued }],
+    outputs,
+  );
+  return { transcript, digest, ...inputs[0]! };
+}
+
+export function v3BatchMintTranscript(
+  members: { quoteId: string; lockKey: string; draw: number; issued: number }[],
+  outputs: { id: string; amount: number; B_: string }[],
+) {
+  const records = members.map(({ quoteId, lockKey, draw, issued }) =>
+    record(
+      0x12,
+      concatBytes(
+        record(1, amount(draw)),
+        record(2, new TextEncoder().encode(quoteId)),
+        record(3, hexToBytes(lockKey)),
+        record(4, amount(issued)),
+      ),
     ),
   );
   const transcript = concatBytes(
-    input,
+    ...records,
     ...outputs.map((output) =>
       record(
         0x21,
@@ -42,7 +55,9 @@ export function v3MintTranscript(
     ),
   );
   const digest = sha256(transcript);
-  const inputId = sha256(input);
-  const inputDigest = taggedHash('Cashu_TransactionInput', digest, inputId);
-  return { transcript, digest, inputId, inputDigest };
+  const inputs = records.map((input) => {
+    const inputId = sha256(input);
+    return { inputId, inputDigest: taggedHash('Cashu_TransactionInput', digest, inputId) };
+  });
+  return { transcript, digest, inputs };
 }

@@ -49,6 +49,10 @@ export class IdbBatchMintOperationRepository implements BatchMintOperationReposi
           mintUrl,
           quoteId: member.quoteId,
           amount: serializeAmount(member.amount),
+          startingAmountIssued:
+            member.startingAmountIssued === undefined
+              ? null
+              : serializeAmount(member.startingAmountIssued),
           request: member.request,
           pubkey: member.pubkey,
         })),
@@ -123,6 +127,9 @@ function toMember(row: BatchMintMemberRow): BatchMintMember {
     ordinal: row.ordinal,
     quoteId: row.quoteId,
     amount: deserializeAmount(row.amount),
+    ...(row.startingAmountIssued != null
+      ? { startingAmountIssued: deserializeAmount(row.startingAmountIssued) }
+      : {}),
     request: row.request,
     pubkey: row.pubkey,
   };

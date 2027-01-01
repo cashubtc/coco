@@ -25,6 +25,8 @@ export interface AdmitBatchMintInput {
 
 export interface AdmitBatchMintResult {
   operation: ExecutingBatchMintOperation;
+  /** Independent persisted snapshot for signing after the admission event. */
+  submission: ExecutingBatchMintOperation;
   counter?: Counter;
 }
 
@@ -41,7 +43,7 @@ export interface ApplyBatchMintResult {
 }
 
 export interface FailBatchMintInput {
-  operationId: string;
+  operation: ExecutingBatchMintOperation;
   failure: BatchMintOperationFailure;
   now: number;
 }

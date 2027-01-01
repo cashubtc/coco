@@ -70,6 +70,7 @@ const EXPECTED_MIGRATION_IDS = [
   '047_proof_spend_info',
   '048_mint_operation_starting_amount_issued',
   '049_archive_mint_outputs',
+  '050_batch_mint_member_starting_amount_issued',
 ] as const;
 
 async function allocateP2pkKey(db: SqlDatabase) {

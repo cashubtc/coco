@@ -366,6 +366,7 @@ export interface BatchMintMemberRow {
   mintUrl: string;
   quoteId: string;
   amount: string;
+  startingAmountIssued?: string | null;
   request: string;
   pubkey: string | null;
 }

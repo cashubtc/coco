@@ -1,4 +1,4 @@
-import { Amount } from '@cashu/cashu-ts';
+import { Amount, isBlsKeyset } from '@cashu/cashu-ts';
 import { normalizeUnit } from '../../amounts.ts';
 import {
   BatchMintAdmissionError,
@@ -55,6 +55,7 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
     if (await tx.batchMintOperations.getById(input.operationId))
       throw new Error(`Batch Mint Operation ${input.operationId} already exists`);
 
+    const v3 = isBlsKeyset(input.activeKeys.id);
     const members: BatchMintMember[] = [];
     for (const [ordinal, member] of input.members.entries()) {
       const { quoteId } = member;
@@ -119,7 +120,15 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
         throw new MintQuoteKeyError(`Mint quote ${quoteId} has no NUT-20 quote key`);
       if (pubkey && !(await tx.keypairs.getMintQuoteKey(pubkey)))
         throw new MintQuoteKeyError(`Missing NUT-20 mint quote key for quote ${quoteId}`);
-      members.push({ ordinal, quoteId, amount, request: quote.request, pubkey: pubkey ?? null });
+      members.push({
+        ordinal,
+        quoteId,
+        amount,
+        // Local issuance can limit the draw, but only the mint's counter belongs in the digest.
+        ...(v3 ? { startingAmountIssued: quote.amountIssued } : {}),
+        request: quote.request,
+        pubkey: pubkey ?? null,
+      });
     }
 
     const allocation = await tx.outputs.allocate({
@@ -144,7 +153,12 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
     };
     assertBatchMintOutputPlan(operation);
     await tx.batchMintOperations.create(operation);
-    return { operation, counter: allocation.counter };
+    // Roll back allocation if an older adapter drops a signing position. Keep the readback
+    // separate from the operation exposed to listeners before dispatch.
+    const submission = await requireOperation(tx, operation.id);
+    if (submission.state !== 'executing' || !sameRequest(submission, operation))
+      throw new Error('Batch Mint storage did not preserve the authorized request');
+    return { operation, submission, counter: allocation.counter };
   },
 );
 
@@ -219,7 +233,9 @@ export const applyBatchMintResult = defineTransition<
 /** Call with initial rejection or ordered empty Restore evidence (ADR-0016); releases reservations. */
 export const failBatchMint = defineTransition<FailBatchMintInput, FailBatchMintResult>(
   async (tx, input) => {
-    const current = await requireOperation(tx, input.operationId);
+    const current = await requireOperation(tx, input.operation.id);
+    if (!sameRequest(current, input.operation))
+      throw new Error('Batch Mint failure does not match persisted request');
     if (current.state !== 'executing') return { operation: current, changed: false };
     // Independently saved proofs contradict absence, even if only part of the set is local.
     // Recheck in the failure transaction so a concurrent Wallet Restore cannot be overlooked.
@@ -259,6 +275,7 @@ async function requireOperation(tx: CoreTransaction, id: string): Promise<BatchM
 
 function sameRequest(a: BatchMintOperation, b: BatchMintOperation): boolean {
   return (
+    a.id === b.id &&
     a.mintUrl === b.mintUrl &&
     a.method === b.method &&
     a.unit === b.unit &&
@@ -269,6 +286,8 @@ function sameRequest(a: BatchMintOperation, b: BatchMintOperation): boolean {
         member.ordinal === other.ordinal &&
         member.quoteId === other.quoteId &&
         member.amount.equals(other.amount) &&
+        member.startingAmountIssued?.toBigInt() === other.startingAmountIssued?.toBigInt() &&
+        member.request === other.request &&
         member.pubkey === other.pubkey
       );
     }) &&

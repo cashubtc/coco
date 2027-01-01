@@ -16,6 +16,7 @@ import {
 import type { QuoteIdentity } from '../../models/QuoteIdentity.ts';
 import {
   assertUniformMintOutputKeysets,
+  hasV3MintOutputs,
   mintOutputPolicy,
   selectActiveOutputKeyset,
 } from '../../proofs/KeysetSelection.ts';
@@ -187,7 +188,7 @@ export class BatchMintOperationService {
         operationId,
         operation: admitted.operation,
       });
-      return await this.submit(admitted.operation, 'initial');
+      return await this.submit(admitted.submission, 'initial');
     } finally {
       releaseOperation();
     }
@@ -393,39 +394,33 @@ export class BatchMintOperationService {
     let submitted = false;
     try {
       assertUniformMintOutputKeysets(operation.outputData, mintOutputPolicy(operation.members));
+      const entries = batchMintEntries(operation);
       const wallet = await this.dependencies.walletService.getWallet(
         operation.mintUrl,
         operation.unit,
       );
       const outputs = deserializeOutputData(operation.outputData).keep;
       const privkeys = await this.loadQuoteKeys(operation);
-      // As for a Mint Operation, the Wallet signs at submission through cashu-ts, which retries with
-      // the legacy NUT-20 message for mints that predate the amended one.
       const preview = await wallet.prepareBatchMint(
         operation.method,
-        operation.members.map((member) => ({
-          amount: member.amount,
-          // Zero accounting: cashu-ts uses the quote as given and sends no quote check first.
-          quote: {
-            quote: member.quoteId,
-            unit: operation.unit,
-            amount_paid: Amount.zero(),
-            amount_issued: Amount.zero(),
-            ...(member.pubkey ? { pubkey: member.pubkey } : {}),
-          },
-        })),
+        entries,
         {
           keysetId: outputs[0]!.blindedMessage.id,
           ...(privkeys.length ? { privkey: privkeys } : {}),
         },
         { type: 'custom', data: outputs },
       );
-      const persistedOutputs = operation.outputData.keep.map((output) => output.blindedMessage.B_);
+      const persistedOutputs = operation.outputData.keep;
       if (
         preview.outputData.length !== persistedOutputs.length ||
-        preview.outputData.some(
-          (output, index) => output.blindedMessage.B_ !== persistedOutputs[index],
-        )
+        preview.outputData.some(({ blindedMessage }, index) => {
+          const saved = persistedOutputs[index]!.blindedMessage;
+          return (
+            blindedMessage.B_ !== saved.B_ ||
+            blindedMessage.id !== saved.id ||
+            !blindedMessage.amount.equals(saved.amount)
+          );
+        })
       )
         throw new Error('Prepared Batch Mint outputs differ from the persisted request');
       submitted = true;
@@ -507,7 +502,7 @@ export class BatchMintOperationService {
     const result = await this.mintScopedLock.run(mintSettlementLockKey(operation), async () => {
       const result = await this.dependencies.transactionRunner.run((tx) =>
         tx.perform(failBatchMint, {
-          operationId: operation.id,
+          operation,
           failure: { reason, ...(code ? { code } : {}), observedAt: now },
           now,
         }),
@@ -578,6 +573,30 @@ export class BatchMintOperationService {
     );
     return saved.length === secrets.length;
   }
+}
+
+/**
+ * Supply both counters so cashu-ts never refreshes the quotes before signing. Only issued
+ * enters the v3 transcript. For the SDK balance check, expose exactly the authorized draw
+ * above that position. This lower bound on paid value is never recorded as a Quote Observation.
+ */
+function batchMintEntries(operation: ExecutingBatchMintOperation) {
+  const v3 = hasV3MintOutputs(operation.outputData);
+  return operation.members.map(({ quoteId, amount, pubkey, startingAmountIssued }) => {
+    if (v3 && startingAmountIssued == null)
+      throw new MintQuoteValidationError('Missing v3 Batch Mint starting issued amount');
+    const issued = startingAmountIssued ?? Amount.zero();
+    return {
+      amount,
+      quote: {
+        quote: quoteId,
+        unit: operation.unit,
+        amount_paid: v3 ? issued.add(amount) : Amount.zero(),
+        amount_issued: issued,
+        ...(pubkey ? { pubkey } : {}),
+      },
+    };
+  });
 }
 
 function message(error: unknown): string {

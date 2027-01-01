@@ -7,6 +7,7 @@ import type {
   Repositories,
   RepositoryTransactionScope,
 } from '@cashu/coco-core/adapter';
+import { v3Id } from './fixtures/v3.ts';
 import type { ContractRunner, TransactionFactory } from './index.ts';
 
 export type BatchMintContractOptions<TRepositories extends Repositories = Repositories> = {
@@ -102,6 +103,7 @@ function comparable(operation: BatchMintOperation | null): string {
         value.ordinal,
         value.quoteId,
         value.amount.toString(),
+        value.startingAmountIssued?.toString(),
         value.request,
         value.pubkey,
       ]),
@@ -123,6 +125,39 @@ export function runBatchMintPersistenceContract(
   const { describe, it, expect } = runner;
 
   describe('Batch Mint persistence contract', () => {
+    it('preserves each immutable v3 starting position through settlement, including zero', () =>
+      withRepositories(options, async (repositories) => {
+        const repository = requireBatchMint(repositories);
+        const operation = fixtures('positions').executing;
+        operation.method = 'onchain';
+        for (const output of operation.outputData.keep) output.blindedMessage.id = v3Id;
+        for (const member of operation.members) {
+          member.pubkey ??= `02${'cc'.repeat(32)}`;
+          member.startingAmountIssued = Amount.from(
+            ['0', '9007199254740993', '3'][member.ordinal]!,
+          );
+        }
+        await repository.create(operation);
+        const [stored] = await repository.listInFlight();
+        if (!stored) throw new Error('Missing executing v3 Batch Mint Operation');
+        expect(comparable(stored)).toBe(comparable(operation));
+        for (const startingAmountIssued of [undefined, Amount.from(1)]) {
+          await expectRejects(
+            () =>
+              repository.update({
+                ...stored,
+                members: stored.members.map((m) =>
+                  m.ordinal === 0 ? { ...m, startingAmountIssued } : m,
+                ),
+              }),
+            expect,
+          );
+        }
+        const finalized = { ...operation, state: 'finalized' as const };
+        await repository.update(finalized);
+        expect(comparable(await repository.getById(operation.id))).toBe(comparable(finalized));
+      }));
+
     it('round-trips every state with members hydrated in ordinal order', () =>
       withRepositories(options, async (repositories) => {
         const repository = requireBatchMint(repositories);

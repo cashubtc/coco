@@ -441,6 +441,12 @@ The batch reserves all its quotes together. A standalone reservation rejects the
 group with `standalone_operation` and another batch's reservation with `unclaimable`.
 A partial draw holds the entire quote until settlement.
 
+For v3 outputs, every member needs a Wallet-owned lock. Each member's
+`startingAmountIssued` records the mint's issued amount at admission, including zero.
+The Wallet signs each input over the ordered members, their amounts and starting positions,
+and the shared outputs. Legacy batches omit this field. Public admission of v3 keysets
+remains disabled.
+
 Outcomes:
 
 - `finalized`: the complete proof set is saved, attributed to the batch.
@@ -450,7 +456,9 @@ Outcomes:
 - `executing`: the outcome remains unresolved and reservations are retained.
 
 Recovery first checks for complete locally saved proofs, then replays the exact original batch
-with the same members, amounts and outputs. It does not check quotes or allocate new outputs.
+with the same members, amounts, signing positions and outputs. It does not check quotes or
+allocate new outputs. A missing v3 position prevents replay. A stale signature rejection
+(`20008`) on replay leaves all members reserved, even after another payment.
 A complete valid response finalizes. Network errors, timeouts, server errors, malformed responses,
 and other ambiguous replay results end that recovery run without Restore or reservation release.
 

@@ -1714,6 +1714,10 @@ const MIGRATIONS: readonly Migration[] = [
       });
     },
   },
+  {
+    id: '050_batch_mint_member_starting_amount_issued',
+    sql: 'ALTER TABLE coco_cashu_batch_mint_members ADD COLUMN startingAmountIssued TEXT',
+  },
 ];
 
 // Export for testing

@@ -1361,4 +1361,7 @@ export async function ensureSchema(db: IdbDb): Promise<void> {
         },
       );
     });
+
+  // Optional unindexed startingAmountIssued on Batch Mint Members. Preserve older rows as-is.
+  db.version(40).stores({});
 }
