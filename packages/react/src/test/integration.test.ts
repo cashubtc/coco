@@ -75,6 +75,7 @@ it('reopens a pending Send in two StrictMode observers and follows its finalizat
     pending: null,
     isLoading: false,
     readError: null,
+    actionError: null,
   });
   sender.unmount();
 
@@ -106,7 +107,16 @@ it('reopens a pending Send in two StrictMode observers and follows its finalizat
   expect(peer.result.current.operation?.state).toBe('rolled_back');
   expect(receiver.result.current.operation).toBe(peer.result.current.operation);
 
+  // The other component still observes the cancellation, but only the caller
+  // sees the failure of an attempt to execute that cancelled Receive.
+  await act(async () => {
+    await expect(receiver.result.current.execute()).rejects.toThrow('rolled_back');
+  });
+  expect(receiver.result.current.actionError).toBeInstanceOf(Error);
+  expect(receiver.result.current.readError).toBeNull();
+  expect(peer.result.current.actionError).toBeNull();
   await act(() => receiver.result.current.prepare({ token: original }));
+  expect(receiver.result.current.actionError).toBeNull();
   await act(() => receiver.result.current.execute());
   expect(receiver.result.current.operation?.state).toBe('finalized');
   expect(peer.result.current.operation?.state).toBe('rolled_back');

@@ -49,6 +49,7 @@ it.each(interleavings)(
     expect(result.current.pending).toBe('prepare');
     expect(result.current.isLoading).toBe(false);
     await expect(result.current.execute()).rejects.toThrow('already in progress');
+    expect(result.current.actionError).toBeNull();
 
     if (change === 'reset') act(() => result.current.reset());
     else rerender(next);
@@ -74,6 +75,7 @@ it.each(interleavings)(
     expect(result.current.operation).toBe(selected);
     expect(result.current.pending).toBe('prepare');
     expect(result.current.readError).toBeNull();
+    expect(result.current.actionError).toBeNull();
     await expect(result.current.prepare({ mintUrl, amount: 1 })).rejects.toThrow(
       'already in progress',
     );
@@ -120,11 +122,86 @@ it.each(interleavings)(
     });
     expect(result.current.operation).toBe(change === 'reset' ? null : next);
     expect(result.current.readError).toBeNull();
+    expect(result.current.actionError).toBeNull();
+    expect(other.result.current.actionError).toBeNull();
     expect(other.result.current.operation?.state).toBe(
       outcome === 'rejects' ? 'prepared' : 'pending',
     );
   },
 );
+
+it('clears a failed prepare as soon as the unbound hook starts a retry', async () => {
+  const { mintUrl, wrapper, trust } = await setup();
+  const { result } = renderHook(() => useSendOperation(), { wrapper, reactStrictMode: true });
+  const input = { mintUrl, amount: 2 };
+  trust.mockRejectedValueOnce('offline');
+  await act(async () => {
+    await expect(result.current.prepare(input)).rejects.toBe('offline');
+  });
+  expect(result.current.actionError).toBeInstanceOf(Error);
+  expect(result.current.actionError?.message).toBe('offline');
+  expect(result.current).toMatchObject({ operation: null, pending: null, readError: null });
+
+  const trusted = createDeferred<boolean>();
+  trust.mockReturnValueOnce(trusted.promise);
+  let retry!: Promise<PreparedSendOperation>;
+  act(() => {
+    retry = result.current.prepare(input);
+  });
+  expect(result.current).toMatchObject({ pending: 'prepare', actionError: null });
+  const prepared = await act(() => {
+    trusted.resolve(true);
+    return retry;
+  });
+  expect(result.current).toMatchObject({ operation: prepared, pending: null, actionError: null });
+});
+
+it('keeps a failure across same-ID renders and clears it on a new ID or reset', async () => {
+  const { mount, old, next, get } = await setup();
+  const { result, rerender } = mount();
+  const fail = async () => {
+    const error = new Error('refresh interrupted');
+    get.mockRejectedValueOnce(error);
+    await act(async () => {
+      await expect(result.current.refresh()).rejects.toBe(error);
+    });
+    expect(result.current.actionError).toBe(error);
+    return error;
+  };
+  const first = await fail();
+  rerender({ ...old });
+  expect(result.current.actionError).toBe(first);
+  rerender(next);
+  expect(result.current.actionError).toBeNull();
+  await fail();
+  act(() => result.current.reset());
+  expect(result.current).toMatchObject({ operation: null, pending: null, actionError: null });
+});
+
+it('keeps the newer error when an old command fails after returning to the same ID', async () => {
+  const { mount, old, next, get } = await setup();
+  const { result, rerender } = mount();
+  const delayed = createDeferred<never>();
+  get.mockReturnValueOnce(delayed.promise);
+  let first!: Promise<SendOperationExecuteResult>;
+  act(() => {
+    first = result.current.execute();
+  });
+  rerender(next);
+  rerender(old);
+  const recent = new Error('latest failure');
+  get.mockRejectedValueOnce(recent);
+  await act(async () => {
+    await expect(result.current.refresh()).rejects.toBe(recent);
+  });
+  const earlier = new Error('earlier failure');
+  await act(async () => {
+    delayed.reject(earlier);
+    await expect(first).rejects.toBe(earlier);
+  });
+  expect(result.current.actionError).toBe(recent);
+  expect(result.current.readError).toBeNull();
+});
 
 it('allows reset, prepare and execute before React commits the new selection', async () => {
   const { mintUrl, mount } = await setup();
@@ -192,9 +269,12 @@ it('lets prepare select a new Send after an initially missing ID', async () => {
   await act(async () => {
     await expect(result.current.execute()).rejects.toThrow('No current operation');
   });
+  expect(result.current.actionError?.message).toContain('No current operation');
+  expect(result.current.readError?.message).toContain('missing');
   const prepared = await act(() => result.current.prepare({ mintUrl, amount: 2 }));
   expect(result.current.operation).toBe(prepared);
   expect(result.current.readError).toBeNull();
+  expect(result.current.actionError).toBeNull();
 });
 
 it.each(['alone', 'with a peer'])(

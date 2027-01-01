@@ -251,8 +251,8 @@ component and start commands in event handlers.
 - Follow-up commands such as `execute()`, `refresh()` and `cancel()` supply the
   selected ID automatically. Handle the returned promises in place of callbacks.
 - Render `operation`. Use `isLoading` for the first read, `readError` for read
-  failures and `pending` for the active command. Catch command rejections
-  separately.
+  failures and `pending` for the active command. Show command failures for
+  the current selection with `actionError`. Still catch the rejected promise.
 
 See [Migrating operation hooks](../pages/react-hooks.md#migrating-operation-hooks)
 for query and type replacements.

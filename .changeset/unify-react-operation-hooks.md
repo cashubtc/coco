@@ -8,9 +8,11 @@ to a shared contract. Components observing the same operation on a Manager share
 - Render `operation` in place of `currentOperation`. Use the return value of `execute()` in place
   of `executeResult`. Send accepts `execute({ memo })`. Receive and Melt accept `cancel(reason)`,
   and Melt accepts `reclaim(reason)`.
-- Replace `status`, `isError` and `error` with `pending` for the running command and `readError`
-  for read failures. `isLoading` covers the first read without a record. Catch rejected commands
-  on their promises. A failed follow-up read preserves the command outcome and last record.
+- Replace `status`, `isError` and `error` with `pending` for the running command, `actionError`
+  for command failures on this hook's current selection and `readError` for shared read failures.
+  A new command, an ID change or `reset()` clears `actionError`. Command promises still reject.
+  `isLoading` covers the first read without a record. A failed follow-up read preserves the
+  command outcome and last record.
 - Use `useManager().ops` for list and quote queries. Derive query types from the Manager methods
   and command names from the hook's `pending` field. The query aliases and `OperationHookStatus`
   are removed.

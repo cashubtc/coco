@@ -80,7 +80,8 @@ records and lifecycle updates. Changing the ID selects another operation immedia
 - Check `isLoading` and `readError` before offering a new operation when `operation` is null.
   An initially missing ID is a read error. A later read failure can leave a record visible.
   Show a warning alongside that record.
-- Disable conflicting actions while `pending !== null`. Catch command rejections in handlers.
+- Disable conflicting actions while `pending !== null`. Show `actionError` inline for this hook's
+  current selection. A new command, an ID change or `reset()` clears it. Still catch rejections.
   The command's own outcome is independent of any subsequent local read. Call `refresh()` for an
   explicit check or recovery. A rejected Send reclaim can leave the Send in `rolling_back`.
 - Follow-up commands supply the selected ID. Send `execute({ memo })` returns `{ operation, token }`.

@@ -412,7 +412,9 @@ For the current React hooks, move quote and list queries to the Manager.
 - Use `manager.ops.melt.getByQuote({ mintUrl, quoteId })` or
   `manager.ops.melt.listByQuote({ mintUrl, quoteId })` for Melt lookups.
 
-Pass the selected operation ID to the hook and render `operation`. See
+Pass the selected operation ID to the hook and render `operation`. Use the
+shared `readError` for read failures and the hook's own `actionError` for
+command failures on the current selection. Command promises still reject. See
 [Migrating operation hooks](../pages/react-hooks.md#migrating-operation-hooks)
 for changes to loading, errors, commands and TypeScript types.
 

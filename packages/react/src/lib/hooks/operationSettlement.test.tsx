@@ -43,6 +43,8 @@ it('shows a committed rolling_back Send to both observers when reclaim rejects w
   await waitFor(() => expect(peer.result.current.operation?.state).toBe('rolling_back'));
   expect(sender.result.current.operation).toBe(peer.result.current.operation);
   expect(sender.result.current.readError).toBeNull();
+  expect(sender.result.current.actionError).toBeInstanceOf(NetworkError);
+  expect(peer.result.current.actionError).toBeNull();
   expect(sender.result.current.pending).toBeNull();
 });
 
@@ -59,6 +61,7 @@ it('keeps the successful Receive cancellation and its reason when the reread fai
     await expect(result.current.cancel('changed my mind')).resolves.toBeUndefined();
   });
   await waitFor(() => expect(result.current.readError).toBe(readError));
+  expect(result.current.actionError).toBeNull();
   expect(result.current.operation).toMatchObject({
     state: 'rolled_back',
     error: 'changed my mind',
@@ -68,10 +71,11 @@ it('keeps the successful Receive cancellation and its reason when the reread fai
   expect(result.current.readError).toBeNull();
 });
 
-it('rejects with the original error and keeps the last record if the follow-up read also fails', async () => {
+it('keeps a command failure local and shares a separate follow-up read failure', async () => {
   const { manager, token, get, wrapper } = await receiveWallet();
   const operation = await manager.ops.receive.prepare({ token });
   const { result } = renderHook(() => useReceiveOperation(operation), { wrapper });
+  const peer = renderHook(() => useReceiveOperation(operation), { wrapper });
   const commandError = new Error('cannot load Receive to cancel');
   const readError = new Error('cannot read after cancellation');
   get.mockRejectedValueOnce(commandError).mockRejectedValueOnce(readError);
@@ -80,8 +84,17 @@ it('rejects with the original error and keeps the last record if the follow-up r
     await expect(result.current.cancel()).rejects.toBe(commandError);
   });
   await waitFor(() => expect(result.current.readError).toBe(readError));
+  expect(result.current.actionError).toBe(commandError);
+  expect(peer.result.current.readError).toBe(readError);
+  expect(peer.result.current.actionError).toBeNull();
   expect(result.current.operation).toBe(operation);
   expect(result.current.pending).toBeNull();
+
+  await act(() => peer.result.current.refresh());
+  expect(result.current.readError).toBeNull();
+  expect(result.current.actionError).toBe(commandError);
+  await act(() => result.current.refresh());
+  expect(result.current.actionError).toBeNull();
 });
 
 async function initReceive() {
@@ -274,6 +287,7 @@ it('returns the Mint payment check result even if the passive read fails', async
   const check = await act(() => result.current.checkPayment());
   expect(check.category).toBe('waiting');
   await waitFor(() => expect(result.current.readError).toBe(readError));
+  expect(result.current.actionError).toBeNull();
   expect(result.current.operation).toEqual(pending);
 });
 

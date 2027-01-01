@@ -17,8 +17,13 @@ export type OperationHookResult<
   operation: Awaited<ReturnType<Ops['get']>>;
   /** True only while loading an ID with no record to show. */
   isLoading: boolean;
-  /** A failed passive read. Command failures reject their own promises. */
+  /** A failed passive read, shared by observers of the same operation. */
   readError: Error | null;
+  /**
+   * This selection's last command failure. Starting another command clears it.
+   * The command's promise still rejects with the original value.
+   */
+  actionError: Error | null;
   /** Command running for this selection, independent of other observers. */
   pending: 'prepare' | Action | null;
   /** Create an operation and select it unless the selection changed in the meantime. */

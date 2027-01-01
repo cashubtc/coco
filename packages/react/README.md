@@ -21,7 +21,8 @@ npm install @cashu/coco-react @cashu/coco-core react
 ## Usage
 
 This example assumes a funded test Wallet. Pass its repository and mint URL,
-and supply an optional Send ID to resume a transfer.
+and supply an optional Send ID to resume a transfer. Use `reportError` for
+diagnostics and `actionError` for the inline message.
 
 ```tsx
 import type { CocoConfig } from '@cashu/coco-core';
@@ -36,24 +37,30 @@ type SendProps = {
 };
 
 function SendButton({ mintUrl, id, reportError }: SendProps) {
-  const { operation, isLoading, readError, pending, prepare, execute, refresh } =
+  const { operation, isLoading, readError, actionError, pending, prepare, execute, refresh } =
     useSendOperation(id);
 
   if (isLoading) return <p>Loading Send…</p>;
   if (readError && !operation) return <p role="alert">Could not load this Send.</p>;
   if (!operation) {
     return (
-      <button
-        disabled={pending !== null}
-        onClick={() => prepare({ mintUrl, amount: 100 }).catch(reportError)}
-      >
-        Prepare 100 sat
-      </button>
+      <>
+        {actionError && <p role="alert">Could not prepare this Send.</p>}
+        <button
+          disabled={pending !== null}
+          onClick={() => prepare({ mintUrl, amount: 100 }).catch(reportError)}
+        >
+          Prepare 100 sat
+        </button>
+      </>
     );
   }
 
   return (
     <>
+      {actionError && (
+        <p role="alert">Could not confirm the result. Check this Send before retrying.</p>
+      )}
       {readError && (
         <p role="alert">
           Showing the last known state.{' '}
@@ -128,8 +135,13 @@ Observers of the same operation on one Manager share `operation`. For Send,
 `await execute({ memo })` returns `{ operation, token }`. To resume delivery,
 check for `operation.state === 'pending'` and an available `operation.token`.
 
-Use `isLoading` and `readError` for reads. Each hook tracks its own running
-command in `pending`. Catch command errors on the returned promise. Use
-`useManager().ops` to list operations or find them by quote.
+Use `isLoading` and `readError` for shared reads. Each hook tracks its own
+running command in `pending` and its failure in `actionError`. Starting a
+command, calling `reset()` or changing the ID clears `actionError`. A late
+failure from a previous selection cannot appear on the new one. Even when
+you show the error inline, handle the rejected promise with `.catch(handler)` or
+`try/catch`.
+
+Use `useManager().ops` to list operations or find them by quote.
 
 See the [hook guide and migration table](https://cashubtc.github.io/coco/pages/react-hooks#migrating-operation-hooks).

@@ -69,6 +69,7 @@ describe.each(Object.keys(hooks) as Kind[])('%s hydration under root StrictMode'
         isLoading: true,
         pending: null,
         readError: null,
+        actionError: null,
       });
     }
     await act(async () => gate.release());
@@ -87,6 +88,7 @@ describe.each(Object.keys(hooks) as Kind[])('%s hydration under root StrictMode'
       await act(async () => (failure === 'missing' ? gate.release() : gate.reject('offline')));
       expect(result.current).toMatchObject({ operation: null, isLoading: false, pending: null });
       expect(result.current.readError).toBeInstanceOf(Error);
+      expect(result.current.actionError).toBeNull();
       expect(result.current.readError?.message).toContain(
         failure === 'missing' ? 'absent' : 'offline',
       );

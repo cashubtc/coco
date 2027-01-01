@@ -41,3 +41,10 @@ it('limits pending to the commands available on each hook', () => {
   expectTypeOf<Receive['pending']>().toEqualTypeOf<Common | 'cancel'>();
   expectTypeOf<Mint['pending']>().toEqualTypeOf<Common | 'checkPayment' | 'finalize'>();
 });
+
+it('exposes a nullable action error on every operation hook', () => {
+  expectTypeOf<Send['actionError']>().toEqualTypeOf<Error | null>();
+  expectTypeOf<Receive['actionError']>().toEqualTypeOf<Error | null>();
+  expectTypeOf<Mint['actionError']>().toEqualTypeOf<Error | null>();
+  expectTypeOf<Melt['actionError']>().toEqualTypeOf<Error | null>();
+});

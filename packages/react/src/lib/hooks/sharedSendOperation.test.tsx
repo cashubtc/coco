@@ -398,7 +398,11 @@ it.each(['ID', 'record'])(
     function Observer() {
       const send = useSendOperation(binding === 'ID' ? prepared.id : prepared);
       refresh = send.refresh;
-      return <output>{send.readError?.message ?? send.operation?.state}</output>;
+      return (
+        <output>
+          {send.actionError?.message ?? send.readError?.message ?? send.operation?.state}
+        </output>
+      );
     }
     const page = (mode: 'visible' | 'hidden') => (
       <Activity mode={mode}>

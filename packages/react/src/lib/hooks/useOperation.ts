@@ -26,6 +26,7 @@ export function useOperation<
   type Selection = {
     observer: ReturnType<typeof store.observer>;
     pending: Command | null;
+    actionError: Error | null;
   };
   const bindingId = typeof binding === 'string' ? binding : (binding?.id ?? null);
   // Local to this binding. Both the lock and the observer change synchronously
@@ -34,12 +35,14 @@ export function useOperation<
     let selection: Selection = {
       observer: store.observer(bindingId, typeof binding === 'string' ? null : (binding ?? null)),
       pending: null,
+      actionError: null,
     };
     let notify: (() => void) | undefined;
     return {
       bindingId,
       store,
       getSelection: () => selection,
+      isSubscribed: () => notify !== undefined,
       select(next: Selection) {
         selection = next;
         notify?.();
@@ -58,28 +61,35 @@ export function useOperation<
   const [state, setState] = useState(fromBinding);
   const target = state.bindingId === bindingId && state.store === store ? state : fromBinding();
   if (state !== target) setState(target);
-  const { getSelection, select } = target;
+  const { getSelection, isSubscribed, select } = target;
   const selection = useSyncExternalStore(target.subscribe, getSelection, getSelection);
 
   const run = useCallback(
     async <Result>(name: Command, action: (running: Selection) => Promise<Result>) => {
-      const previous = getSelection();
-      if (previous.pending !== null) throw new Error('Operation already in progress');
-      const running = { ...previous, pending: name };
+      const { observer, pending } = getSelection();
+      if (pending !== null) throw new Error('Operation already in progress');
+      const running = { observer, pending: name, actionError: null };
       select(running);
+      let actionError: Error | null = null;
       try {
         return await action(running);
+      } catch (error) {
+        if (isSubscribed() && getSelection() === running) {
+          actionError = error instanceof Error ? error : new Error(String(error));
+        }
+        throw error;
       } finally {
-        if (getSelection() === running) select(previous);
+        if (getSelection() === running) select({ observer, pending: null, actionError });
       }
     },
-    [getSelection, select],
+    [getSelection, isSubscribed, select],
   );
 
   const reset = useCallback(() => {
     select({
       observer: store.observer(null, null),
       pending: null,
+      actionError: null,
     });
   }, [select, store]);
 
@@ -92,6 +102,7 @@ export function useOperation<
           select({
             observer: store.observer(operation.id, operation),
             pending: null,
+            actionError: null,
           });
         }
         return operation;
@@ -124,5 +135,6 @@ export function useOperation<
 
   const { subscribe, getSnapshot } = selection.observer;
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  return { ...snapshot, pending: selection.pending, prepare, reset, ...actions };
+  const { pending, actionError } = selection;
+  return { ...snapshot, pending, actionError, prepare, reset, ...actions };
 }

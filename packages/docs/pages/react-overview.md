@@ -28,7 +28,9 @@ export function SendStatus({ id }: { id: string }) {
 To start a new flow, omit the ID and call `prepare(input)` from an event
 handler. The hook selects the new operation. Other components observing the
 same operation see lifecycle updates automatically. Each hook reports its own
-running command in `pending`. Catch command errors on the returned promise.
+running command in `pending` and any failure for the current selection in
+`actionError`. Catch the returned promise's rejection even when you show
+the error inline.
 
 See the [hook guide](./react-hooks.md) for all four workflows and the
 [migration table](./react-hooks.md#migrating-operation-hooks) for breaking changes.

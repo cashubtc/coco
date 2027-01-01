@@ -15,28 +15,42 @@ argument to start without a selection.
 | `operation`      | Render the latest observed record. It is `null` until a record is available.                                     |
 | `isLoading`      | Show a spinner during the first read of a selected ID when there is no record yet.                               |
 | `readError`      | Report a failed read, including an initially missing ID. A successful read or selection change clears it.        |
+| `actionError`    | Show a command failure for this hook's current selection, even if `prepare()` failed before selecting a record.  |
 | `pending`        | Disable conflicting controls while this hook runs a command. Its value is the command name or `null`.            |
 | `prepare(input)` | Create and select a new operation. Your UI decides when to offer this, even if an operation is already selected. |
-| `reset()`        | Clear this hook's selection, read error and pending state. The persisted operation remains in the Wallet.        |
+| `reset()`        | Clear this hook's selection, errors and pending state. The persisted operation remains in the Wallet.            |
 
-Follow-up commands use the selected ID automatically. A second command on the same
-hook and selection rejects while the first runs. Changing the ID or calling
-`reset()` lets you start a new command immediately. Work already submitted
-still settles for the caller and updates observers of the original ID. A late
-`prepare()` result cannot replace the new selection.
+Follow-up commands use the selected ID automatically. While a command runs,
+a second call on the same hook and selection rejects without changing
+`pending` or `actionError`. Changing the ID or calling `reset()` lets you
+start a new command immediately. Work already submitted still settles for
+the caller and updates observers of the original ID. A late `prepare()`
+result cannot replace the new selection.
 
 ### Reads and command errors
 
-Catch command errors on the returned promise. A command that returns an
-operation publishes it immediately. After a bound command rejects or returns
-no operation, the hook reads the local record with `manager.ops.<kind>.get(id)`.
+Use `actionError` (`Error | null`) for inline feedback. Only the hook that
+started the command sees the failure. Starting another command, calling
+`reset()`, changing the ID or replacing the Manager clears it. If you switch
+from Send A to Send B before A's `execute()` rejects, B's `actionError`
+stays unchanged.
+
+The promise still rejects with the original value, even if the hook converts
+it to an `Error` for display. Handle the rejection with `try/catch` or
+`.catch(handler)`. If `actionError` handles all feedback, use `.catch(() => {})`
+to avoid an unhandled rejection.
+
+A command that returns an operation publishes it immediately. After a bound
+command rejects or returns no operation, the hook reads the local record
+with `manager.ops.<kind>.get(id)`.
 This includes `cancel()`, `reclaim()`, Send and Melt `finalize()`, and Mint
 `checkPayment()`. Mint `finalize()` returns the operation directly.
 
 The command settles independently of that read. If the read fails, observers
-keep the last record and receive a `readError`. Show a warning alongside the
-record in that case. Use `refresh()` for an explicit check or recovery action.
-Depending on the state, it can contact the mint and advance the operation.
+keep the last record and receive a shared `readError`. If both the command
+and the read fail, the initiating hook exposes both errors. Use `refresh()`
+for an explicit check or recovery action. Depending on the state, it can
+contact the mint and advance the operation.
 
 ### Shared observation
 
@@ -47,8 +61,8 @@ supplied operation is already visible. This picks up changes that happened
 before the subscription or while React had the last observer hidden.
 The visible record stays in place during this read.
 
-Each hook owns its selection and `pending`. For example, `pending === 'execute'`
-means this hook is running `execute()`. A Send may remain in
+Each hook owns its selection, `pending` and `actionError`. For example,
+`pending === 'execute'` means this hook is running `execute()`. A Send may remain in
 `operation.state === 'pending'` long after that command returns.
 
 Resetting or unmounting one observer leaves the rest subscribed. Replacing
@@ -78,13 +92,12 @@ import { useManager, useSendOperation } from '@cashu/coco-react';
 type SendReviewProps = {
   id: string;
   deliver: (encodedToken: string) => void;
-  reportError: (error: unknown) => void;
 };
 
-export function SendReview({ id, deliver, reportError }: SendReviewProps) {
+export function SendReview({ id, deliver }: SendReviewProps) {
   const manager = useManager();
   const send = useSendOperation(id);
-  const { operation, isLoading, readError, pending } = send;
+  const { operation, isLoading, readError, actionError, pending } = send;
 
   if (isLoading) return <p>Loading Send…</p>;
   if (!operation) return <p>{readError ? 'Could not load this Send.' : 'No Send selected.'}</p>;
@@ -94,19 +107,19 @@ export function SendReview({ id, deliver, reportError }: SendReviewProps) {
   return (
     <>
       <p>Send is {operation.state}</p>
+      {actionError && (
+        <p role="alert">Could not confirm the result. Check this Send before retrying.</p>
+      )}
       {readError && (
         <p role="alert">
           Showing the last known state.{' '}
-          <button disabled={pending !== null} onClick={() => send.refresh().catch(reportError)}>
+          <button disabled={pending !== null} onClick={() => send.refresh().catch(() => {})}>
             Refresh
           </button>
         </p>
       )}
       {operation.state === 'prepared' && (
-        <button
-          disabled={disabled}
-          onClick={() => send.execute({ memo: 'Lunch' }).catch(reportError)}
-        >
+        <button disabled={disabled} onClick={() => send.execute({ memo: 'Lunch' }).catch(() => {})}>
           Confirm {operation.amount.toString()} {operation.unit}
         </button>
       )}
@@ -190,15 +203,19 @@ Use `melt.refresh()` to check settlement or `melt.finalize()` when ready to fina
 
 Apply these changes to all four hooks. The persisted records need no migration.
 
-| Previous API                     | Replacement                                                                              |
-| -------------------------------- | ---------------------------------------------------------------------------------------- |
-| `currentOperation`               | `operation`                                                                              |
-| `executeResult`                  | Use the resolved value of `execute()` or render `operation`.                             |
-| `status`, `isError`, `error`     | Check `pending` for commands and `readError` for reads. Catch rejected command promises. |
-| `isLoading` during commands      | Use `pending !== null` or check a specific name such as `pending === 'execute'`.         |
-| React `key` to change operation  | Change the hook argument's ID. A new Manager remounts the whole subtree automatically.   |
-| `reset()` before preparing again | Optional. A successful `prepare()` selects the new operation.                            |
-| List and quote helpers           | Call the corresponding Manager methods below.                                            |
+| Previous API                          | Replacement                                                                            |
+| ------------------------------------- | -------------------------------------------------------------------------------------- |
+| `currentOperation`                    | `operation`                                                                            |
+| `executeResult`                       | Use the resolved value of `execute()` or render `operation`.                           |
+| `isError`, `error`                    | Use `actionError` for command failures and `readError` for read failures.              |
+| `status`, `isLoading` during commands | Use `pending !== null` or check a specific name such as `pending === 'execute'`.       |
+| React `key` to change operation       | Change the hook argument's ID. A new Manager remounts the whole subtree automatically. |
+| `reset()` before preparing again      | Optional. A successful `prepare()` selects the new operation.                          |
+| List and quote helpers                | Call the corresponding Manager methods below.                                          |
+
+Replace `.catch(setError)` for inline messages with `actionError` so a late
+rejection cannot put an old operation's error on the current one. Keep a
+rejection handler on the promise.
 
 Get `const manager = useManager()` at the top of the component and run these
 queries in a handler or effect.
