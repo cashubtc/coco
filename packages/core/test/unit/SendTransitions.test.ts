@@ -658,6 +658,7 @@ describe('Send transitions swap execution', () => {
 
     const claimed = await transactionRunner.run((tx) =>
       tx.perform(claimSendRecovery, {
+        action: 'restore',
         operationId: executing.id,
         expectedRevision: 0,
         updatedAt: 300,
@@ -673,7 +674,7 @@ describe('Send transitions swap execution', () => {
       }),
     );
 
-    expect(claimed.request.outputData).toEqual(executing.outputData!);
+    expect(claimed.operation.outputData).toEqual(executing.outputData!);
     expect(result.operation.state).toBe('pending');
     expect(result.savedProofs).toEqual([send]);
     expect(await repositories.proofRepository.getProofBySecret(mintUrl, keep.secret)).toEqual(
@@ -729,11 +730,13 @@ describe('Send transitions swap execution', () => {
     queried.outputData!.send[0]!.secret = 'changed';
     const replay = await transactionRunner.run((tx) =>
       tx.perform(claimSendRecovery, {
+        action: 'replay',
         operationId: prepared.operation.id,
         expectedRevision: queried.revision!,
         updatedAt: 400,
       }),
     );
+    if (replay.action !== 'replay') throw new Error('Expected replay request');
     expect(JSON.stringify(replay.request.outputData)).toBe(expected);
     expect(replay.request.inputProofs.map((proof) => proof.secret)).toEqual(['request-input']);
   });
@@ -806,6 +809,7 @@ describe('Send transitions swap execution', () => {
     const claim = () =>
       transactionRunner.run((tx) =>
         tx.perform(claimSendRecovery, {
+          action: 'replay',
           operationId: begun.operation.id,
           expectedRevision: begun.operation.revision ?? 0,
           updatedAt: 400,
@@ -974,6 +978,7 @@ describe('Send transitions swap execution', () => {
     );
     await transactionRunner.run((tx) =>
       tx.perform(claimSendRecovery, {
+        action: 'replay',
         operationId: prepared.id,
         expectedRevision: begun.operation.revision!,
         updatedAt: 400,

@@ -289,6 +289,7 @@ describe('CoreTransaction with SQLite', () => {
           );
           await transactionRunner.run((tx) =>
             tx.perform(claimSendRecovery, {
+              action: 'restore',
               operationId: operation.id,
               expectedRevision: 0,
               updatedAt: 2000,
