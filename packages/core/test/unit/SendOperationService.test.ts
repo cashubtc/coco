@@ -731,13 +731,14 @@ describe('SendOperationService', () => {
     });
   });
 
-  it('preserves empty pending default-token reclaim through its transaction runner', async () => {
+  it('completes an empty legacy reclaim in one transaction without a Swap', async () => {
     const pendingOp = pendingSend('send-op-legacy-reclaim', [makeProof('proof-1', 100)]);
     await sendOpRepo.create(pendingOp);
 
     await service.rollback(pendingOp.id, 'Reclaimed by user');
 
-    expect(repositories.transactionCount).toBe(2);
+    expect(repositories.transactionCount).toBe(1);
+    expect(remote.reclaim).not.toHaveBeenCalled();
     const stored = await sendOpRepo.getById(pendingOp.id);
     expect(stored?.state).toBe('rolled_back');
     expect(stored?.revision).toBe(3);

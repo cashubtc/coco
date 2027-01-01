@@ -18,8 +18,8 @@
  * An interrupted reclaim stays rolling_back until it is settled from mint evidence. Besides
  * rolled_back, settlement has one more edge, rolling_back ──► pending, which is never committed
  * on its own: the same transaction either finalizes the Send because the recipient claimed the
- * token (rolling_back ──► pending ──► finalized) or begins a new reclaim for a Send that had
- * no stored request (rolling_back ──► pending ──► rolling_back).
+ * token (rolling_back ──► pending ──► finalized) or begins a new reclaim for a missing request
+ * or a retired, explicitly unsigned allocation (rolling_back ──► pending ──► rolling_back).
  */
 export type SendOperationState =
   | 'init'

@@ -52,6 +52,7 @@ import type {
   RecoverLegacyExactSendInput,
   RecoverLegacyExactSendResult,
 } from './SendTransitionTypes.ts';
+import { sendReplayInputs } from './SendReplay.ts';
 import {
   assertSameSendRequest,
   assertSendOutputs,
@@ -813,6 +814,7 @@ export const claimSendReclaim = defineTransition(
       throw new SendOperationConflictError(current.id);
     let outputData = plan.outputData;
     if (authorization) {
+      await tx.mintMetadata.assertTrusted(current.mintUrl);
       const inactive = await tx.mintMetadata.findInactiveKeysets(
         current.mintUrl,
         current.unit,
@@ -826,7 +828,9 @@ export const claimSendReclaim = defineTransition(
     } else {
       assertSameSendRequest(current, expected);
     }
-    const inputProofs = sendSwapInputs(outputData, owned);
+    const inputProofs = authorization
+      ? sendSwapInputs(outputData, owned)
+      : sendReplayInputs(outputData, owned);
     const revision = current.revision ?? 0;
     const operation: RollingBackSendOperation = {
       ...current,
@@ -1018,8 +1022,9 @@ export const claimSendRecovery = defineTransition<ClaimSendRecoveryInput, ClaimS
       secrets: current.inputProofSecrets,
       state: ['ready', 'spent'],
     });
-    const claimed: ExecutingSendOperation = {
+    const claimed = {
       ...current,
+      outputData: current.outputData,
       revision: input.expectedRevision + 1,
       updatedAt: input.updatedAt,
     };
@@ -1035,13 +1040,16 @@ export const claimSendRecovery = defineTransition<ClaimSendRecoveryInput, ClaimS
         'Send recovery lost an executing-state or revision conflict',
       );
     }
+    // SPENT inputs need the output allocation for Restore, never a new spending authorization.
+    if (input.action === 'restore') return { action: 'restore', operation: claimed };
     return {
+      action: 'replay',
       operation: claimed,
       request: {
         mintUrl: claimed.mintUrl,
         unit: claimed.unit,
         amount: claimed.amount,
-        inputProofs: sendSwapInputs(current.outputData, inputProofs),
+        inputProofs: sendReplayInputs(current.outputData, inputProofs),
         outputData: current.outputData,
       },
     };
