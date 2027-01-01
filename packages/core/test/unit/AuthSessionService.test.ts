@@ -1,20 +1,22 @@
 import { Amount } from '@cashu/cashu-ts';
 import type { CoreEvents } from '@core/events';
 import { EventBus } from '@core/events';
-import { MemoryAuthSessionRepository } from '@core/repositories';
+import { MemoryRepositories, type AuthSessionRepository } from '@core/repositories';
 import { AuthSessionService } from '@core/services';
+import { RepositoryCoreTransactionRunner } from '@core/transactions/CoreTransaction';
 import { beforeEach, describe, expect, it } from 'bun:test';
 
 describe('AuthSessionService', () => {
   const mintUrl = 'https://mint.test';
-  let repo: MemoryAuthSessionRepository;
+  let repo: AuthSessionRepository;
   let bus: EventBus<CoreEvents>;
   let service: AuthSessionService;
 
   beforeEach(() => {
-    repo = new MemoryAuthSessionRepository();
+    const repositories = new MemoryRepositories();
+    repo = repositories.authSessionRepository;
     bus = new EventBus<CoreEvents>();
-    service = new AuthSessionService(repo, bus);
+    service = new AuthSessionService(repo, new RepositoryCoreTransactionRunner(repositories), bus);
   });
 
   it('saves and retrieves a valid session', async () => {

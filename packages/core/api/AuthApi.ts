@@ -27,6 +27,7 @@ export class AuthApi {
     return this.authService.login(mintUrl, tokens);
   }
 
+  /** Reconnect a stored session, including any unused blind auth tokens. */
   async restore(mintUrl: string): Promise<boolean> {
     return this.authService.restore(mintUrl);
   }
@@ -43,6 +44,10 @@ export class AuthApi {
     return this.authService.hasSession(mintUrl);
   }
 
+  /**
+   * Each getBlindAuthToken call consumes one BAT before returning it. For v3, supply the
+   * relative path with its query and the exact serialized body. Obtain a fresh BAT on retry.
+   */
   getAuthProvider(mintUrl: string): AuthProvider | undefined {
     return this.authService.getAuthProvider(mintUrl);
   }

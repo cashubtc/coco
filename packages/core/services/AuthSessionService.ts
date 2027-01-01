@@ -1,21 +1,19 @@
-import type { Proof } from '@cashu/cashu-ts';
+import type { Proof, TokenResponse } from '@cashu/cashu-ts';
 import type { CoreEvents, EventBus } from '@core/events';
 import type { Logger } from '@core/logging';
 import { AuthSessionError, AuthSessionExpiredError } from '@core/models';
 import type { AuthSessionRepository } from '@core/repositories';
+import type { CoreTransactionRunner } from '@core/transactions/CoreTransaction';
 import { normalizeMintUrl } from '@core/utils';
 import type { AuthSession } from '../models/AuthSession';
 
 export class AuthSessionService {
-  private readonly repo: AuthSessionRepository;
-  private readonly eventBus: EventBus<CoreEvents>;
-  private readonly logger?: Logger;
-
-  constructor(repo: AuthSessionRepository, eventBus: EventBus<CoreEvents>, logger?: Logger) {
-    this.repo = repo;
-    this.eventBus = eventBus;
-    this.logger = logger;
-  }
+  constructor(
+    private readonly repo: Pick<AuthSessionRepository, 'getSession'>,
+    private readonly transactions: CoreTransactionRunner,
+    private readonly eventBus: EventBus<CoreEvents>,
+    private readonly logger?: Logger,
+  ) {}
 
   /** Get a valid (non-expired) session; throws if missing or expired. */
   async getValidSession(mintUrl: string): Promise<AuthSession> {
@@ -48,26 +46,66 @@ export class AuthSessionService {
       scope: tokens.scope,
       batPool,
     };
-    await this.repo.saveSession(session);
+    await this.transactions.run((tx) => tx.authSessions.saveSession(session));
     this.eventBus.emit('auth-session:updated', { mintUrl });
     this.logger?.info('Auth session saved', { mintUrl, expiresAt: session.expiresAt });
     return session;
   }
 
-  /** Update only the BAT pool of an existing session (no expiry recalculation, no event). */
-  async updateBatPool(mintUrl: string, batPool?: Proof[]): Promise<void> {
+  /** Refresh credentials without restoring a pool snapshot captured before a BAT was spent. */
+  async refreshSession(
+    mintUrl: string,
+    previousToken: string,
+    tokens: TokenResponse,
+  ): Promise<AuthSession> {
     mintUrl = normalizeMintUrl(mintUrl);
-    const session = await this.repo.getSession(mintUrl);
-    if (!session) return;
-    session.batPool = batPool;
-    await this.repo.saveSession(session);
-    this.logger?.debug('BAT pool updated', { mintUrl, poolSize: batPool?.length ?? 0 });
+    const accessToken = tokens.access_token;
+    if (!accessToken) throw new AuthSessionError(mintUrl, 'Missing refreshed access token');
+    const expiresAt = Math.floor(Date.now() / 1000) + (tokens.expires_in ?? 3600);
+    return this.transactions.run(async (tx) => {
+      const session = await tx.authSessions.getSession(mintUrl);
+      if (session?.accessToken !== previousToken)
+        throw new AuthSessionError(mintUrl, 'Auth session changed during refresh');
+      const refreshed = {
+        ...session,
+        accessToken,
+        refreshToken: tokens.refresh_token || session.refreshToken,
+        expiresAt,
+      };
+      await tx.authSessions.saveSession(refreshed);
+      return refreshed;
+    });
+  }
+
+  /** Only the first consumer of an ordered pool snapshot may release its BAT to the caller. */
+  async updateBatPool(previous: AuthSession, batPool: Proof[]): Promise<void> {
+    const mintUrl = normalizeMintUrl(previous.mintUrl);
+    const before = previous.batPool ?? [];
+    await this.transactions.run(async (tx) => {
+      const current = await tx.authSessions.getSession(mintUrl);
+      if (
+        !current ||
+        current.accessToken !== previous.accessToken ||
+        (current.batPool?.length ?? 0) !== before.length ||
+        before.some((proof, i) => proof.secret !== current.batPool?.[i]?.secret)
+      ) {
+        throw new AuthSessionError(
+          mintUrl,
+          'Auth session or blind auth pool changed, retry the request',
+        );
+      }
+      await tx.authSessions.saveSession({
+        ...current,
+        batPool: batPool.length ? batPool : undefined,
+      });
+    });
+    this.logger?.debug('BAT pool updated', { mintUrl, poolSize: batPool.length });
   }
 
   /** Delete (logout) a session. */
   async deleteSession(mintUrl: string): Promise<void> {
     mintUrl = normalizeMintUrl(mintUrl);
-    await this.repo.deleteSession(mintUrl);
+    await this.transactions.run((tx) => tx.authSessions.deleteSession(mintUrl));
     this.eventBus.emit('auth-session:deleted', { mintUrl });
     this.logger?.info('Auth session deleted', { mintUrl });
   }

@@ -1,158 +1,239 @@
-import { Amount } from '@cashu/cashu-ts';
-/**
- * Auth BAT integration test — automated via Keycloak password grant.
- *
- * Tests CAT/BAT operations against a live auth-enabled mint.
- *
- * Required env vars:
- *   MINT_URL                    — auth-enabled Nutshell mint
- *   AUTH_TEST_KEYCLOAK_URL      — Keycloak base URL
- *   AUTH_TEST_CLIENT_ID         — OIDC client ID
- *   AUTH_TEST_USERNAME           — test user
- *   AUTH_TEST_PASSWORD           — test user password
- *
- * Run:
- *   ./scripts/auth_mint/test-auth-integration.sh
- */
-import { describe, it, expect, beforeAll } from 'bun:test';
-import type { AuthProvider } from '@cashu/cashu-ts';
-// poolSize is verified via mgr.auth.getPoolSize() — not via AuthManager cast
-import { initializeCoco, type Manager } from '../../Manager';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { JSONInt, Mint, OutputData, Wallet } from '@cashu/cashu-ts';
+import { expect, it } from 'bun:test';
+import { SqlStorageRepositories } from '../../../sql-storage/src/repositories.ts';
+import { SqliteDb } from '../../../sqlite-bun/src/db.ts';
+import type { Manager } from '../../Manager.ts';
+import { MintRequestProvider } from '../../infra/MintRequestProvider.ts';
 import { MemoryRepositories } from '../../repositories/memory';
+import { acquireTokens, authMintUrl, openAuthWallet } from '../fixtures/AuthMint.ts';
 
-const mintUrl = process.env.MINT_URL;
-const keycloakUrl = process.env.AUTH_TEST_KEYCLOAK_URL;
-const clientId = process.env.AUTH_TEST_CLIENT_ID;
-const username = process.env.AUTH_TEST_USERNAME;
-const password = process.env.AUTH_TEST_PASSWORD;
+const mintUrl = authMintUrl();
 
-if (!mintUrl) throw new Error('MINT_URL is not set');
-if (!keycloakUrl) throw new Error('AUTH_TEST_KEYCLOAK_URL is not set');
-if (!clientId) throw new Error('AUTH_TEST_CLIENT_ID is not set');
-if (!username) throw new Error('AUTH_TEST_USERNAME is not set');
-if (!password) throw new Error('AUTH_TEST_PASSWORD is not set');
+const profile = process.env.MINT_PROFILE ?? 'legacy';
+const v3 = profile !== 'legacy';
 
-async function acquireTokens(): Promise<{
-  access_token: string;
-  refresh_token?: string;
-  expires_in?: number;
-}> {
-  const tokenUrl = `${keycloakUrl}/realms/cashu/protocol/openid-connect/token`;
-  const res = await fetch(tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'password',
-      client_id: clientId!,
-      username: username!,
-      password: password!,
-      scope: 'openid offline_access',
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Keycloak token request failed (${res.status}): ${body}`);
+const quoteTest =
+  profile === 'v3'
+    ? 'Auth BAT checks an imported quote while v3 monetary creation stays gated'
+    : 'Auth BAT separates CAT quote creation, single-quote GET and protected issuance';
+it(quoteTest, async () => {
+  const repo = new MemoryRepositories();
+  const manager = await openAuthWallet(repo, crypto.getRandomValues(new Uint8Array(64)));
+  try {
+    const { keysets } = await manager.mint.addMint(mintUrl, { trusted: true });
+    expect(keysets.some((keyset) => keyset.id.startsWith('02'))).toBe(false);
+    await manager.auth.login(mintUrl, await acquireTokens());
+    const provider = manager.auth.getAuthProvider(mintUrl)!;
+    const create = () => manager.quotes.mint.create({ mintUrl, method: 'bolt11', amount: 8 });
+
+    // A v3-only mint has no admitted monetary outputs. Supply a fixture quote to the public
+    // import API so the check still goes through Coco's MintAdapter and request provider.
+    async function fixtureQuote() {
+      await expect(create()).rejects.toThrow('No valid keysets');
+      expect((await manager.quotes.mint.listPending()).length).toBe(0);
+      expect((await repo.mintOperationRepository.getByMintUrl(mintUrl)).length).toBe(0);
+      const wallet = new Wallet(mintUrl, { authProvider: provider });
+      await wallet.loadMint();
+      const { pubkey } = await wallet.createQuoteLockKey({ random: true });
+      const quote = await wallet.createMintQuoteBolt11(8, pubkey);
+      return manager.quotes.mint.import({ mintUrl, method: 'bolt11', quote });
+    }
+    const quote = profile === 'v3' ? await fixtureQuote() : await create();
+    expect(manager.auth.getPoolSize(mintUrl)).toBe(0);
+
+    const info = await new Mint(mintUrl).fetchMintInfo();
+    const base = '/v1/mint/quote/bolt11';
+    expect(info.requiresBlindAuthToken('GET', base)).toBe(true);
+    expect(info.requiresBlindAuthToken('GET', `${base}/${quote.quoteId}`)).toBe(false);
+    await provider.ensure!(3);
+    const pool = (await manager.auth.getSession(mintUrl)).batPool!;
+    expect(pool.length).toBeGreaterThanOrEqual(3);
+    expect(pool.every((proof) => proof.id.startsWith('02') === v3)).toBe(true);
+    let funded = await manager.quotes.mint.refresh(quote);
+    expect(manager.auth.getPoolSize(mintUrl)).toBe(pool.length - 1);
+    if (profile === 'v3') return;
+
+    for (let i = 0; i < 30 && funded.amountPaid.lessThan(8); i++) {
+      await Bun.sleep(200);
+      funded = await manager.quotes.mint.refresh(quote);
+    }
+    expect(funded.amountPaid.toNumber()).toBe(8);
+    const pending = await manager.ops.mint.prepare({ quote, amount: 8 });
+    await provider.ensure!(2);
+    const before = manager.auth.getPoolSize(mintUrl);
+    const result = await manager.ops.mint.execute(pending);
+    expect(result.state).toBe('finalized');
+    // The legacy image rejects the amended NUT-20 signature. rc.15 resubmits with its
+    // legacy signature, so both POST attempts must consume separate BATs.
+    expect(manager.auth.getPoolSize(mintUrl)).toBe(before - (v3 ? 1 : 2));
+    expect((await repo.proofRepository.getAvailableProofs(mintUrl)).length).toBeGreaterThan(0);
+  } finally {
+    await manager.dispose();
   }
-  return res.json() as Promise<{
-    access_token: string;
-    refresh_token?: string;
-    expires_in?: number;
-  }>;
+});
+
+// Provider interoperability only. rc.15 Mint.restore bypasses the SDK's auth path.
+async function lookupBody() {
+  const wallet = new Wallet(mintUrl);
+  await wallet.loadMint();
+  const outputs = OutputData.createRandomData(1, wallet.getKeyset()).map((o) => o.blindedMessage);
+  return JSONInt.stringify({ outputs })! + '\n';
 }
 
-/**
- * Mint endpoint auth configuration assumed by this suite:
- *
- *   get_mint_quote:    Clear  (CAT)
- *   mint:              Blind  (BAT)
- *   check_mint_quote:  Blind  (BAT)
- *   restore:           Blind  (BAT)
- *   melt / swap / …:   None   (open)
- */
-describe('Auth BAT (automated — password grant)', () => {
-  let mgr: Manager;
-  let repositories: MemoryRepositories;
+it('Auth BAT provider authenticates a manual POST and retries with a fresh proof after SQLite reopen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-bat-'));
+  const seed = crypto.getRandomValues(new Uint8Array(64));
+  let db: Database | undefined;
+  let manager: Manager | undefined;
+  const open = async () => {
+    db = new Database(join(dir, 'wallet.sqlite'));
+    const repo = new SqlStorageRepositories({ database: new SqliteDb({ database: db }) });
+    return openAuthWallet(repo, seed);
+  };
 
-  async function prepareMintOperation(manager: Manager) {
-    const quote = await manager.quotes.mint.create({
-      mintUrl: mintUrl!,
-      amount: Amount.from(1),
-      method: 'bolt11',
-    });
-
-    return manager.ops.mint.prepare({
-      quote: { mintUrl: quote.mintUrl, method: 'bolt11', quoteId: quote.quoteId },
-      amount: Amount.from(1),
-    });
-  }
-
-  beforeAll(async () => {
-    const tokens = await acquireTokens();
-
-    repositories = new MemoryRepositories();
-    await repositories.init();
-
-    mgr = await initializeCoco({
-      repo: repositories,
-      seedGetter: async () => new Uint8Array(64),
-      watchers: {
-        mintOperationWatcher: { disabled: true },
-        proofStateWatcher: { disabled: true },
-      },
-      processors: {
-        mintOperationProcessor: { disabled: true },
-      },
-    });
-
-    await mgr.mint.addMint(mintUrl, { trusted: true });
-    await mgr.auth.login(mintUrl!, tokens);
+  // Mount CDK below a path prefix. Lose one successful response after the mint used the BAT.
+  let accepted = 0;
+  let remainingAtFetch = -1;
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const target = url.pathname.slice('/cashu'.length) + url.search;
+      const lookup = url.pathname === '/cashu/v1/restore';
+      if (lookup) remainingAtFetch = (await manager!.auth.getSession(mounted)).batPool?.length ?? 0;
+      const response = await fetch(mintUrl + target, {
+        method: request.method,
+        headers: request.headers,
+        body: request.method === 'POST' ? await request.arrayBuffer() : undefined,
+        redirect: 'error',
+      });
+      if (lookup && response.ok && ++accepted === 1) {
+        await response.arrayBuffer();
+        return new Response(null, { status: 503 });
+      }
+      return new Response(await response.arrayBuffer(), {
+        status: response.status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
   });
-
-  it('T1: CAT-protected endpoint succeeds without consuming BATs', async () => {
-    const provider = mgr.auth.getAuthProvider(mintUrl) as AuthProvider;
-    expect(provider).toBeDefined();
-    expect(mgr.auth.getPoolSize(mintUrl)).toBe(0);
-
-    const pendingMint = await prepareMintOperation(mgr);
-    expect(pendingMint).toBeDefined();
-    expect(pendingMint.quoteId).toBeDefined();
-
-    expect(mgr.auth.getPoolSize(mintUrl)).toBe(0);
-  });
-
-  it('T2: ensure() mints BATs via CAT and populates pool', async () => {
-    const provider = mgr.auth.getAuthProvider(mintUrl) as AuthProvider;
-    expect(provider).toBeDefined();
-    expect(mgr.auth.getPoolSize(mintUrl)).toBe(0);
-
+  const mounted = `${server.url.origin}/cashu`;
+  const request = new MintRequestProvider().getRequestFn(mounted);
+  const path = '/v1/restore?item=a%2Fb&item=a+b';
+  const method = 'POST';
+  try {
+    const body = await lookupBody();
+    manager = await open();
+    await manager.auth.login(mounted, await acquireTokens());
+    const provider = manager.auth.getAuthProvider(mounted)!;
     await provider.ensure!(3);
-    expect(mgr.auth.getPoolSize(mintUrl)).toBeGreaterThanOrEqual(3);
-  });
+    const pool = (await manager.auth.getSession(mounted)).batPool!;
+    expect(pool.length).toBeGreaterThanOrEqual(v3 ? 6 : 3);
+    if (v3) expect(pool.every((proof) => !!proof.spend_info?.k)).toBe(true);
 
-  it('T3: session restore → CAT works, BAT re-mintable', async () => {
-    const mgr2 = await initializeCoco({
-      repo: repositories,
-      seedGetter: async () => new Uint8Array(64),
-      watchers: {
-        mintOperationWatcher: { disabled: true },
-        proofStateWatcher: { disabled: true },
-      },
-      processors: {
-        mintOperationProcessor: { disabled: true },
-      },
-    });
+    const submit = async (input: { method: 'GET' | 'POST'; path: string; body: string }) => {
+      const bat = await manager!.auth.getAuthProvider(mounted)!.getBlindAuthToken(input);
+      return request<{ outputs: unknown[] }>({
+        method,
+        endpoint: mounted + path,
+        headers: { 'Blind-auth': bat },
+        redirect: 'error',
+        requestBody: body,
+      });
+    };
+    // Fail an actual SQLite pool write before the next request can reach the proxy.
+    db!.exec(`CREATE TEMP TRIGGER fail_pool BEFORE UPDATE OF batPoolJson ON coco_cashu_auth_sessions
+      BEGIN SELECT RAISE(ABORT, 'pool write failed'); END`);
+    await expect(submit({ method, path, body })).rejects.toThrow('pool write failed');
+    db!.exec('DROP TRIGGER fail_pool');
+    expect(remainingAtFetch).toBe(-1);
+    expect(manager.auth.getPoolSize(mounted)).toBe(pool.length);
+    if (v3) {
+      // Only the signed input differs. Each negative control uses a fresh, unspent proof.
+      for (const input of [
+        { method: 'GET' as const, path, body },
+        { method, path: path.replace('restore', 'swap'), body },
+        { method, path: path.replace('a+b', 'a%20b'), body },
+        { method, path, body: body.trim() },
+      ] as const) {
+        await expect(submit(input)).rejects.toMatchObject({ code: 31002 });
+      }
+    }
+    const before = manager.auth.getPoolSize(mounted);
+    expect(before).toBe(pool.length - (v3 ? 4 : 0));
+    await expect(submit({ method, path, body })).rejects.toMatchObject({ status: 503 });
+    expect(accepted).toBe(1);
+    expect(remainingAtFetch).toBe(before - 1);
+    await manager.dispose();
+    db!.close();
+    manager = await open();
+    expect(await manager.auth.restore(mounted)).toBe(true);
+    expect(manager.auth.getPoolSize(mounted)).toBe(before - 1);
+    const restored = (await manager.auth.getSession(mounted)).batPool!;
+    expect(restored.every((proof, index) => proof.secret === pool[index]?.secret)).toBe(true);
+    const result = await submit({ method, path, body });
+    expect(result.outputs.length).toBe(0);
+    expect(accepted).toBe(2);
+    expect(remainingAtFetch).toBe(before - 2);
 
-    const restored = await mgr2.auth.restore(mintUrl);
-    expect(restored).toBe(true);
-
-    const provider2 = mgr2.auth.getAuthProvider(mintUrl) as AuthProvider;
-    expect(provider2).toBeDefined();
-
-    const pendingMint = await prepareMintOperation(mgr2);
-    expect(pendingMint).toBeDefined();
-    expect(pendingMint.quoteId).toBeDefined();
-
-    await provider2.ensure!(2);
-    expect(mgr2.auth.getPoolSize(mintUrl)).toBeGreaterThanOrEqual(2);
-  });
+    await Promise.all(Array.from({ length: before - 2 }, () => submit({ method, path, body })));
+    expect((await manager.auth.getSession(mounted)).batPool === undefined).toBe(true);
+    await submit({ method, path, body });
+    expect(remainingAtFetch).toBe(pool.length - 1);
+  } finally {
+    await server.stop(true);
+    await manager?.dispose();
+    db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
+
+if (profile === 'mixed') {
+  it('Auth BAT refills from a rotated auth keyset without replacing unused proofs', async () => {
+    const manager = await openAuthWallet(
+      new MemoryRepositories(),
+      crypto.getRandomValues(new Uint8Array(64)),
+    );
+    const rotateAuth = (version: 'v2' | 'v3') =>
+      execFileSync(process.env.MINT_ROTATE_CMD!, [version], {
+        env: { ...process.env, CUSTOM_UNIT: 'auth' },
+      });
+    try {
+      rotateAuth('v2');
+      await manager.auth.login(mintUrl, await acquireTokens());
+      const provider = manager.auth.getAuthProvider(mintUrl)!;
+      await provider.ensure!(1);
+      const before = (await manager.auth.getSession(mintUrl)).batPool!;
+      expect(before.every((proof) => proof.id.startsWith('01'))).toBe(true);
+      rotateAuth('v3');
+      const path = '/v1/restore';
+      const body = await lookupBody();
+      const request = new MintRequestProvider().getRequestFn(mintUrl);
+      const lookup = async () => {
+        const bat = await provider.getBlindAuthToken({ method: 'POST', path, body });
+        await request({
+          endpoint: mintUrl + path,
+          method: 'POST',
+          requestBody: body,
+          headers: { 'Blind-auth': bat },
+        });
+      };
+      await lookup();
+      await provider.ensure!(before.length);
+      const after = (await manager.auth.getSession(mintUrl)).batPool!;
+      expect(after[0]!.id === before[0]!.id).toBe(true);
+      expect(after.at(-1)!.id.startsWith('02')).toBe(true);
+      expect(after.at(-1)!.id !== before[0]!.id).toBe(true);
+      await lookup();
+      expect(manager.auth.getPoolSize(mintUrl)).toBe(after.length - 1);
+    } finally {
+      await manager.dispose();
+    }
+  });
+}
