@@ -33,6 +33,7 @@ interface BatchMintMemberRow {
   ordinal: number;
   quoteId: string;
   amount: string;
+  startingAmountIssued: string | null;
   request: string;
   pubkey: string | null;
 }
@@ -72,14 +73,18 @@ export class SqliteBatchMintOperationRepository implements BatchMintOperationRep
       );
       for (const member of operation.members) {
         await tx.run(
-          `INSERT INTO ${MEMBERS} (operationId, ordinal, mintUrl, quoteId, amount, request, pubkey)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO ${MEMBERS}
+           (operationId, ordinal, mintUrl, quoteId, amount, startingAmountIssued, request, pubkey)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             operation.id,
             member.ordinal,
             mintUrl,
             member.quoteId,
             serializeAmount(member.amount),
+            member.startingAmountIssued === undefined
+              ? null
+              : serializeAmount(member.startingAmountIssued),
             member.request,
             member.pubkey,
           ],
@@ -137,7 +142,7 @@ export class SqliteBatchMintOperationRepository implements BatchMintOperationRep
       );
       if (rows.length === 0) return [];
       const members = await tx.all<BatchMintMemberRow>(
-        `SELECT operationId, ordinal, quoteId, amount, request, pubkey FROM ${MEMBERS}
+        `SELECT operationId, ordinal, quoteId, amount, startingAmountIssued, request, pubkey FROM ${MEMBERS}
          WHERE operationId IN (SELECT id FROM ${OPERATIONS} WHERE ${where})
          ORDER BY operationId, ordinal ASC`,
         params,
@@ -149,6 +154,9 @@ export class SqliteBatchMintOperationRepository implements BatchMintOperationRep
           ordinal: row.ordinal,
           quoteId: row.quoteId,
           amount: deserializeAmount(row.amount),
+          ...(row.startingAmountIssued != null
+            ? { startingAmountIssued: deserializeAmount(row.startingAmountIssued) }
+            : {}),
           request: row.request,
           pubkey: row.pubkey,
         });

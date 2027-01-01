@@ -14,7 +14,7 @@ import { bytesToHex } from '@noble/curves/utils.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { computeYHexForProofs, type ProofStateInput } from '../../utils.ts';
-import { v3MintTranscript } from './V3MintTranscript.ts';
+import { v3BatchMintTranscript } from './V3MintTranscript.ts';
 
 type Method = 'bolt11' | 'bolt12' | 'onchain';
 type WireOutput = { id: string; amount: number; B_: string };
@@ -404,23 +404,33 @@ export class FakeBatchMint {
         detail: string;
       } {
     const amounts = body.quote_amounts.map(Number);
+    const v3 = body.outputs.some((o) => isBlsKeyset(o.id));
+    if (v3) {
+      const members = [];
+      for (const [index, quoteId] of body.quotes.entries()) {
+        const quote = this.quotes.get(quoteId);
+        if (!quote || quote.method !== method) return { code: 20000, detail: 'unknown quote' };
+        if (!quote.pubkey) return { code: 20009, detail: 'quote lock required' };
+        members.push({
+          quoteId,
+          lockKey: quote.pubkey,
+          draw: amounts[index]!,
+          issued: quote.amountIssued,
+        });
+      }
+      const { inputs } = v3BatchMintTranscript(members, body.outputs);
+      for (const [index, { inputDigest }] of inputs.entries()) {
+        const signature = body.signatures?.[index];
+        if (!signature) return { code: 20009, detail: 'quote lock required' };
+        if (!schnorrVerifyDigest(signature, inputDigest, members[index]!.lockKey))
+          return { code: 20008, detail: 'invalid signature' };
+      }
+    }
     for (const [index, quoteId] of body.quotes.entries()) {
       const quote = this.quotes.get(quoteId);
       if (!quote || quote.method !== method) return { code: 20000, detail: 'unknown quote' };
       const amount = amounts[index]!;
-      if (body.quotes.length === 1 && body.outputs.some((o) => isBlsKeyset(o.id))) {
-        const signature = body.signatures?.[index];
-        if (!quote.pubkey || !signature) return { code: 20009, detail: 'quote lock required' };
-        const { inputDigest } = v3MintTranscript(
-          quoteId,
-          quote.pubkey,
-          amount,
-          quote.amountIssued,
-          body.outputs,
-        );
-        if (!schnorrVerifyDigest(signature, inputDigest, quote.pubkey))
-          return { code: 20008, detail: 'invalid signature' };
-      } else if (quote.pubkey) {
+      if (!v3 && quote.pubkey) {
         const signature = body.signatures?.[index];
         const outputs = body.outputs.map((output) => ({
           ...output,

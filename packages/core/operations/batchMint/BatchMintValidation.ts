@@ -63,6 +63,7 @@ function requestKey(operation: BatchMintOperation): string {
         member.ordinal,
         member.quoteId,
         member.amount.toString(),
+        member.startingAmountIssued?.toString(),
         member.request,
         member.pubkey,
       ]),

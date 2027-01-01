@@ -26,6 +26,8 @@ export interface BatchMintMember {
   quoteId: string;
   /** Claimed amount, sent as this member's `quote_amounts` entry. */
   amount: Amount;
+  /** Verified amount_issued at v3 admission, including zero. Absent on legacy batches. */
+  startingAmountIssued?: Amount;
   /** Payment request snapshot of the quote, kept for per-member history. */
   request: string;
   /**

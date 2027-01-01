@@ -424,6 +424,8 @@ export function overlappingMintRequests() {
     expect((await repo.mintOperationRepository.getById('lone'))?.state).toEqual('executing');
     const active = await repo.batchMint.operationRepository.listInFlight();
     expect(active.map((op) => op.id).sort()).toEqual(['alone', 'missing']);
+    for (const batch of active)
+      for (const member of batch.members) expect('startingAmountIssued' in member).toEqual(false);
     for (const [id, quoteIds] of groups) {
       const batch = active.find((op) => op.id === id);
       if (batch) expect(batch.members.map((member) => member.quoteId)).toEqual(quoteIds);

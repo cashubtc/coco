@@ -18,8 +18,9 @@ export interface BatchMintPersistence {
 
 /**
  * Persistence contract for Batch Mint Operations. Members are stored as separately indexed records
- * (operation, ordinal, Quote Identity, amount) and returned hydrated in ordinal order. Every read
- * returns an independent snapshot. Lists order by createdAt, then ID.
+ * and returned hydrated in ordinal order. Preserve each member's optional startingAmountIssued
+ * exactly, distinguishing zero from an absent legacy value. Every read returns an independent
+ * snapshot. Lists order by createdAt, then ID.
  *
  * @remarks
  * Unstable repository contract starting with v3: minor or major releases may introduce
