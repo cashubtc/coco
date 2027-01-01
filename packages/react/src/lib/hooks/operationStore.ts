@@ -29,6 +29,15 @@ interface Entry<T> {
 
 class MissingOperationError extends Error {}
 
+export function normalizeOperationError(reason: unknown): Error {
+  try {
+    return reason instanceof Error ? reason : new Error(String(reason));
+  } catch {
+    // A rejection can lack a usable toString(). Formatting it must never throw.
+    return new Error('Operation failed', { cause: reason });
+  }
+}
+
 const empty = { operation: null, isLoading: false, readError: null };
 
 function publish<T>(entry: Entry<T>, snapshot: Snapshot<T>) {
@@ -103,7 +112,7 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         apply(entry, sameRevision ? current : operation, true);
       } catch (error) {
         if (entry.read !== request || before !== entry.snapshot) return;
-        const readError = error instanceof Error ? error : new Error(String(error));
+        const readError = normalizeOperationError(error);
         publish(entry, { ...empty, operation: before.operation, readError });
       } finally {
         if (entry.read === request) entry.read = undefined;

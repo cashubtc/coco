@@ -7,7 +7,11 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { OperationBinding } from './operation-types';
-import type { OperationRecord, OperationStore } from './operationStore';
+import {
+  normalizeOperationError,
+  type OperationRecord,
+  type OperationStore,
+} from './operationStore';
 
 export type BindAction<T, Name extends string> = <Args extends unknown[], Result>(
   name: Name,
@@ -93,7 +97,7 @@ export function useOperation<
         return await action(running);
       } catch (error) {
         if (active.current?.getSelection() === running) {
-          actionError = error instanceof Error ? error : new Error(String(error));
+          actionError = normalizeOperationError(error);
         }
         throw error;
       } finally {

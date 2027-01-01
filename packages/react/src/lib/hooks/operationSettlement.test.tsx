@@ -97,6 +97,21 @@ it('keeps a command failure local and shares a separate follow-up read failure',
   expect(result.current.actionError).toBeNull();
 });
 
+it('preserves a repository rejection even when it cannot be converted to text', async () => {
+  const { manager, token, get, wrapper } = await receiveWallet();
+  const operation = await manager.ops.receive.prepare({ token });
+  const { result } = renderHook(() => useReceiveOperation(operation), { wrapper });
+  const reason = { toString: null };
+  get.mockRejectedValueOnce(reason).mockRejectedValueOnce(reason);
+
+  await act(async () => {
+    await expect(result.current.cancel()).rejects.toBe(reason);
+  });
+  await waitFor(() => expect(result.current.readError).toBeInstanceOf(Error));
+  expect(result.current.actionError).toBeInstanceOf(Error);
+  expect(result.current.operation).toBe(operation);
+});
+
 async function initReceive() {
   const original = await receiveWallet();
   const init: InitReceiveOperation = {
