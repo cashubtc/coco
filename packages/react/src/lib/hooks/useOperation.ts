@@ -155,8 +155,8 @@ export function useOperation<
     return bindActions(ops, bind);
   }, [bindActions, ops, run]);
 
-  const { subscribe, getSnapshot } = selection.observer;
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const { subscribe, getSnapshot, getServerSnapshot } = selection.observer;
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const { pending, actionError } = selection;
   return { ...snapshot, pending, actionError, prepare, reset, ...actions };
 }

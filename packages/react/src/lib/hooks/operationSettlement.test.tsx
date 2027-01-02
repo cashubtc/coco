@@ -208,11 +208,8 @@ it.each(['alone', 'with a fresh ID observer'])(
       const { operation, readError } = useReceiveOperation(init);
       return <output>{readError?.message ?? operation?.state ?? 'empty'}</output>;
     }
-    const page = (mode: 'visible' | 'hidden') => (
-      <Activity mode={mode}>
-        <Observer />
-      </Activity>
-    );
+    const observer = <Observer />;
+    const page = (mode: 'visible' | 'hidden') => <Activity mode={mode}>{observer}</Activity>;
     const view = render(page('visible'), { wrapper });
     expect(view.container.textContent).toBe('init');
     view.rerender(page('hidden'));

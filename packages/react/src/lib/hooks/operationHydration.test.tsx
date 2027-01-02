@@ -1,6 +1,6 @@
 import { MemoryRepositories } from '@cashu/coco-core';
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fundedWallet, saveMeltQuote, saveMintQuote } from '../../test/fundedWallet';
 import { interceptOperationReads } from '../../test/operationReads';
 import { createHookWrapper } from '../../test/testUtils';
@@ -57,6 +57,10 @@ async function setup<K extends Kind>(kind: K) {
   return { mount, stored, get, gate, wallet };
 }
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe.each(Object.keys(hooks) as Kind[])('%s hydration under root StrictMode', (kind: Kind) => {
   it('shares one deferred read and one snapshot across replays and observers', async () => {
     const { mount, gate, stored, get } = await setup(kind);
@@ -76,6 +80,11 @@ describe.each(Object.keys(hooks) as Kind[])('%s hydration under root StrictMode'
     expect(first.result.current.operation).toEqual(stored);
     expect(second.result.current.operation).toBe(first.result.current.operation);
     expect(first.result.current.isLoading).toBe(false);
+    expect(get).toHaveBeenCalledTimes(1);
+
+    // Mounting another observer onto an already-loaded live entry reuses its snapshot.
+    const late = mount();
+    expect(late.result.current.operation).toBe(first.result.current.operation);
     expect(get).toHaveBeenCalledTimes(1);
   });
 
@@ -162,6 +171,18 @@ it('shares a Receive event immediately and ignores the older hydration snapshot'
   expect(peer.result.current.operation).toBe(result.current.operation);
   expect(result.current.isLoading).toBe(false);
   expect(get).not.toHaveBeenCalled();
+  await act(async () => gate.release());
+  expect(result.current.operation?.state).toBe('rolled_back');
+});
+
+it('keeps a same-millisecond Melt event over a delayed hydration snapshot', async () => {
+  const { mount, gate, stored, wallet } = await setup('melt');
+  const { result } = mount();
+  await gate.started;
+  vi.spyOn(Date, 'now').mockReturnValue(stored.updatedAt);
+  await act(() => wallet.manager.ops.melt.cancel(stored.id));
+  expect(result.current.operation?.state).toBe('rolled_back');
+  expect(result.current.operation?.updatedAt).toBe(stored.updatedAt);
   await act(async () => gate.release());
   expect(result.current.operation?.state).toBe('rolled_back');
 });

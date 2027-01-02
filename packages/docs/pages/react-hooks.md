@@ -10,15 +10,15 @@ Pass an ID to load a persisted operation or an operation object to show a
 record immediately. Change the ID to switch operations in place. Omit the
 argument to start without a selection.
 
-| Field            | When to use it                                                                                                   |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `operation`      | Render the latest observed record. It is `null` until a record is available.                                     |
-| `isLoading`      | Show a spinner during the first read of a selected ID when there is no record yet.                               |
-| `readError`      | Report a failed read, including an initially missing ID. A successful read or selection change clears it.        |
-| `actionError`    | Show a command failure for this hook's current selection, even if `prepare()` failed before selecting a record.  |
-| `pending`        | Disable conflicting controls while this hook runs a command. Its value is the command name or `null`.            |
-| `prepare(input)` | Create and select a new operation. Your UI decides when to offer this, even if an operation is already selected. |
-| `reset()`        | Clear this hook's selection, errors and pending state. The persisted operation remains in the Wallet.            |
+| Field            | When to use it                                                                                                          |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `operation`      | Render the latest observed record. It is `null` until a record is available.                                            |
+| `isLoading`      | Show a spinner during the first read of a selected ID when there is no record yet.                                      |
+| `readError`      | Report a failed read, including an initially missing ID. A successful read, newer record or selection change clears it. |
+| `actionError`    | Show a command failure for this hook's current selection, even if `prepare()` failed before selecting a record.         |
+| `pending`        | Disable conflicting controls while this hook runs a command. Its value is the command name or `null`.                   |
+| `prepare(input)` | Create and select a new operation. Your UI decides when to offer this, even if an operation is already selected.        |
+| `reset()`        | Clear this hook's selection, errors and pending state. The persisted operation remains in the Wallet.                   |
 
 Follow-up commands use the selected ID automatically. While a command runs,
 a second call on the same hook and selection rejects without changing
@@ -74,9 +74,9 @@ The hooks apply lifecycle event records directly. Send and Receive compare
 and Melt accept records with an equal or later `updatedAt`, so a timestamp
 tie cannot establish which transition happened last.
 
-Core emits no event when Receive enters `executing` or Send enters
-`rolling_back`. Other observers may only see the change after the command
-settles. For example, a rejected Send reclaim can leave the Send in
+Core emits no event when Send, Receive or Melt enters `executing`, or when
+Send enters `rolling_back`. Other observers may only see the change after the
+command settles. For example, a rejected Send reclaim can leave the Send in
 `rolling_back`. Check the observed state before offering another action.
 
 ## useSendOperation

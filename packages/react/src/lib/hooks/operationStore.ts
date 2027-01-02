@@ -105,11 +105,13 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         }
         if (entry.read !== request) return;
         if (!operation) throw new MissingOperationError(`Operation ${id} not found`);
-        // Rechecking a Send or Receive at the same revision and timestamp
-        // keeps the current object. Mint and Melt apply ties in delivery order.
-        const sameRevision =
-          kind.order === 'revision' && current && compare(operation, current) === 0;
-        apply(entry, sameRevision ? current : operation, true);
+        // Keep the current object when Send/Receive ties on revision and timestamp,
+        // or when a concurrent update changed the snapshot during this read.
+        const keepCurrent =
+          current &&
+          compare(operation, current) === 0 &&
+          (kind.order === 'revision' || before !== entry.snapshot);
+        apply(entry, keepCurrent ? current : operation, true);
       } catch (error) {
         if (entry.read !== request || before !== entry.snapshot) return;
         const readError = normalizeOperationError(error);
@@ -122,8 +124,10 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
     function observer(id: string | null, initial: T | null) {
       // A detached observer retains its snapshot across StrictMode or Activity
       // reconnection. Only subscribers put entries into the shared map.
+      const initialSnapshot: Snapshot<T> =
+        id === null ? empty : { ...empty, operation: initial, isLoading: !initial };
       let local: Entry<T> = {
-        snapshot: { ...empty, operation: initial, isLoading: id !== null && !initial },
+        snapshot: initialSnapshot,
         listeners: new Set(),
       };
 
@@ -151,18 +155,22 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         const latest = getSnapshot();
         if (id === null || latest === empty) {
           local.snapshot = empty;
+          if (id !== null) notify();
           return () => {};
         }
         const shared = entries.get(id);
+        const needsRead =
+          !shared || !shared.snapshot.operation || shared.snapshot.readError !== null;
         const entry = shared ?? local;
         local = entry;
         entries.set(id, entry);
         unsubscribe ??= kind.listen(manager, observe);
         entry.listeners.add(notify);
         if (latest !== entry.snapshot) publish(entry, latest);
+        else notify();
         // Reconcile the gap before subscribing, including work prepared by this
         // hook and lifecycle changes while React had the observer hidden.
-        if ((!initial || !shared) && !entry.read?.subscribed) void read(entry, id);
+        if (needsRead && !entry.read?.subscribed) void read(entry, id);
 
         return () => {
           entry.listeners.delete(notify);
@@ -184,7 +192,13 @@ export function createOperationStore<T extends OperationRecord>(kind: OperationK
         if (id !== null && local.snapshot !== empty) void read(entries.get(id) ?? local, id);
       }
 
-      return { getSnapshot, subscribe, update, reread };
+      return {
+        getSnapshot,
+        getServerSnapshot: () => initialSnapshot,
+        subscribe,
+        update,
+        reread,
+      };
     }
 
     return { observer, observe };

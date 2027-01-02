@@ -452,3 +452,50 @@ it('isolates stores even when a custom context provider replaces its Manager in 
   await act(() => a.manager.ops.send.execute(a.prepared.id));
   expect(result.current.operation).toEqual(b.prepared);
 });
+
+it('reconciles when a hidden object observer reconnects onto a failed shared entry', async () => {
+  const { startSession, get, prepared, wrapper } = await wallet();
+  function Observer() {
+    const { operation, readError } = useSendOperation(prepared);
+    return <output>{readError?.message ?? operation?.state}</output>;
+  }
+  const observer = <Observer />;
+  const page = (mode: 'visible' | 'hidden') => <Activity mode={mode}>{observer}</Activity>;
+  const view = render(page('visible'), { wrapper });
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+  expect(view.container.textContent).toBe('prepared');
+
+  view.rerender(page('hidden'));
+  const writer = await startSession();
+  await writer.ops.send.execute(prepared.id);
+
+  const unavailable = new Error('Storage temporarily offline');
+  get.mockRejectedValueOnce(unavailable);
+  const peer = renderHook(() => useSendOperation(prepared.id), { wrapper });
+  await waitFor(() => expect(peer.result.current.readError).toBe(unavailable));
+
+  view.rerender(page('visible'));
+  await waitFor(() => expect(view.container.textContent).toBe('pending'));
+  expect(peer.result.current.operation?.state).toBe('pending');
+  expect(peer.result.current.readError).toBeNull();
+});
+
+it('syncs a non-rerendering hidden observer when a peer advances the shared entry', async () => {
+  const { manager, prepared, wrapper } = await wallet();
+  function Observer() {
+    const { operation } = useSendOperation(prepared);
+    return <output>{operation?.state}</output>;
+  }
+  const observer = <Observer />;
+  const page = (mode: 'visible' | 'hidden') => <Activity mode={mode}>{observer}</Activity>;
+  const view = render(page('visible'), { wrapper });
+  const peer = renderHook(() => useSendOperation(prepared), { wrapper });
+  expect(view.container.textContent).toBe('prepared');
+
+  view.rerender(page('hidden'));
+  await act(() => manager.ops.send.execute(prepared.id));
+  expect(peer.result.current.operation?.state).toBe('pending');
+
+  view.rerender(page('visible'));
+  expect(view.container.textContent).toBe('pending');
+});

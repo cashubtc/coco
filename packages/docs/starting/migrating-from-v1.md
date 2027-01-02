@@ -38,7 +38,8 @@ create history by itself; history starts when an operation exists.
 - Identify quotes by `{ mintUrl, quoteId }`, not by `quoteId` alone.
 - Replace removed quote waiters and old quote events with canonical quote events
   plus operation events.
-- Update React hook calls that used quote lookup helpers or import helpers.
+- Update React operation hooks to the shared contract (`operation`, `pending`,
+  `readError`, `actionError`) and move list/quote lookups to `manager.ops.*`.
 - If you use a custom repository implementation, implement the v2
   repository aggregate before opening existing wallet data with v2.
 - If your app needs v1-style manual settlement, disable the default melt watcher

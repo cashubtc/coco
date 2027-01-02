@@ -15,7 +15,8 @@ to a shared contract. Components observing the same operation on a Manager share
   command outcome and last record.
 - Use `useManager().ops` for list and quote queries. Derive query types from the Manager methods
   and command names from the hook's `pending` field. The query aliases and `OperationHookStatus`
-  are removed.
+  are removed, and `OperationHookResult` now takes `<Ops, Action>` instead of
+  `<TOperation, TExecuteResult>` (prefer hook-specific types such as `UseSendOperationResult`).
 - Change the argument's ID to follow another operation or call `prepare(input)` to select a
   new one. Changing selection or calling `reset()` leaves submitted work running.
 - Passing a different Manager to either provider remounts its children. Pass a persisted ID
