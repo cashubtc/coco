@@ -13,6 +13,7 @@ import {
   NetworkError,
   UnknownMintError,
 } from '../../models/Error.ts';
+import type { MintQuote } from '../../models/MintQuote.ts';
 import type { QuoteIdentity } from '../../models/QuoteIdentity.ts';
 import {
   assertUniformMintOutputKeysets,
@@ -34,9 +35,8 @@ import {
 } from '../../utils.ts';
 import { MintScopedLock, mintSettlementLockKey } from '../MintScopedLock.ts';
 import { OperationIdLock } from '../OperationIdLock.ts';
-import { checkMintQuoteForAdmission, type MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
+import type { MintQuoteCheck } from '../mint/MintQuoteAdmission.ts';
 import type { MintMethod } from '../mint/MintMethodHandler.ts';
-import { assertOrdinaryChildWork } from '../mintSwap/MintSwapTransitions.ts';
 import type { BatchMintOperation, ExecutingBatchMintOperation } from './BatchMintOperation.ts';
 import type { BatchMintOperationRepository } from './BatchMintOperationRepository.ts';
 import type { AdmitBatchMintResult } from './BatchMintTransitionTypes.ts';
@@ -46,6 +46,7 @@ import {
   authorizeBatchMintRecovery,
   deferBatchMintRecovery,
   failBatchMint,
+  requireBatchMintMember,
 } from './BatchMintTransitions.ts';
 
 const BUILT_IN_METHODS = new Set<MintMethod>(['bolt11', 'bolt12', 'onchain']);
@@ -96,7 +97,7 @@ export interface BatchMintOperationServiceDependencies {
   transactionRunner: CoreTransactionRunner;
   batchMintQueries: Pick<BatchMintOperationRepository, 'getById' | 'listByQuote' | 'listInFlight'>;
   proofQueries: Pick<ProofRepository, 'getProofsBySecrets'>;
-  quoteLifecycle: Pick<QuoteLifecycle, 'mintQuoteFreshness'>;
+  quoteLifecycle: Pick<QuoteLifecycle, 'mintQuoteFreshness' | 'refreshMintQuoteBatchForClaim'>;
   mintService: Pick<
     MintService,
     'isTrustedMint' | 'getNut29BatchMintLimit' | 'refreshAndCommitIfStale'
@@ -111,14 +112,11 @@ export interface BatchMintOperationServiceDependencies {
   operationIdLock?: OperationIdLock;
 }
 
-/** The processor can retry the other members separately, without retrying this failed poll. */
-export class DeferredMintQuoteClaim extends Error {
-  constructor(
-    readonly quoteId: string,
-    cause: unknown,
-  ) {
-    super(`Could not verify mint quote ${quoteId}`, { cause });
-  }
+/** No standalone fallback for a group whose required verification failed. */
+export class DeferredBatchMintClaim extends Error {}
+
+interface AutomaticBatchClaim {
+  beforePublish(quote: MintQuote): void;
 }
 
 /**
@@ -144,7 +142,7 @@ export class BatchMintOperationService {
    */
   async execute(
     input: ExecuteBatchMintInput,
-    automaticChecks?: ReadonlyMap<string, MintQuoteCheck>,
+    automatic?: AutomaticBatchClaim,
   ): Promise<BatchMintOperation> {
     const mintUrl = normalizeMintUrl(input.mintUrl);
     const { method, members } = input;
@@ -180,7 +178,7 @@ export class BatchMintOperationService {
     const operationId = generateSubId();
     const releaseOperation = await this.operationIdLock.acquire(operationId);
     try {
-      const admitted = await this.admit(operationId, mintUrl, input, automaticChecks);
+      const admitted = await this.admit(operationId, mintUrl, input, automatic);
       // Listeners can start another claim as soon as they see this admission.
       if (admitted.counter) this.dependencies.eventBus.emit('counter:updated', admitted.counter);
       this.dependencies.eventBus.emit('batch-mint-op:executing', {
@@ -291,42 +289,41 @@ export class BatchMintOperationService {
     operationId: string,
     mintUrl: string,
     input: ExecuteBatchMintInput,
-    automaticChecks?: ReadonlyMap<string, MintQuoteCheck>,
+    automatic?: AutomaticBatchClaim,
   ): Promise<AdmitBatchMintResult> {
     const { method } = input;
     // Read one snapshot before any quote poll or wait on a mint lock. Admission rechecks it.
     const snapshot = await this.dependencies.transactionRunner.run(async (tx) => {
       await tx.mintMetadata.assertTrusted(mintUrl);
-      const members = [];
+      const members: MintQuoteCheck[] = [];
       for (const { quoteId } of input.members) {
-        await tx.perform(assertOrdinaryChildWork, {
-          kind: 'mint',
-          target: { mintUrl, method, quoteId },
-          authority: 'resolve',
+        const { quote, facts } = await tx.perform(requireBatchMintMember, {
+          mintUrl,
+          method,
+          quoteId,
+          unit: members[0]?.quote.unit,
         });
-        const quote = await tx.mintQuotes.getMintQuoteById({ mintUrl, quoteId });
-        if (!quote)
-          throw new BatchMintAdmissionError(
-            'quote_missing',
-            `Mint quote ${quoteId} was not found for ${method}`,
-            quoteId,
-          );
-        const facts =
-          quote.reusable && quote.method === method && !automaticChecks?.has(quoteId)
-            ? await tx.mintQuoteClaims.getFacts(quote)
-            : undefined;
-        members.push({ quote, facts });
+        members.push({ quote, finalizedAmount: facts.finalizedAmount });
       }
       return members;
     });
-    const { mintQuoteFreshness } = this.dependencies.quoteLifecycle;
-    const checks = new Map(automaticChecks);
-    for (const { quote, facts } of snapshot) {
-      if (!facts) continue;
-      const check = await checkMintQuoteForAdmission(mintQuoteFreshness, quote, facts);
-      if (check) checks.set(quote.quoteId, check);
-    }
-    const quotes = snapshot.map((member) => member.quote);
+    const { quoteLifecycle } = this.dependencies;
+    let quotes = snapshot.map(({ quote }) => quote);
+    const needsCheck = () =>
+      quotes.some((quote) => !quoteLifecycle.mintQuoteFreshness.isFresh(quote));
+    const refresh = async () => {
+      try {
+        quotes = await quoteLifecycle.refreshMintQuoteBatchForClaim(
+          quotes,
+          automatic?.beforePublish,
+        );
+      } catch (cause) {
+        if (automatic)
+          throw new DeferredBatchMintClaim('Could not verify Batch Mint quotes', { cause });
+        throw cause;
+      }
+    };
+    if (needsCheck()) await refresh();
     const unit = quotes[0]!.unit;
     let release = await this.mintScopedLock.acquire(mintUrl);
     try {
@@ -338,34 +335,24 @@ export class BatchMintOperationService {
         mintOutputPolicy(quotes),
       );
       const seed = await this.dependencies.loadSeed();
-      // Renew only members that expired while checking the others or unlocking. Bound this to one pass.
-      const expired = () =>
-        [...checks.values()].filter(({ quote }) => !mintQuoteFreshness.isFresh(quote));
-      const stale = expired();
-      if (stale.length) {
+      // Unlocking can outlast verification. Renew the entire group at most once.
+      if (needsCheck()) {
         release();
-        for (const check of stale) {
-          const { quoteId } = check.quote;
-          try {
-            checks.set(quoteId, {
-              ...check,
-              quote: await mintQuoteFreshness.ensureFresh(check.quote),
-            });
-          } catch (error) {
-            if (automaticChecks) throw new DeferredMintQuoteClaim(quoteId, error);
-            throw error;
-          }
-        }
+        await refresh();
         release = await this.mintScopedLock.acquire(mintUrl);
-        const [stillExpired] = expired();
-        if (stillExpired) {
-          const error = new MintQuoteValidationError(
-            'Mint quote checks expired during preparation',
-          );
-          if (automaticChecks) throw new DeferredMintQuoteClaim(stillExpired.quote.quoteId, error);
-          throw error;
+        if (needsCheck()) {
+          const message = 'Mint quote checks expired during preparation';
+          if (automatic) throw new DeferredBatchMintClaim(message);
+          throw new MintQuoteValidationError(message);
         }
       }
+      // Renewal may change the remote counters. Keep the original local issuance for comparison.
+      const checks = new Map(
+        quotes.map((quote, i) => [
+          quote.quoteId,
+          { quote, finalizedAmount: snapshot[i]!.finalizedAmount },
+        ]),
+      );
       const now = Date.now();
       return await this.dependencies.transactionRunner.run((tx) =>
         tx.perform(admitBatchMint, {

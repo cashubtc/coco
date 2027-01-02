@@ -7,8 +7,10 @@ import {
 
 describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (method) => {
   let h: BatchMintHarness;
+  let onUnlock: (() => void) | undefined;
   beforeEach(async () => {
-    h = await createBatchMintHarness();
+    onUnlock = undefined;
+    h = await createBatchMintHarness({ onUnlock: () => onUnlock?.() });
   });
   afterEach(async () => {
     await h.dispose();
@@ -41,6 +43,7 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     h = await createBatchMintHarness({
       repo: h.repo,
       mint: h.mint,
+      onUnlock: () => onUnlock?.(),
       processors: {
         mintOperationProcessor: { processIntervalMs: 5, batchMintQuotes, autoClaimMintQuotes },
       },
@@ -66,60 +69,168 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     expect(polls()).toBe(2);
   });
 
-  it.each(['unavailable', 'expired'])('rejects an %s batch check', async (failure) => {
-    let elapsed = 0;
-    using clock = spyOn(performance, 'now').mockImplementation(() => elapsed);
-    await fund();
-    await fund('b');
-    const before = await counter();
-    h.mint.checkQuoteResponse = ({ quote }) => {
-      if (failure === 'unavailable' && quote === 'a') return unavailable();
-      elapsed += 30_000;
-    };
-    if (failure === 'unavailable') await expect(batch()).rejects.toMatchObject({ status: 503 });
-    else await expect(batch()).rejects.toThrow('expired during preparation');
-    expect(polls('b')).toBe(failure === 'unavailable' ? 1 : 2);
-    expect(await counter()).toBe(before);
-    expect(await h.coco.ops.mint.batch.listByQuote(ref('b'))).toEqual([]);
+  const checks = () =>
+    h.mint.requests
+      .filter(({ path }) => path.startsWith('/v1/mint/quote/'))
+      .map(({ path, body }) =>
+        path === `/v1/mint/quote/${method}/check` ? (body as { quotes: string[] }).quotes : path,
+      );
+
+  it('skips the check while every member is fresh', async () => {
+    using clock = spyOn(performance, 'now').mockReturnValue(0);
+    for (const id of ['a', 'b']) {
+      await fund(id);
+      await h.coco.quotes.mint.refresh(ref(id));
+    }
+    clock.mockReturnValue(29_999);
+    h.mint.quoteCheckBehavior = 'unavailable';
+    expect((await batch()).state).toBe('finalized');
+    expect(checks()).toEqual([`/v1/mint/quote/${method}/a`, `/v1/mint/quote/${method}/b`]);
   });
 
-  it.each(['initial', 'expired'])('defers only the quote whose %s check failed', async (phase) => {
+  it('refreshes both members at the first expiry, timing a slow response on receipt', async () => {
     using clock = spyOn(performance, 'now').mockReturnValue(0);
     await fund();
     const b = await fund('b');
-    const c = await fund('c');
-    h.mint.checkQuoteResponse = ({ quote }) => {
-      if (quote === 'c') {
-        clock.mockReturnValue(30_000);
-        b.amountIssued = 4;
-      }
-      if (quote === 'a' && (phase === 'initial' || polls() > 1)) return unavailable();
+    await fund('unrelated');
+    await h.coco.quotes.mint.refresh(ref());
+    clock.mockReturnValue(1);
+    await h.coco.quotes.mint.refresh(ref('b'));
+    b.amountIssued = 4;
+    clock.mockReturnValue(30_000);
+    h.mint.onQuoteChecked = () => {
+      clock.mockReturnValue(65_000);
     };
-    await enable(true);
-    expect(await h.coco.ops.mint.listByQuote(ref())).toEqual([]);
-    expect(await h.coco.ops.mint.batch.listByQuote(ref())).toEqual([]);
-    expect(polls()).toBe(phase === 'initial' ? 1 : 2);
-    expect([b.amountIssued, c.amountIssued]).toEqual([10, 10]);
-    if (phase === 'initial') expect(h.mint.batchRequests[0]?.quote_amounts).toEqual([6, 10]);
-    else expect(submissions()).toHaveLength(2);
+    const operation = await batch();
+    expect(operation.state).toBe('finalized');
+    expect(checks().slice(2)).toEqual([['b', 'a']]);
+    expect(h.mint.batchRequests[0]?.quote_amounts).toEqual([6, 10]);
   });
 
-  it.each([4, 10])('resizes a claim after %i sats of outside issuance', async (issued) => {
+  it('renews the entire group once when one fresh check expires during unlock', async () => {
+    using clock = spyOn(performance, 'now').mockReturnValue(0);
+    for (const id of ['a', 'b']) {
+      await fund(id);
+      await h.coco.quotes.mint.refresh(ref(id));
+      clock.mockReturnValue(1);
+    }
+    onUnlock = () => {
+      clock.mockReturnValue(30_000);
+    };
+    expect((await batch()).state).toBe('finalized');
+    expect(checks().slice(2)).toEqual([['b', 'a']]);
+  });
+
+  it('stops if even the renewal expires before admission', async () => {
     using clock = spyOn(performance, 'now').mockReturnValue(0);
     const a = await fund();
     await fund('b');
-    h.mint.checkQuoteResponse = ({ quote }) => {
-      if (quote !== 'b') return;
-      // B times out, leaving A as the only candidate. Its previous check has expired.
+    const before = await counter();
+    onUnlock = () => {
       clock.mockReturnValue(30_000);
-      a.amountIssued = issued;
-      return unavailable();
+      a.amountPaid++;
     };
-    await enable(true);
-    const operations = await h.coco.ops.mint.listByQuote(ref());
-    expect(operations.map((op) => op.amount.toNumber())).toEqual(issued === 10 ? [] : [6]);
-    expect(a.amountIssued).toBe(10);
+    h.coco.on('mint-quote:updated', () => {
+      clock.mockReturnValue(60_000);
+    });
+    await expect(batch()).rejects.toThrow('expired during preparation');
+    expect(checks()).toEqual([
+      ['b', 'a'],
+      ['b', 'a'],
+    ]);
+    expect(await counter()).toBe(before);
+    expect(await h.coco.ops.mint.batch.listInFlight()).toEqual([]);
+    expect(h.mint.batchRequests).toEqual([]);
   });
+
+  it.each([
+    'unavailable',
+    'missing',
+    'duplicate',
+    'unrelated',
+    'malformed',
+    'identity',
+    'accounting',
+  ])(
+    'rejects a batch with a %s reply before allocation or partial publication',
+    async (failure) => {
+      await fund();
+      const b = await fund('b');
+      b.amountPaid++;
+      const before = await counter();
+      h.mint.checkQuoteBatchResponse = ([first, last]) => {
+        switch (failure) {
+          case 'unavailable':
+            return unavailable();
+          case 'missing':
+            return Response.json([first]);
+          case 'duplicate':
+            return Response.json([first, first]);
+          case 'unrelated':
+            return Response.json([first, { ...last, quote: 'elsewhere' }]);
+          case 'malformed':
+            return Response.json([first, { ...last, pubkey: '' }]);
+          case 'identity':
+            return Response.json([first, { ...last, request: 'different' }]);
+          case 'accounting':
+            return Response.json([first, { ...last, amount_issued: 11 }]);
+        }
+      };
+      if (failure === 'unavailable') await expect(batch()).rejects.toMatchObject({ status: 503 });
+      else await expect(batch()).rejects.toThrow();
+      expect(checks()).toEqual([['b', 'a']]);
+      expect((await h.coco.quotes.mint.get(ref('b')))?.amountPaid.toNumber()).toBe(10);
+      expect(await counter()).toBe(before);
+      for (const id of ['a', 'b'])
+        expect(await h.coco.ops.mint.batch.listByQuote(ref(id))).toEqual([]);
+      expect(h.mint.batchRequests).toEqual([]);
+    },
+  );
+
+  it.each(['initial', 'renewal'])(
+    'defers the whole automatic group on %s check failure',
+    async (phase) => {
+      using clock = spyOn(performance, 'now').mockReturnValue(0);
+      for (const id of ['a', 'b', 'c']) await fund(id);
+      // The initial check can itself publish an update. A failed renewal must still defer everyone.
+      h.mint.quotes.get('a')!.amountPaid++;
+      const before = await counter();
+      onUnlock = () => {
+        clock.mockReturnValue(30_000);
+      };
+      h.mint.checkQuoteBatchResponse = () => {
+        if (phase === 'initial' || checks().length === 2) return unavailable();
+      };
+      await enable(true);
+      const ids = ['a', 'b', 'c'];
+      expect(checks()).toEqual(phase === 'initial' ? [ids] : [ids, ids]);
+      expect(await counter()).toBe(before);
+      expect(h.mint.batchRequests).toEqual([]);
+      expect(submissions()).toEqual([]);
+      for (const id of ids) {
+        expect(await h.coco.ops.mint.listByQuote(ref(id))).toEqual([]);
+        expect(await h.coco.ops.mint.batch.listByQuote(ref(id))).toEqual([]);
+      }
+    },
+  );
+
+  it.each([4, 10])(
+    'reassesses a verified group after %i sats of outside issuance',
+    async (issued) => {
+      const a = await fund();
+      await fund('b');
+      a.amountIssued = issued;
+      await enable(true);
+      expect(checks()[0]).toEqual(['a', 'b']);
+      expect(h.mint.batchRequests.map((r) => r.quote_amounts)).toEqual(
+        issued === 10 ? [] : [[6, 10]],
+      );
+      expect(submissions().map((r) => (r.body as { quote: string }).quote)).toEqual(
+        issued === 10 ? ['b'] : [],
+      );
+      expect(a.amountIssued).toBe(10);
+    },
+  );
 
   it.each(['issuance', 'replay', 'restore'])('rechecks members after %s', async (path) => {
     for (const id of ['a', 'b', 'c']) await fund(id);
@@ -245,6 +356,27 @@ describe.each(['bolt12', 'onchain'] as const)('One reservation per %s quote', (m
     expect(await h.coco.ops.mint.listInFlight()).toHaveLength(0);
     expect((await h.coco.quotes.mint.get(ref()))?.amountIssued.toNumber()).toBe(20);
     expect((await prepare(10)).state).toBe('pending');
+  });
+
+  it('renews a delayed batch response across settlement and rechecks local issuance', async () => {
+    await fund('a', 30);
+    await fund('b');
+    h.mint.onQuoteChecked = async () => {
+      h.mint.onQuoteChecked = undefined;
+      // The standalone check and settlement run while the original NUT-29 reply is in flight.
+      await h.coco.ops.mint.execute(await prepare(10));
+    };
+    await expect(batch(10)).rejects.toMatchObject({ reason: 'unclaimable', quoteId: 'a' });
+    expect(checks()).toEqual([
+      ['b', 'a'],
+      `/v1/mint/quote/${method}/a`,
+      `/v1/mint/quote/${method}/a`,
+      ['b', 'a'],
+    ]);
+    expect(h.mint.batchRequests).toEqual([]);
+    expect((await h.coco.quotes.mint.get(ref()))?.amountIssued.toNumber()).toBe(10);
+    expect((await batch(10)).state).toBe('finalized');
+    expect(checks()).toHaveLength(4);
   });
 
   it('rechecks after manual settlement when the processor has already consumed the payment', async () => {

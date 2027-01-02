@@ -86,9 +86,10 @@ within the mint's NUT-29 batch limit as one
 [Batch Mint Operation](./mint-operations.md#batch-mint-operations-coco-ops-mint-batch). A lone
 quote or a method without NUT-29 support uses a standalone operation. A pending operation keeps
 its saved plan, an executing operation retains the quote for recovery, and active Mint Swaps
-coordinate their own children. On admission failure or definitive rejection, automatic claiming
-rechecks each released quote for a standalone attempt. If the
-batch endpoint is unsupported, answers with a malformed response or rejects with `11017` (batch too
+coordinate their own children. If a required batch quote check fails, automatic claiming defers
+the whole group. On other admission failures or definitive rejection, automatic claiming
+rechecks each released quote for a standalone attempt. If the batch issuance
+endpoint is unsupported, answers with a malformed response or rejects with `11017` (batch too
 large), automatic claiming uses standalone mint operations for that mint and method for the rest of
 the Coco Session; network, authentication, rate-limit and server failures do not change this.
 Batched quotes settle through `batch-mint-op:*` events instead of `mint-op:*`, and each keeps its own

@@ -141,6 +141,7 @@ export class FakeBatchMint {
   nut20 = true;
   createQuoteResponse?: (quote: Record<string, unknown>) => Response | Promise<Response>;
   checkQuoteResponse?: (quote: Record<string, unknown>) => Response | undefined;
+  checkQuoteBatchResponse?: (quotes: Record<string, unknown>[]) => Response | undefined;
   private createdQuotes = 0;
 
   private originalFetch?: typeof fetch;
@@ -255,7 +256,7 @@ export class FakeBatchMint {
         return error(11017, 'batch too large');
       const quotes = (body.quotes as string[]).map((quoteId) => this.quoteResponse(quoteId));
       await this.onQuoteChecked?.();
-      return json(quotes);
+      return this.checkQuoteBatchResponse?.(quotes) ?? json(quotes);
     }
     const createMatch = path.match(/^\/v1\/mint\/quote\/(\w+)$/);
     if (createMatch) {

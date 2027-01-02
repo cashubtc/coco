@@ -5,6 +5,7 @@ import {
   MintQuoteKeyError,
   ProofValidationError,
 } from '../../models/Error.ts';
+import type { MintQuoteRef } from '../../models/QuoteIdentity.ts';
 import { assertOutputProofs } from '../../proofs/OutputProofs.ts';
 import { assertUniformMintOutputKeysets, mintOutputPolicy } from '../../proofs/KeysetSelection.ts';
 import type { CoreTransaction } from '../../transactions/CoreTransaction.ts';
@@ -35,6 +36,53 @@ import type {
   FailBatchMintResult,
 } from './BatchMintTransitionTypes.ts';
 
+/** Exclude incompatible or reserved quotes before polling and again at allocation. */
+export const requireBatchMintMember = defineTransition(
+  async (tx, { mintUrl, method, quoteId, unit }: MintQuoteRef & { unit?: string }) => {
+    await tx.perform(assertOrdinaryChildWork, {
+      kind: 'mint',
+      target: { mintUrl, method, quoteId },
+      authority: 'resolve',
+    });
+    const quote = await tx.mintQuotes.getMintQuoteById({ mintUrl, quoteId });
+    if (!quote)
+      throw new BatchMintAdmissionError(
+        'quote_missing',
+        `Mint quote ${quoteId} was not found`,
+        quoteId,
+      );
+    if (quote.method !== method)
+      throw new BatchMintAdmissionError(
+        'mixed_method',
+        `Mint quote ${quoteId} uses method ${quote.method}, not ${method}`,
+        quoteId,
+      );
+    if (unit !== undefined && normalizeUnit(quote.unit) !== normalizeUnit(unit))
+      throw new BatchMintAdmissionError(
+        'mixed_unit',
+        `Mint quote ${quoteId} uses unit ${quote.unit}, not ${unit}`,
+        quoteId,
+      );
+    const facts = await tx.mintQuoteClaims.getFacts(quote);
+    const { active } = facts;
+    if (active && 'quoteId' in active)
+      throw new BatchMintAdmissionError(
+        'standalone_operation',
+        `Mint quote ${quoteId} is claimed by Mint Operation ${active.id} in state ${active.state}`,
+        quoteId,
+      );
+    if (active)
+      throw new BatchMintAdmissionError(
+        'unclaimable',
+        `Mint quote ${quoteId} is reserved`,
+        quoteId,
+      );
+    if (method !== 'bolt11' && !quote.pubkey)
+      throw new MintQuoteKeyError(`Mint quote ${quoteId} has no NUT-20 quote key`);
+    return { quote, facts };
+  },
+);
+
 /**
  * Check every member and commit the exact ordered request with its output allocation in one
  * transaction. The executing batch reserves every member until settlement.
@@ -59,38 +107,12 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
     const members: BatchMintMember[] = [];
     for (const [ordinal, member] of input.members.entries()) {
       const { quoteId } = member;
-      await tx.perform(assertOrdinaryChildWork, {
-        kind: 'mint',
-        target: { mintUrl, method, quoteId },
-        authority: 'resolve',
+      const { quote, facts } = await tx.perform(requireBatchMintMember, {
+        mintUrl,
+        method,
+        quoteId,
+        unit,
       });
-      const quote = await tx.mintQuotes.getMintQuoteById({ mintUrl, quoteId });
-      if (!quote)
-        throw new BatchMintAdmissionError(
-          'quote_missing',
-          `Mint quote ${quoteId} was not found`,
-          quoteId,
-        );
-      if (quote.method !== method)
-        throw new BatchMintAdmissionError(
-          'mixed_method',
-          `Mint quote ${quoteId} uses method ${quote.method}, not ${method}`,
-          quoteId,
-        );
-      if (normalizeUnit(quote.unit) !== unit)
-        throw new BatchMintAdmissionError(
-          'mixed_unit',
-          `Mint quote ${quoteId} uses unit ${quote.unit}, not ${unit}`,
-          quoteId,
-        );
-      const facts = await tx.mintQuoteClaims.getFacts(quote);
-      const { active } = facts;
-      if (active && 'quoteId' in active)
-        throw new BatchMintAdmissionError(
-          'standalone_operation',
-          `Mint quote ${quoteId} is claimed by Mint Operation ${active.id} in state ${active.state}`,
-          quoteId,
-        );
       const assessment = assessMintQuoteClaimability(quote, {
         finalizedAmount: facts.finalizedAmount,
         requestedAmount: member.amount,
@@ -104,7 +126,6 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
       if (
         assessment.status !== 'claimable' ||
         !assessment.claimAmount ||
-        active ||
         facts.fixedClaimId ||
         !hasCurrentMintQuoteCheck(quote, facts, input.checks?.get(quoteId))
       )
@@ -116,8 +137,6 @@ export const admitBatchMint = defineTransition<AdmitBatchMintInput, AdmitBatchMi
       const amount = assessment.claimAmount;
       await tx.mintMetadata.assertCanMint(mintUrl, method, unit, amount);
       const pubkey = quote.pubkey;
-      if (method !== 'bolt11' && !pubkey)
-        throw new MintQuoteKeyError(`Mint quote ${quoteId} has no NUT-20 quote key`);
       if (pubkey && !(await tx.keypairs.getMintQuoteKey(pubkey)))
         throw new MintQuoteKeyError(`Missing NUT-20 mint quote key for quote ${quoteId}`);
       members.push({
