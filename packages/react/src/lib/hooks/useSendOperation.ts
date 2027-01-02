@@ -1,5 +1,5 @@
 import type { Manager, PreparedSendOperation, SendOperation } from '@cashu/coco-core';
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
 import { useManager } from '../contexts/ManagerContext';
 import type { OperationBinding, OperationHookResult } from './operation-types';
 import {
@@ -42,13 +42,10 @@ const getSendStore = createOperationStore<SendOperation>({
   },
 });
 
-// An object binding or a freshly prepared Send is available before React subscribes.
-type Selection = { id: string; initialRecord: SendOperation | null };
-
-function initialSelection(binding?: OperationBinding<SendOperation> | null): Selection | null {
-  const id = getInitialOperationIdFromBinding(binding);
-  return id === null ? null : { id, initialRecord: getInitialOperationFromBinding(binding) };
-}
+type Selection = {
+  id: string;
+  observer: ReturnType<ReturnType<typeof getSendStore>['observer']>;
+};
 
 /** Follow one Send. Observers on the same Manager share its record, while actions and reset are local. */
 export function useSendOperation(
@@ -56,45 +53,51 @@ export function useSendOperation(
 ): UseSendOperationResult {
   const manager = useManager();
   const store = getSendStore(manager);
+  const [initial] = useState(() => {
+    const id = getInitialOperationIdFromBinding(initialBinding);
+    return id === null
+      ? null
+      : {
+          id,
+          byId: typeof initialBinding === 'string',
+          observer: store.observer(id, getInitialOperationFromBinding(initialBinding)),
+        };
+  });
   const {
     currentOperation: selection,
     getCurrentOperation: getSelection,
     replaceCurrentOperation: select,
     executeResult,
-    status,
-    error,
-    isLoading,
-    isError,
+    status: actionStatus,
+    error: actionError,
     replaceExecuteResult,
     runStatefulAction,
-    runHydration,
     reset,
-  } = useOperationHookState<Selection, SendOperationExecuteResult>(
-    initialSelection(initialBinding),
-  );
+  } = useOperationHookState<Selection, SendOperationExecuteResult>(initial);
 
-  const id = selection?.id ?? null;
-  const initialRecord = selection?.initialRecord ?? null;
+  const unbound = useMemo(() => store.observer(null, null), [store]);
+  const { subscribe, getSnapshot } = selection?.observer ?? unbound;
+  const {
+    operation: currentOperation,
+    isLoading,
+    readError,
+  } = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
-  const { subscribe, getSnapshot } = useMemo(
-    () => store.observer(id, initialRecord),
-    [id, initialRecord, store],
-  );
-  const currentOperation = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-
-  useEffect(() => {
-    if (id === null || initialRecord || getSelection()?.id !== id) return;
-    void runHydration(id, {
-      read: () => store.hydrate(id),
-      onFailed: () => {
-        if (!store.getSnapshot(id)) select(null);
-      },
-    });
-  }, [getSelection, id, runHydration, initialRecord, select, store]);
+  // Expose the shared first read through the existing Send status fields.
+  let status = actionStatus;
+  if (actionStatus === 'idle') {
+    if (isLoading) status = 'loading';
+    else if (readError) status = 'error';
+    else if (selection && initial?.byId) status = 'success';
+  }
 
   const prepare = useCallback(
     async (input: SendOperationPrepareInput): Promise<PreparedSendOperation> => {
-      requireUnboundOperationCreation(getSelection()?.id ?? null, 'prepare');
+      const bound = getSelection();
+      if (bound) {
+        const { operation, readError } = bound.observer.getSnapshot();
+        if (operation || !readError) requireUnboundOperationCreation(bound.id, 'prepare');
+      }
       return runStatefulAction(
         async () => {
           const operation = await manager.ops.send.prepare(input);
@@ -102,7 +105,10 @@ export function useSendOperation(
           return operation;
         },
         (operation) =>
-          select({ id: operation.id, initialRecord: operation }, { clearExecuteResult: true }),
+          select(
+            { id: operation.id, observer: store.observer(operation.id, operation) },
+            { clearExecuteResult: true },
+          ),
       );
     },
     [getSelection, manager, runStatefulAction, select, store],
@@ -115,24 +121,22 @@ export function useSendOperation(
       onSuccess?: (result: T) => void,
     ): Promise<T> => {
       const bound = getSelection();
-      const record = bound && store.getSnapshot(bound.id, bound.initialRecord);
-      const target = requireCurrentOperationId(record, name);
+      const target = requireCurrentOperationId(
+        bound?.observer.getSnapshot().operation ?? null,
+        name,
+      );
       const { result } = await runStatefulAction(
         async () => {
           const outcome = await action(target);
           // The caller can reset or leave while other observers still need the result.
-          store.observe(outcome.operation);
+          bound?.observer.update(outcome.operation);
           return outcome;
         },
-        (outcome) => {
-          // A caller can await prepare() and immediately execute() before React commits.
-          if (!store.getSnapshot(target)) select({ id: target, initialRecord: outcome.operation });
-          onSuccess?.(outcome.result);
-        },
+        (outcome) => onSuccess?.(outcome.result),
       );
       return result;
     },
-    [getSelection, runStatefulAction, select, store],
+    [getSelection, runStatefulAction],
   );
 
   const refresh = useCallback(
@@ -183,9 +187,9 @@ export function useSendOperation(
     currentOperation,
     executeResult,
     status,
-    error,
-    isLoading,
-    isError,
+    error: actionStatus === 'idle' ? readError : actionError,
+    isLoading: status === 'loading',
+    isError: status === 'error',
     prepare,
     refresh,
     execute,

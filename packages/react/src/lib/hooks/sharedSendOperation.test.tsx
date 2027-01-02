@@ -347,3 +347,34 @@ it('keeps a layout-effect execution loading when an ID observer mounts with a sh
   expect(first.result.current.currentOperation).toBe(result.current.currentOperation);
   expect(first.result.current.executeResult).toBeNull();
 });
+
+it('recovers all ID observers when a later read succeeds after a shared failure', async () => {
+  const { get, prepared, wrapper } = await wallet();
+  const unavailable = new Error('Storage unavailable');
+  get.mockRejectedValueOnce(unavailable);
+  const mount = () => renderHook(() => useSendOperation(prepared.id), { wrapper });
+  const first = mount();
+  const second = mount();
+  await waitFor(() => expect(first.result.current.error).toBe(unavailable));
+  expect(second.result.current.error).toBe(unavailable);
+  expect(get).toHaveBeenCalledOnce();
+
+  const reopened = mount();
+  await waitFor(() => expect(reopened.result.current.currentOperation).toEqual(prepared));
+  for (const { result } of [first, second]) {
+    expect(result.current.error).toBeNull();
+    expect(result.current.currentOperation).toBe(reopened.result.current.currentOperation);
+  }
+});
+
+it('keeps an event that arrives before the initial read fails', async () => {
+  const { get, manager, prepared, wrapper } = await wallet();
+  const blocked = createDeferred<never>();
+  get.mockReturnValueOnce(blocked.promise);
+  const { result } = renderHook(() => useSendOperation(prepared.id), { wrapper });
+  const { operation } = await act(() => manager.ops.send.execute(prepared.id));
+  await act(async () => blocked.reject(new Error('Delayed read failed')));
+  expect(result.current.currentOperation).toEqual(operation);
+  expect(result.current.error).toBeNull();
+  expect(result.current.isLoading).toBe(false);
+});
