@@ -40,8 +40,10 @@ app owns it and calls `manager.dispose()` when the session ends.
 
 Rerendering with the same Manager instance preserves child state. Passing a
 different instance remounts the entire subtree. Each operation hook starts
-with a fresh selection, loading state, and action lock. Actions submitted to
-the previous Manager can still finish.
+with a fresh selection, loading state, errors, and pending command. Actions
+submitted to the previous Manager can still finish. If you render
+`ManagerCtx.Provider` directly instead of `ManagerProvider`, key its subtree
+by Manager identity when switching sessions.
 
 An operation hook without an argument starts unbound. To resume a persisted
 operation, pass its ID to the hook, for example `useSendOperation(sendId)`.

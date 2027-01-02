@@ -243,22 +243,19 @@ removed and replaced with operation-oriented hooks:
 - `useMintOperation()` and `useMeltOperation()` are new first-class hooks for
   the quote-backed flows that previously required dropping down to the manager.
 
-The new hooks intentionally mirror `manager.ops.*`, which means the React
-calling convention also changed:
+The operation hooks follow `manager.ops.*`. Call them at the top level of a
+component and start commands in event handlers.
 
-- The old callback-style action options were removed. Methods now return
-  promises and expose hook-managed `status`, `error`, `isLoading`, and
-  `isError` state.
-- Each hook binds to one operation after `prepare(...)` or initial mount-time
-  hydration from `useXOperation(operationId)`.
-- Follow-up methods such as `execute()`, `refresh()`, `cancel()`, `reclaim()`,
-  `finalize()`, and `checkPayment()` act on the currently bound operation, so
-  you do not pass the operation id to those methods anymore.
-- Hook state is now split between `currentOperation` for the persisted
-  operation record and `executeResult` for execute-specific return data.
-- The optional hook argument is initial-only. If a mounted component needs to
-  switch to a different operation later, remount the hook or component with a
-  new React `key`.
+- Pass a persisted operation or its ID to resume work. Change the ID to switch
+  operations. Call `prepare(input)` to create and select a new operation.
+- Follow-up commands such as `execute()`, `refresh()` and `cancel()` supply the
+  selected ID automatically. Handle the returned promises in place of callbacks.
+- Render `operation`. Use `isLoading` for the first read, `readError` for read
+  failures and `pending` for the active command. Show command failures for
+  the current selection with `actionError`. Still catch the rejected promise.
+
+See [Migrating operation hooks](../pages/react-hooks.md#migrating-operation-hooks)
+for query and type replacements.
 
 The derived balance surfaces also changed:
 
@@ -315,16 +312,11 @@ const result = await executePreparedSend(prepared.id);
 await rollback(prepared.id);
 
 // after
-const { prepare, execute, cancel, currentOperation, executeResult, status, error } =
-  useSendOperation();
+const send = useSendOperation();
 
-const quote = await manager.quotes.mint.create({ mintUrl, amount, method: 'bolt11' });
-await prepare({ quote, amount });
-if (userCanceled) {
-  await cancel();
-} else {
-  await execute();
-}
+const review = () => send.prepare({ mintUrl, amount });
+const confirm = () => send.execute({ memo: 'Lunch' });
+const cancel = () => send.cancel();
 ```
 
 Example receive migration:
@@ -335,9 +327,11 @@ const { receive, status, error } = useReceive();
 await receive(token);
 
 // after
-const { prepare, execute, currentOperation, status, error } = useReceiveOperation();
-await prepare({ token });
-await execute();
+const receiveOp = useReceiveOperation();
+
+const review = () => receiveOp.prepare({ token });
+const accept = () => receiveOp.execute();
+const decline = () => receiveOp.cancel('Declined by recipient');
 ```
 
 ## Existing wallet data and migrations

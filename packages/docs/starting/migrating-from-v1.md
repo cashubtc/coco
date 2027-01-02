@@ -38,7 +38,8 @@ create history by itself; history starts when an operation exists.
 - Identify quotes by `{ mintUrl, quoteId }`, not by `quoteId` alone.
 - Replace removed quote waiters and old quote events with canonical quote events
   plus operation events.
-- Update React hook calls that used quote lookup helpers or import helpers.
+- Update React operation hooks to the shared contract (`operation`, `pending`,
+  `readError`, `actionError`) and move list/quote lookups to `manager.ops.*`.
 - If you use a custom repository implementation, implement the v2
   repository aggregate before opening existing wallet data with v2.
 - If your app needs v1-style manual settlement, disable the default melt watcher
@@ -401,22 +402,22 @@ trace the payload that produced the receive.
 
 ## React hook migration
 
-The React operation hooks mirror `manager.ops.*`, so quote-related hook helpers
-changed with the core operation APIs.
+Use `const manager = useManager()` at the top level of your component.
+For the current React hooks, move quote and list queries to the Manager.
 
-- `useMintOperation().importQuote` was removed. Import quotes through
-  `manager.quotes.mint.import(...)`, then call `useMintOperation().prepare(...)`
-  when the UI is ready to track redemption as a mint operation.
-- `useMintOperation().getByQuote` was removed. Use
-  `useMintOperation().listByQuote({ mintUrl, quoteId })`.
-- `useMintOperation().listByQuote(...)` now takes one object argument with
-  `{ mintUrl, quoteId }`.
-- `useMeltOperation().getByQuote(...)` and
-  `useMeltOperation().listByQuote(...)` now take one object argument with
-  `{ mintUrl, quoteId }`.
+- Import a Mint Quote with `manager.quotes.mint.import(...)`. Pass the quote
+  to `mint.prepare({ quote, amount })` on your `useMintOperation()` result.
+- Replace Mint hook quote lookups with
+  `manager.ops.mint.listByQuote({ mintUrl, quoteId })`. A reusable quote may
+  have multiple Mint Operations.
+- Use `manager.ops.melt.getByQuote({ mintUrl, quoteId })` or
+  `manager.ops.melt.listByQuote({ mintUrl, quoteId })` for Melt lookups.
 
-Hook `prepare(...)` methods also follow the core quote-first flow: create or
-load the canonical quote first, then pass `quote` to the operation hook.
+Pass the selected operation ID to the hook and render `operation`. Use the
+shared `readError` for read failures and the hook's own `actionError` for
+command failures on the current selection. Command promises still reject. See
+[Migrating operation hooks](../pages/react-hooks.md#migrating-operation-hooks)
+for changes to loading, errors, commands and TypeScript types.
 
 ## Manager lifecycle migration
 

@@ -8,6 +8,11 @@ export type ManagerContextValue = {
   waitUntilReady: () => Promise<Manager>;
 };
 
+/**
+ * Low-level Manager context. `ManagerProvider` automatically keys its subtree by Manager identity;
+ * custom `ManagerCtx.Provider` trees should key by Manager identity if replacing the Manager so
+ * derived providers and child state reset cleanly.
+ */
 export const ManagerCtx = createContext<ManagerContextValue>({
   manager: null,
   ready: false,

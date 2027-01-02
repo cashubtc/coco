@@ -1,238 +1,47 @@
-import type { Manager } from '@cashu/coco-core';
-import { useCallback, useEffect, useRef } from 'react';
+import type { Manager, MintOperation } from '@cashu/coco-core';
 import { useManager } from '../contexts/ManagerContext';
 import type { OperationBinding, OperationHookResult } from './operation-types';
-import {
-  getInitialOperationIdFromBinding,
-  getInitialOperationFromBinding,
-  requireCurrentOperationId,
-  requireOperation,
-  requireUnboundOperationCreation,
-  shouldReplaceBoundOperation,
-  useInitialOperationHydration,
-  useOperationHookState,
-} from './operationHookUtils';
+import { createOperationStore } from './operationStore';
+import { useOperation, type BindAction } from './useOperation';
 
 type MintOps = Manager['ops']['mint'];
-type MintOperation = NonNullable<Awaited<ReturnType<MintOps['get']>>>;
+type Action = 'execute' | 'checkPayment' | 'refresh' | 'finalize';
 
 export type MintOperationPrepareInput = Parameters<MintOps['prepare']>[0];
 export type MintOperationPrepareResult = Awaited<ReturnType<MintOps['prepare']>>;
 export type MintOperationExecuteResult = Awaited<ReturnType<MintOps['execute']>>;
 export type MintOperationCheckPaymentResult = Awaited<ReturnType<MintOps['checkPayment']>>;
 export type MintOperationFinalizeResult = Awaited<ReturnType<MintOps['finalize']>>;
-export type MintOperationListByQuoteInput = Parameters<MintOps['listByQuote']>[0];
-export type MintOperationListByQuoteResult = Awaited<ReturnType<MintOps['listByQuote']>>;
-export type MintOperationPendingList = Awaited<ReturnType<MintOps['listPending']>>;
+export type UseMintOperationResult = OperationHookResult<MintOps, Action>;
 
-export interface UseMintOperationResult extends OperationHookResult<
-  MintOperation,
-  MintOperationExecuteResult
-> {
-  prepare(input: MintOperationPrepareInput): Promise<MintOperationPrepareResult>;
-  execute(): Promise<MintOperationExecuteResult>;
-  checkPayment(): Promise<MintOperationCheckPaymentResult>;
-  finalize(): Promise<MintOperationFinalizeResult>;
-  listByQuote(input: MintOperationListByQuoteInput): Promise<MintOperationListByQuoteResult>;
-  listPending(): Promise<MintOperationPendingList>;
-  listInFlight(): Promise<MintOperation[]>;
+const getStore = createOperationStore<MintOperation>({
+  order: 'updatedAt',
+  read: (manager, id) => manager.ops.mint.get(id),
+  listen(manager, observe) {
+    const events = [
+      'mint-op:pending',
+      'mint-op:executing',
+      'mint-op:finalized',
+      'mint-op:failed',
+    ] as const;
+    const off = events.map((event) => manager.on(event, ({ operation }) => observe(operation)));
+    return () => off.forEach((unsubscribe) => unsubscribe());
+  },
+});
+
+function bindActions(ops: MintOps, bind: BindAction<MintOperation, Action>) {
+  return {
+    execute: bind('execute', ops.execute, (operation) => operation),
+    checkPayment: bind('checkPayment', ops.checkPayment),
+    refresh: bind('refresh', ops.refresh, (operation) => operation),
+    finalize: bind('finalize', ops.finalize, (operation) => operation),
+  };
 }
 
+/** Follow a Mint by ID or record, or start unbound and call prepare(). */
 export function useMintOperation(
-  initialBinding?: OperationBinding<MintOperation> | null,
+  binding?: OperationBinding<MintOperation> | null,
 ): UseMintOperationResult {
   const manager = useManager();
-  const initialBindingRef = useRef(initialBinding);
-  const initialOperation = getInitialOperationFromBinding(initialBindingRef.current);
-  const boundOperationIdRef = useRef<string | null>(
-    getInitialOperationIdFromBinding(initialBindingRef.current),
-  );
-  const {
-    currentOperation,
-    executeResult,
-    status,
-    error,
-    isLoading,
-    isError,
-    replaceCurrentOperation,
-    replaceExecuteResult,
-    getCurrentOperation,
-    runStatefulAction,
-    runHydration,
-    reset: resetState,
-  } = useOperationHookState<MintOperation, MintOperationExecuteResult>(initialOperation);
-
-  const bindOperation = useCallback(
-    (operation: MintOperation | null, options?: Parameters<typeof replaceCurrentOperation>[1]) => {
-      if (!operation) {
-        boundOperationIdRef.current = null;
-        replaceCurrentOperation(null, options);
-        return;
-      }
-
-      if (boundOperationIdRef.current && boundOperationIdRef.current !== operation.id) {
-        return;
-      }
-
-      if (!shouldReplaceBoundOperation(getCurrentOperation(), operation)) {
-        return;
-      }
-
-      boundOperationIdRef.current = operation.id;
-      replaceCurrentOperation(operation, options);
-    },
-    [getCurrentOperation, replaceCurrentOperation],
-  );
-
-  const handleObservedOperation = useCallback(
-    (operation: MintOperation) => {
-      if (operation.id === boundOperationIdRef.current) {
-        bindOperation(operation);
-      }
-    },
-    [bindOperation],
-  );
-
-  const hydrateInitialOperation = useCallback(
-    (operationId: string): Promise<void> =>
-      runHydration(operationId, {
-        read: () => requireOperation((id) => manager.ops.mint.get(id), operationId),
-        onLoaded: (operation) => {
-          if (boundOperationIdRef.current === operationId) {
-            bindOperation(operation, { clearExecuteResult: true });
-          }
-        },
-        onFailed: () => {
-          if (boundOperationIdRef.current === operationId && !getCurrentOperation()) {
-            boundOperationIdRef.current = null;
-          }
-        },
-      }),
-    [bindOperation, getCurrentOperation, manager, runHydration],
-  );
-
-  useInitialOperationHydration(initialBindingRef.current, hydrateInitialOperation);
-
-  useEffect(() => {
-    const unsubscribePending = manager.on('mint-op:pending', ({ operation }) => {
-      handleObservedOperation(operation);
-    });
-    const unsubscribeExecuting = manager.on('mint-op:executing', ({ operation }) => {
-      handleObservedOperation(operation);
-    });
-    const unsubscribeFinalized = manager.on('mint-op:finalized', ({ operation }) => {
-      handleObservedOperation(operation);
-    });
-    const unsubscribeFailed = manager.on('mint-op:failed', ({ operation }) => {
-      handleObservedOperation(operation);
-    });
-
-    return () => {
-      unsubscribePending();
-      unsubscribeExecuting();
-      unsubscribeFinalized();
-      unsubscribeFailed();
-    };
-  }, [handleObservedOperation, manager]);
-
-  const prepare = useCallback(
-    async (input: MintOperationPrepareInput): Promise<MintOperationPrepareResult> => {
-      requireUnboundOperationCreation(boundOperationIdRef.current, 'prepare');
-
-      return runStatefulAction(
-        async () => manager.ops.mint.prepare(input),
-        async (operation) => {
-          bindOperation(operation, { clearExecuteResult: true });
-        },
-      );
-    },
-    [bindOperation, manager, runStatefulAction],
-  );
-
-  const refresh = useCallback(async (): Promise<MintOperation> => {
-    const targetOperationId = requireCurrentOperationId(getCurrentOperation(), 'refresh');
-
-    return runStatefulAction(
-      async () => manager.ops.mint.refresh(targetOperationId),
-      async (operation) => {
-        bindOperation(operation);
-      },
-    );
-  }, [bindOperation, getCurrentOperation, manager, runStatefulAction]);
-
-  const execute = useCallback(async (): Promise<MintOperationExecuteResult> => {
-    const targetOperationId = requireCurrentOperationId(getCurrentOperation(), 'execute');
-
-    return runStatefulAction(
-      async () => manager.ops.mint.execute(targetOperationId),
-      async (operation) => {
-        bindOperation(operation);
-        replaceExecuteResult(operation);
-      },
-    );
-  }, [bindOperation, getCurrentOperation, manager, replaceExecuteResult, runStatefulAction]);
-
-  const checkPayment = useCallback(async (): Promise<MintOperationCheckPaymentResult> => {
-    const targetOperationId = requireCurrentOperationId(getCurrentOperation(), 'checkPayment');
-
-    return runStatefulAction(
-      async () => manager.ops.mint.checkPayment(targetOperationId),
-      async () => {
-        const latestOperation = await requireOperation(
-          (id) => manager.ops.mint.get(id),
-          targetOperationId,
-        );
-        bindOperation(latestOperation);
-      },
-    );
-  }, [bindOperation, getCurrentOperation, manager, runStatefulAction]);
-
-  const finalize = useCallback(async (): Promise<MintOperationFinalizeResult> => {
-    const targetOperationId = requireCurrentOperationId(getCurrentOperation(), 'finalize');
-
-    return runStatefulAction(
-      async () => manager.ops.mint.finalize(targetOperationId),
-      async (operation) => {
-        bindOperation(operation);
-      },
-    );
-  }, [bindOperation, getCurrentOperation, manager, runStatefulAction]);
-
-  const listByQuote = useCallback(
-    async (input: MintOperationListByQuoteInput): Promise<MintOperationListByQuoteResult> => {
-      return manager.ops.mint.listByQuote(input);
-    },
-    [manager],
-  );
-
-  const listPending = useCallback(async (): Promise<MintOperationPendingList> => {
-    return manager.ops.mint.listPending();
-  }, [manager]);
-
-  const listInFlight = useCallback(async (): Promise<MintOperation[]> => {
-    return manager.ops.mint.listInFlight();
-  }, [manager]);
-
-  const resetBoundOperation = useCallback(() => {
-    boundOperationIdRef.current = null;
-    resetState();
-  }, [resetState]);
-
-  return {
-    currentOperation,
-    executeResult,
-    status,
-    error,
-    isLoading,
-    isError,
-    prepare,
-    refresh,
-    execute,
-    checkPayment,
-    finalize,
-    listByQuote,
-    listPending,
-    listInFlight,
-    reset: resetBoundOperation,
-  };
+  return useOperation(binding, getStore(manager), manager.ops.mint, bindActions);
 }
