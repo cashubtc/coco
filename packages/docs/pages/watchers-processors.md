@@ -51,8 +51,10 @@ NUT-29 poll. A WebSocket update can renew verification when paid or issued value
 increases. Because notifications can arrive late, a new session or a quote released
 by settlement or archive recovery needs HTTP verification first.
 
-If a required check fails, the processor leaves that quote free and can still claim
-other verified quotes. A later quote update or startup can trigger another attempt.
+The processor groups free, funded quotes before checking reusable balances. If any
+member needs verification, one NUT-29 check covers the entire group. A failed or
+incomplete check defers that group without retrying its members individually.
+Other groups can still proceed. A later quote update or startup can trigger another attempt.
 An unchanged reply alone creates no quote update event.
 
 After a standalone or batch operation finalizes or fails, the processor checks every

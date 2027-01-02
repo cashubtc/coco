@@ -680,11 +680,8 @@ export class MintOperationService {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  /** Classify once from one local snapshot. Admission and authorization recheck in their own scope. */
-  async getMintQuoteClaim(
-    identity: MintQuoteRef,
-    retry = false,
-  ): Promise<MintQuoteClaim | undefined> {
+  /** Local eligibility only. Group free quotes before spending any HTTP requests on them. */
+  async getMintQuoteClaimCandidate(identity: MintQuoteRef, retry = false) {
     const ref = { ...identity, mintUrl: normalizeMintUrl(identity.mintUrl) };
     const local = await this.runChecked(ref, async (tx) => {
       await tx.mintMetadata.assertTrusted(ref.mintUrl);
@@ -706,31 +703,39 @@ export class MintOperationService {
     const { active: owner, finalizedAmount } = facts;
     if (owner?.state === 'executing') return;
     if (!owner && facts.fixedClaimId) return;
-    // Empty reusable quotes wait for their watcher to discover a deposit.
-    if (
-      !owner &&
-      local.quote.reusable &&
-      assessMintQuoteClaimability(local.quote, facts).status !== 'claimable'
-    )
+    const { quote } = local;
+    const assessment = assessMintQuoteClaimability(quote, {
+      finalizedAmount,
+      requestedAmount: owner?.amount,
+    });
+    if (owner) {
+      if (assessment.status === 'claimable' || assessment.status === 'complete')
+        return { kind: 'pending' as const, id: owner.id };
       return;
+    }
+    // Empty reusable quotes wait for their watcher to discover a deposit.
+    if (assessment.status !== 'claimable') return;
+    return { kind: 'candidate' as const, ...local };
+  }
+
+  async getMintQuoteClaim(
+    identity: MintQuoteRef,
+    retry = false,
+  ): Promise<MintQuoteClaim | undefined> {
+    const local = await this.getMintQuoteClaimCandidate(identity, retry);
+    if (!local || local.kind === 'pending') return local;
+    const { facts } = local;
+    const { finalizedAmount } = facts;
     const check = await checkMintQuoteForAdmission(
       this.dependencies.quoteLifecycle.mintQuoteFreshness,
       local.quote,
       facts,
     );
     const quote = check?.quote ?? local.quote;
-    const assessment = assessMintQuoteClaimability(quote, {
-      finalizedAmount,
-      requestedAmount: owner?.amount,
-    });
+    const assessment = assessMintQuoteClaimability(quote, { finalizedAmount });
     const evidence = [quote.amountPaid, quote.amountIssued, finalizedAmount, local.keysetId].join(
       '/',
     );
-    if (owner) {
-      if (assessment.status === 'claimable' || assessment.status === 'complete')
-        return { kind: 'pending', id: owner.id };
-      return;
-    }
     if (assessment.status !== 'claimable' || !assessment.claimAmount) return;
     return {
       kind: 'available',

@@ -214,7 +214,13 @@ describe.each(['memory', 'sqlite'] as const)('v3 Batch Mint authorization (%s)',
       const quotes = await fund(method);
       const { mint, repo } = ctx.h;
       mint.batchBehaviors.push('issue-then-drop');
+      const admission = mint.requests.length;
       const batch = await ctx.mint.batch.execute({ mintUrl, method, members });
+      expect(mint.requests.slice(admission).map((r) => r.path)).toEqual([
+        `/v1/mint/quote/${method}/check`,
+        `/v1/mint/${method}/batch`,
+      ]);
+      expect(mint.requests[admission]?.body).toEqual({ quotes: [quoteId, secondId] });
       expect(batch.state).toBe('executing');
       expect(quotes.map((q) => q.amountIssued)).toEqual([10, 4]);
       expect(await ready()).toBe(4);
@@ -261,6 +267,31 @@ describe.each(['memory', 'sqlite'] as const)('v3 Batch Mint authorization (%s)',
       expect(quotes.map((q) => q.amountIssued)).toEqual([10, 4]);
     },
   );
+
+  it('rolls back conflicting batch observations and verifies both positions on retry', async () => {
+    const method = 'bolt12';
+    const [first] = await fund(method);
+    first!.amountPaid++;
+    const before = await counter();
+    const { mint } = ctx.h;
+    mint.checkQuoteBatchResponse = ([a, b]) => Response.json([a, { ...b, amount_paid: 1 }]);
+    await expect(ctx.mint.batch.execute({ mintUrl, method, members })).rejects.toThrow(
+      'stale or conflicting',
+    );
+    expect(await counter()).toEqual(before);
+    expect(await ctx.mint.batch.listInFlight()).toEqual([]);
+    expect(mint.batchRequests).toHaveLength(0);
+    await ctx.restartSession();
+    expect((await ctx.storedQuote(method))?.amountPaid.toNumber()).toBe(16);
+    mint.checkQuoteBatchResponse = undefined;
+    const result = await ctx.mint.batch.execute({ mintUrl, method, members });
+    expect(result.state).toBe('finalized');
+    expect(result.members.map((m) => m.startingAmountIssued?.toNumber())).toEqual([7, 0]);
+    expect(mint.requests.filter((r) => r.path.endsWith('/check')).map((r) => r.body)).toEqual([
+      { quotes: [quoteId, secondId] },
+      { quotes: [quoteId, secondId] },
+    ]);
+  });
 
   it('replays a lost request after top-ups without polling or replacing any member', async () => {
     const method = 'bolt12';

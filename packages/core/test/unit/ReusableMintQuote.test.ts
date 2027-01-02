@@ -205,6 +205,26 @@ describe.each(['bolt12', 'onchain'] as const)('Reusable %s quotes', (method) => 
     }
   });
 
+  it('checks exactly the requested batch while the watcher is still waiting', async () => {
+    for (const quote of ['a', 'b', 'unrelated'])
+      await h.quote({ quote, method, amountPaid: 10, pubkey: ownedKey.publicKeyHex });
+    const { respond } = await watch();
+    try {
+      const start = h.mint.requests.length;
+      const batch = await h.coco.ops.mint.batch.execute({
+        mintUrl: h.mint.mintUrl,
+        method,
+        members: [{ quoteId: 'b' }, { quoteId: 'a' }],
+      });
+      expect(batch.state).toBe('finalized');
+      expect(
+        h.mint.requests.slice(start).filter((r) => r.path.startsWith('/v1/mint/quote/')),
+      ).toEqual([{ path: `/v1/mint/quote/${method}/check`, body: { quotes: ['b', 'a'] } }]);
+    } finally {
+      respond();
+    }
+  });
+
   it('checks the stored pubkey before the unit on refresh', async () => {
     const { remote, ref } = await seedQuote();
     remote.pubkey = foreignKey.publicKeyHex;

@@ -1,10 +1,13 @@
 import type { EventBus, CoreEvents } from '@core/events';
 import type { Logger } from '../../logging/Logger.ts';
-import type { AvailableMintClaim, MintMethod, MintOperationService } from '@core/operations/mint';
+import type { MintMethod, MintOperationService } from '@core/operations/mint';
 import { canReplaceMint } from '../../operations/mint/MintOperation.ts';
 import type { MintQuoteRef } from '../../models/QuoteIdentity.ts';
 import { mintQuoteLockKey } from '../../operations/MintScopedLock.ts';
-import type { BatchMintQuoteClaims } from '../../operations/batchMint/BatchMintQuoteClaims.ts';
+import type {
+  BatchMintQuoteClaims,
+  BatchMintCandidate,
+} from '../../operations/batchMint/BatchMintQuoteClaims.ts';
 import { isMintSwapQuiescentState } from '../../operations/mintSwap/MintSwapOperation.ts';
 import type { QuoteLifecycle } from '../../quotes/QuoteLifecycle.ts';
 import type { MintService } from '../MintService.ts';
@@ -92,7 +95,9 @@ export class MintOperationProcessor {
       schedule(quote, false);
     };
     this.subscriptions.push(
-      this.bus.on('mint-quote:updated', (ref) => schedule(ref)),
+      this.bus.on('mint-quote:updated', (ref) => {
+        if (!this.batchMintQuoteClaims?.isOwnObservation(ref.quote)) schedule(ref);
+      }),
       this.bus.on('mint-op:pending', ({ operation }) => {
         if (operation.state === 'pending') schedule(operation, false);
       }),
@@ -225,7 +230,7 @@ export class MintOperationProcessor {
     for (const [key] of claims) this.claimingQuotes.add(key);
     this.trackClaimTask(async () => {
       try {
-        const available: AvailableMintClaim[] = [];
+        const available: BatchMintCandidate[] = [];
         for (const [key, ref] of claims) {
           if (!this.running) return;
           try {
@@ -234,8 +239,15 @@ export class MintOperationProcessor {
             if (!(await this.mintOperations.canResolve(ref))) continue;
             this.quotesAwaitingParentStop.delete(key);
             const failure = this.failures.get(key);
-            const claim = await this.mintOperations.getMintQuoteClaim(ref, !!failure);
+            const claim =
+              batch && !failure
+                ? await this.mintOperations.getMintQuoteClaimCandidate(ref)
+                : await this.mintOperations.getMintQuoteClaim(ref, !!failure);
             if (!claim || !this.running) continue;
+            if (claim.kind === 'candidate') {
+              available.push({ ...ref, unit: claim.quote.unit });
+              continue;
+            }
             if (claim.kind === 'available' && failure) {
               // One eligible replacement for each payment/keyset combination. Self-generated
               // pending events and observation timestamps cannot reset the limit.
@@ -244,8 +256,7 @@ export class MintOperationProcessor {
               failure.attempted = claim.evidence;
               if (!retry) continue;
             }
-            if (batch && claim.kind === 'available' && !failure) available.push(claim);
-            else await this.mintOperations.claimMintQuote(claim);
+            await this.mintOperations.claimMintQuote(claim);
           } catch (error) {
             this.logClaimFailure(ref, error);
           }

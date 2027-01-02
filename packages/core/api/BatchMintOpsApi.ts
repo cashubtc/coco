@@ -39,8 +39,9 @@ export class BatchMintOpsApi {
   constructor(private readonly service: BatchMintOperationService) {}
 
   /**
-   * Reserve every member together and submit one exact NUT-29 request. Coco verifies reusable
-   * balances before choosing amounts, reusing checks for less than 30 seconds in this session.
+   * Reserve every member together and submit one exact NUT-29 issuance. Coco skips reusable
+   * quote checks when every balance was verified less than 30 seconds ago in this session.
+   * Otherwise it checks all members in one NUT-29 request before choosing amounts.
    * A busy member or failed check rejects the group before allocation. Resolves `finalized` on issuance,
    * `failed` on confirmed non-issuance, or `executing` with all reservations intact while the
    * outcome is ambiguous. Use `recovery.run()` to resume it.

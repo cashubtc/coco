@@ -217,6 +217,22 @@ function failedSelection(
 
 type Candidate = { snapshot: MintMethodQuoteSnapshot; responseIndex: number };
 
+/** Admission needs exactly one valid observation per member, in request order. */
+export function requireMintQuoteBatchResponse(
+  method: MintMethod,
+  quoteIds: readonly string[],
+  response: MintMethodQuoteSnapshot[],
+): MintMethodQuoteSnapshot[] {
+  if (!Array.isArray(response))
+    throw new MintQuoteValidationError('Mint quote batch check returned a non-array response');
+  const { outcomes, responseFailures } = attributeResponse(method, new Set(quoteIds), response);
+  if (responseFailures.length) throw responseFailures[0]!.error;
+  return outcomes.map((outcome) => {
+    if (outcome.status === 'failed') throw outcome.failure.error;
+    return outcome.snapshot;
+  });
+}
+
 function attributeResponse(
   method: MintMethod,
   selected: ReadonlySet<string>,

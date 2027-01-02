@@ -102,7 +102,80 @@ describe('Automatic Batch Mint claiming', () => {
           : { single: (body as { quote: string }).quote },
       );
 
+  const quoteChecks = () =>
+    h.mint.requests
+      .filter(({ path }) => path.startsWith('/v1/mint/quote/'))
+      .map(({ path, body }) => [path, (body as { quotes: string[] } | undefined)?.quotes]);
+
   describe('startup sweep', () => {
+    it('checks compatible chunks independently and defers a malformed chunk without fan-out', async () => {
+      for (const [method, unit, ids] of [
+        ['bolt12', 'sat', ['a', 'b', 'c', 'd', 'e']],
+        ['bolt12', 'usd', ['f', 'g']],
+        ['onchain', 'sat', ['h', 'i']],
+      ] as const) {
+        for (const quote of ids)
+          await h.quote({ quote, method, unit, amountPaid: 8, pubkey: ownedKey.publicKeyHex });
+      }
+      await h.quote({
+        quote: 'empty',
+        method: 'bolt12',
+        amountPaid: 0,
+        pubkey: ownedKey.publicKeyHex,
+      });
+      h.mint.checkQuoteBatchResponse = (quotes) => {
+        if (quotes[0]?.quote === 'a')
+          return Response.json([
+            { ...quotes[0], amount_paid: 9 },
+            quotes[1],
+            { ...quotes[2], amount_issued: 10 },
+          ]);
+      };
+      await openSession({ processIntervalMs: PROCESS_INTERVAL_MS });
+      await h.coco.waitForMintOperationProcessor();
+
+      expect(quoteChecks()).toEqual([
+        ['/v1/mint/quote/bolt12/check', ['a', 'b', 'c']],
+        ['/v1/mint/quote/bolt12/check', ['d', 'e']],
+        ['/v1/mint/quote/bolt12/check', ['f', 'g']],
+        ['/v1/mint/quote/onchain/check', ['h', 'i']],
+      ]);
+      expect(mintCalls()).toEqual([
+        { batch: ['d', 'e'] },
+        { batch: ['f', 'g'] },
+        { batch: ['h', 'i'] },
+      ]);
+    });
+
+    it('caps automatic checks at 100 and rejects an oversized explicit group without splitting it', async () => {
+      await h.dispose();
+      h.uninstall();
+      h = await createBatchMintHarness({ nut29: { max_batch_size: 250 } });
+      const method = 'bolt12';
+      const ids = Array.from({ length: 102 }, (_, i) => `q-${i}`);
+      for (const quote of ids)
+        await h.quote({ quote, method, amountPaid: 1, pubkey: ownedKey.publicKeyHex });
+      const mintUrl = h.mint.mintUrl;
+      await expect(
+        h.coco.ops.mint.batch.execute({
+          mintUrl,
+          method,
+          members: ids.map((quoteId) => ({ quoteId })),
+        }),
+      ).rejects.toMatchObject({ reason: 'batch_too_large' });
+      expect(quoteChecks()).toEqual([]);
+      h.mint.checkQuoteBatchResponse = (quotes) => {
+        if (quotes.length === 100) return Response.json(quotes.slice(1));
+      };
+      await openSession({ processIntervalMs: 200 });
+      await h.coco.waitForMintOperationProcessor();
+      expect(quoteChecks()).toEqual([
+        ['/v1/mint/quote/bolt12/check', ids.slice(0, 100)],
+        ['/v1/mint/quote/bolt12/check', ids.slice(100)],
+      ]);
+      expect(mintCalls()).toEqual([{ batch: ids.slice(100) }]);
+    });
+
     it('claims each chunk within the batch limit as one Batch Mint Operation', async () => {
       for (const quote of ['a', 'b', 'c', 'd']) await paid(quote);
 
@@ -191,6 +264,33 @@ describe('Automatic Batch Mint claiming', () => {
   });
 
   describe('Mint Operation Processor', () => {
+    it.each([29_999, 30_000])(
+      'groups observations before checking an automatic claim at %i ms',
+      async (elapsed) => {
+        using clock = spyOn(performance, 'now').mockReturnValue(0);
+        const mintUrl = h.mint.mintUrl;
+        for (const quote of ['a', 'b'])
+          await h.quote({ quote, method: 'onchain', amountPaid: 0, pubkey: ownedKey.publicKeyHex });
+        await openSession({ processIntervalMs: PROCESS_INTERVAL_MS });
+        await h.coco.waitForMintOperationProcessor();
+        await inOneProcessingTurn(async () => {
+          for (const quoteId of ['a', 'b']) {
+            h.mint.quotes.get(quoteId)!.amountPaid = 8;
+            await h.coco.quotes.mint.refresh({ mintUrl, quoteId });
+            clock.mockReturnValue(1);
+          }
+          clock.mockReturnValue(elapsed);
+        });
+        await h.coco.waitForMintOperationProcessor();
+        expect(quoteChecks()).toEqual([
+          ['/v1/mint/quote/onchain/a', undefined],
+          ['/v1/mint/quote/onchain/b', undefined],
+          ...(elapsed === 30_000 ? [['/v1/mint/quote/onchain/check', ['a', 'b']]] : []),
+        ]);
+        expect(mintCalls()).toEqual([{ batch: ['a', 'b'] }]);
+      },
+    );
+
     it.each(['bolt12', 'onchain'] as const)(
       'rechecks %s after settlement when the payment event was already consumed',
       async (method) => {

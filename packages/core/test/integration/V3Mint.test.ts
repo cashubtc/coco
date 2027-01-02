@@ -54,7 +54,11 @@ if (
       // Drop the accepted on-chain response. CDK performs its own signature checks on replay.
       const send = globalThis.fetch;
       const responses: number[] = [];
+      const checks: Array<{ path: string; ids?: string[] }> = [];
       using transport = spyOn(globalThis, 'fetch').mockImplementation((async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.startsWith('/v1/mint/quote/'))
+          checks.push({ path, ids: init?.body ? JSON.parse(String(init.body)).quotes : undefined });
         const response = await send(input, init);
         if (String(input) === `${mintUrl}/v1/mint/onchain/batch`) {
           if (response.ok) {
@@ -98,6 +102,7 @@ if (
         }
         const first = method === 'bolt11' ? await fund() : quote;
         const second = await fund();
+        checks.length = 0;
         const batch = await mint.batch.execute({
           mintUrl,
           method,
@@ -106,6 +111,12 @@ if (
             { quoteId: second.quoteId, amount: 8 },
           ],
         });
+        // Settlement invalidated only the first reusable quote. Check the pair together.
+        expect(checks).toEqual(
+          method === 'bolt11'
+            ? []
+            : [{ path: `/v1/mint/quote/${method}/check`, ids: [first.quoteId, second.quoteId] }],
+        );
         expect(batch.members.map((m) => m.startingAmountIssued?.toNumber())).toEqual([
           method === 'bolt11' ? 0 : 7,
           0,
@@ -113,7 +124,9 @@ if (
         expect(batch.outputData.keep.every((o) => o.blindedMessage.id === active.id)).toBe(true);
         if (method === 'onchain') {
           expect(batch.state).toBe('executing');
+          checks.length = 0;
           await mint.batch.recovery.run();
+          expect(checks).toEqual([]);
           expect(responses).toEqual([200, 20008]);
           expect((await mint.batch.get(batch.id))?.state).toBe('executing');
           for (const member of [first, second]) {

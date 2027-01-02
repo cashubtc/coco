@@ -426,6 +426,13 @@ if (operation.state === 'executing') {
 - `recovery.run()` recovers every `executing` batch. Startup recovery also runs
   it together with mint recovery.
 
+For BOLT12 and on-chain batches, Coco skips the quote check when every member has
+matching accounting verified less than 30 seconds ago in this Coco Session. If any
+member needs verification, Coco checks **all members in one NUT-29 request**.
+The verification window starts when the reply arrives. If verification expires during
+preparation, Coco checks the whole group once more. This applies to explicit batches
+and automatic claims. Fixed BOLT11 batches need no admission check.
+
 `execute` rejects before reserving any member or allocating outputs when the group has fewer than 2
 or duplicate members, mixes methods or units, targets an untrusted mint, uses a
 method the mint does not advertise for NUT-29 or advertises a malformed or
@@ -435,8 +442,8 @@ mismatches its BOLT11 amount, has a nonterminal standalone mint operation, is
 coordinated by an active Mint Swap, or lacks a Wallet-owned NUT-20 quote key.
 Admission failures can throw `BatchMintAdmissionError` (with a `reason`),
 `UnknownMintError`, `MintQuoteKeyError` or `MintSwapChildOperationError`.
-If Coco cannot verify a reusable member, it reports the transport or validation error.
-Successful checks can update individual quote balances even when the batch is rejected.
+If Coco cannot verify every reusable member, it reports the transport or validation error.
+A successful check can update quote balances even when admission later fails.
 The batch reserves all its quotes together. A standalone reservation rejects the
 group with `standalone_operation` and another batch's reservation with `unclaimable`.
 A partial draw holds the entire quote until settlement.

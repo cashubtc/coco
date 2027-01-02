@@ -1,13 +1,19 @@
 import type { Logger } from '../../logging/Logger.ts';
+import type { MintQuote } from '../../models/MintQuote.ts';
+import type { MintQuoteRef } from '../../models/QuoteIdentity.ts';
 import type { MintService } from '../../services/MintService.ts';
-import type { AvailableMintClaim, MintOperationService } from '../mint/MintOperationService.ts';
+import type { MintOperationService } from '../mint/MintOperationService.ts';
 import {
-  DeferredMintQuoteClaim,
+  DeferredBatchMintClaim,
   type BatchMintOperationService,
 } from './BatchMintOperationService.ts';
 
+export interface BatchMintCandidate extends MintQuoteRef {
+  unit: string;
+}
+
 export interface BatchMintQuoteClaimsDependencies {
-  mintOperations: Pick<MintOperationService, 'claimMintQuote'>;
+  mintOperations: Pick<MintOperationService, 'getMintQuoteClaim' | 'claimMintQuote'>;
   batchMintOperations: Pick<BatchMintOperationService, 'execute' | 'isBatchMintUnavailable'>;
   mintService: Pick<MintService, 'getNut29BatchMintLimit'>;
   logger?: Logger;
@@ -15,13 +21,20 @@ export interface BatchMintQuoteClaimsDependencies {
 
 /** Group only free, funded quotes. The processor owns reassessment and coalesces fallback work. */
 export class BatchMintQuoteClaims {
+  private readonly observations = new WeakSet<MintQuote>();
+
   constructor(private readonly dependencies: BatchMintQuoteClaimsDependencies) {}
 
+  /** An update from our own check is already being processed, even if renewal later fails. */
+  isOwnObservation(quote: MintQuote): boolean {
+    return this.observations.has(quote);
+  }
+
   async claimMintQuotes(
-    claims: readonly AvailableMintClaim[],
-    fallback: (claim: AvailableMintClaim) => void,
+    claims: readonly BatchMintCandidate[],
+    fallback: (claim: BatchMintCandidate) => void,
   ): Promise<void> {
-    const groups = new Map<string, AvailableMintClaim[]>();
+    const groups = new Map<string, BatchMintCandidate[]>();
     for (const claim of claims) {
       const key = JSON.stringify([claim.mintUrl, claim.method, claim.unit]);
       const group = groups.get(key) ?? [];
@@ -55,8 +68,6 @@ export class BatchMintQuoteClaims {
           for (const claim of chunk) await this.claimSingle(claim);
           continue;
         }
-        const checks = new Map(chunk.map(({ quoteId, check }) => [quoteId, check]));
-        let deferred: string | undefined;
         try {
           const operation = await batchMintOperations.execute(
             {
@@ -64,28 +75,27 @@ export class BatchMintQuoteClaims {
               method,
               members: chunk.map(({ quoteId }) => ({ quoteId })),
             },
-            checks,
+            { beforePublish: (quote) => this.observations.add(quote) },
           );
           if (operation.state !== 'failed') continue;
         } catch (error) {
-          if (error instanceof DeferredMintQuoteClaim) deferred = error.quoteId;
           this.dependencies.logger?.warn('Automatic Batch Mint claim was not admitted', {
             mintUrl,
             method,
             quoteIds: chunk.map(({ quoteId }) => quoteId),
             error: error instanceof Error ? error.message : String(error),
           });
+          if (error instanceof DeferredBatchMintClaim) continue;
         }
-        for (const claim of chunk) {
-          if (claim.quoteId !== deferred) fallback(claim);
-        }
+        for (const claim of chunk) fallback(claim);
       }
     }
   }
 
-  private async claimSingle(claim: AvailableMintClaim): Promise<void> {
+  private async claimSingle(claim: BatchMintCandidate): Promise<void> {
     try {
-      await this.dependencies.mintOperations.claimMintQuote(claim);
+      const current = await this.dependencies.mintOperations.getMintQuoteClaim(claim);
+      if (current) await this.dependencies.mintOperations.claimMintQuote(current);
     } catch (error) {
       this.dependencies.logger?.warn('Failed to claim mint quote', {
         mintUrl: claim.mintUrl,
