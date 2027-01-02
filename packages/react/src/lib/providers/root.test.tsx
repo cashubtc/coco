@@ -1,184 +1,135 @@
-import { initializeCoco, type CocoConfig, type Manager } from '@cashu/coco-core';
-import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { initializeCoco, Manager, MemoryRepositories } from '@cashu/coco-core';
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { sessionConfig } from '../../test/session';
+import { createDeferred } from '../../test/testUtils';
+import { useManager } from '../contexts/ManagerContext';
+import { ManagerProvider } from './Manager';
 import { CocoCashuProvider } from './root';
 
-vi.mock('@cashu/coco-core', async () => {
-  const actual = await vi.importActual<typeof import('@cashu/coco-core')>('@cashu/coco-core');
-  return {
-    ...actual,
-    initializeCoco: vi.fn(),
-  };
-});
+const appManagers: Manager[] = [];
 
-const initializeCocoMock = vi.mocked(initializeCoco);
-
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   vi.restoreAllMocks();
+  for (const manager of appManagers.splice(0)) await manager.dispose();
 });
 
-async function waitForAssertion(assertion: () => void): Promise<void> {
-  let lastError: unknown;
-
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    try {
-      assertion();
-      return;
-    } catch (error) {
-      lastError = error;
-    }
-
-    await act(async () => {
-      await Promise.resolve();
-    });
-  }
-
-  throw lastError;
+function createConfig() {
+  return sessionConfig(new MemoryRepositories(), crypto.getRandomValues(new Uint8Array(64)));
 }
 
-function createManagerMock(): Manager {
-  return {
-    mint: {
-      getAllMints: vi.fn().mockResolvedValue([]),
-      addMint: vi.fn(),
-      trustMint: vi.fn(),
-      untrustMint: vi.fn(),
-      isTrustedMint: vi.fn(),
-    },
-    wallet: {
-      balances: {
-        byMint: vi.fn().mockResolvedValue({}),
-        byMintAndUnit: vi.fn().mockResolvedValue({}),
-        byUnit: vi.fn().mockResolvedValue({}),
-        totalByUnit: vi.fn().mockResolvedValue({}),
+async function appManager() {
+  const manager = await initializeCoco(createConfig());
+  appManagers.push(manager);
+  return manager;
+}
+
+for (const Provider of [ManagerProvider, CocoCashuProvider]) {
+  it(`${Provider.name} preserves child state only for the same app-owned Manager`, async () => {
+    const first = await appManager();
+    const second = await appManager();
+    const dispose = vi.spyOn(Manager.prototype, 'dispose');
+    const ensureSubscriptions = vi.spyOn(Manager.prototype, 'ensureSubscriptions');
+
+    let manager = first;
+    const { result, rerender, unmount } = renderHook(
+      () => {
+        const [draft, setDraft] = useState('');
+        return { manager: useManager(), draft, setDraft };
       },
-    },
-    on: vi.fn(),
-    off: vi.fn(),
-    ensureSubscriptions: vi.fn().mockResolvedValue(undefined),
-    dispose: vi.fn().mockResolvedValue(undefined),
-  } as unknown as Manager;
-}
-
-function createConfigMock(): CocoConfig {
-  return {
-    repo: {
-      init: vi.fn(),
-    },
-    seedGetter: vi.fn(),
-  } as unknown as CocoConfig;
-}
-
-describe('CocoCashuProvider', () => {
-  it('initializes a manager from config and renders the fallback until ready', async () => {
-    const manager = createManagerMock();
-    const config = createConfigMock();
-    initializeCocoMock.mockResolvedValue(manager);
-
-    const { getByText, queryByText } = render(
-      <CocoCashuProvider config={config} fallback={<div>Loading wallet</div>}>
-        <div>Wallet ready</div>
-      </CocoCashuProvider>,
+      {
+        reactStrictMode: true,
+        wrapper: ({ children }) => <Provider manager={manager}>{children}</Provider>,
+      },
     );
 
-    expect(getByText('Loading wallet')).not.toBeNull();
-    expect(queryByText('Wallet ready')).toBeNull();
+    act(() => result.current.setDraft('first wallet'));
+    rerender();
+    expect(result.current.manager).toBe(first);
+    expect(result.current.draft).toBe('first wallet');
 
-    await waitForAssertion(() => {
-      expect(getByText('Wallet ready')).not.toBeNull();
-    });
-
-    expect(initializeCocoMock).toHaveBeenCalledTimes(1);
-    expect(initializeCocoMock).toHaveBeenCalledWith(config);
+    manager = second;
+    rerender();
+    expect(result.current.manager).toBe(second);
+    expect(result.current.draft).toBe('');
+    await act(async () => unmount());
+    expect(dispose).not.toHaveBeenCalled();
+    expect(ensureSubscriptions).not.toHaveBeenCalled();
   });
+}
 
-  it('renders an initialization error fallback', async () => {
-    const config = createConfigMock();
-    initializeCocoMock.mockRejectedValue(new Error('seed unavailable'));
-
-    const { getByText, queryByText } = render(
+it('keeps inline config initial-only in StrictMode and disposes each owned Manager', async () => {
+  const ensureSubscriptions = vi.spyOn(Manager.prototype, 'ensureSubscriptions');
+  const plugin = { name: 'lifecycle', onInit: vi.fn(), onDispose: vi.fn() };
+  let config = createConfig();
+  let key = 1;
+  const { result, rerender, unmount } = renderHook(useManager, {
+    reactStrictMode: true,
+    wrapper: ({ children }) => (
       <CocoCashuProvider
-        config={config}
-        errorFallback={(error) => <div>Failed: {error.message}</div>}
+        key={key}
+        config={{ ...config, plugins: [plugin] }}
+        fallback="Loading wallet"
       >
-        <div>Wallet ready</div>
-      </CocoCashuProvider>,
-    );
-
-    await waitForAssertion(() => {
-      expect(getByText('Failed: seed unavailable')).not.toBeNull();
-    });
-
-    expect(queryByText('Wallet ready')).toBeNull();
+        {children}
+      </CocoCashuProvider>
+    ),
   });
 
-  it('continues to accept an already initialized manager', () => {
-    const manager = createManagerMock();
+  expect(screen.queryByText('Loading wallet')).not.toBeNull();
+  expect(result.current).toBeNull();
+  await waitFor(() => expect(result.current).toBeInstanceOf(Manager));
+  const manager = result.current;
+  config = createConfig();
+  await act(async () => rerender());
+  expect(result.current).toBe(manager);
+  expect(plugin.onInit).toHaveBeenCalledOnce();
+  expect(plugin.onDispose).not.toHaveBeenCalled();
 
-    const { getByText, unmount } = render(
-      <CocoCashuProvider manager={manager}>
-        <div>Wallet ready</div>
-      </CocoCashuProvider>,
-    );
-
-    expect(getByText('Wallet ready')).not.toBeNull();
-    expect(initializeCocoMock).not.toHaveBeenCalled();
-
-    unmount();
-
-    expect(manager.ensureSubscriptions).not.toHaveBeenCalled();
-    expect(manager.dispose).not.toHaveBeenCalled();
+  key = 2;
+  rerender();
+  await waitFor(() => {
+    expect(result.current).toBeInstanceOf(Manager);
+    expect(result.current).not.toBe(manager);
   });
+  expect(plugin.onInit).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(plugin.onDispose).toHaveBeenCalledOnce());
+  unmount();
+  await waitFor(() => expect(plugin.onDispose).toHaveBeenCalledTimes(2));
+  expect(ensureSubscriptions).not.toHaveBeenCalled();
+});
 
-  it('tears down an owned manager on unmount after initialization', async () => {
-    const manager = createManagerMock();
-    const config = createConfigMock();
-    initializeCocoMock.mockResolvedValue(manager);
+it('disposes the owned Manager when initialization finishes after StrictMode unmount', async () => {
+  const ensureSubscriptions = vi.spyOn(Manager.prototype, 'ensureSubscriptions');
+  const ready = createDeferred<void>();
+  const plugin = { name: 'delayed', onInit: vi.fn(() => ready.promise), onDispose: vi.fn() };
+  const { unmount } = render(
+    <CocoCashuProvider config={{ ...createConfig(), plugins: [plugin] }}>
+      Wallet ready
+    </CocoCashuProvider>,
+    { reactStrictMode: true },
+  );
+  await waitFor(() => expect(plugin.onInit).toHaveBeenCalledOnce());
+  unmount();
+  ready.resolve();
+  await waitFor(() => expect(plugin.onDispose).toHaveBeenCalledOnce());
+  expect(ensureSubscriptions).not.toHaveBeenCalled();
+});
 
-    const { getByText, unmount } = render(
-      <CocoCashuProvider config={config}>
-        <div>Wallet ready</div>
-      </CocoCashuProvider>,
-    );
+it('renders an initialization error fallback', async () => {
+  const config = createConfig();
+  vi.spyOn(config.repo, 'init').mockRejectedValue(new Error('storage unavailable'));
+  const { findByText, queryByText } = render(
+    <CocoCashuProvider
+      config={config}
+      errorFallback={(error) => <div>Failed: {error.message}</div>}
+    >
+      <div>Wallet ready</div>
+    </CocoCashuProvider>,
+  );
 
-    await waitForAssertion(() => {
-      expect(getByText('Wallet ready')).not.toBeNull();
-    });
-
-    unmount();
-
-    await waitForAssertion(() => {
-      expect(manager.dispose).toHaveBeenCalledTimes(1);
-    });
-    expect(manager.ensureSubscriptions).not.toHaveBeenCalled();
-  });
-
-  it('tears down an owned manager that resolves after unmount', async () => {
-    const manager = createManagerMock();
-    const config = createConfigMock();
-    let resolveInitialization: (manager: Manager) => void = () => {};
-    const initialization = new Promise<Manager>((resolve) => {
-      resolveInitialization = resolve;
-    });
-    initializeCocoMock.mockReturnValue(initialization);
-
-    const { unmount } = render(
-      <CocoCashuProvider config={config}>
-        <div>Wallet ready</div>
-      </CocoCashuProvider>,
-    );
-
-    unmount();
-
-    await act(async () => {
-      resolveInitialization(manager);
-      await initialization;
-    });
-
-    await waitForAssertion(() => {
-      expect(manager.dispose).toHaveBeenCalledTimes(1);
-    });
-    expect(manager.ensureSubscriptions).not.toHaveBeenCalled();
-  });
+  expect(await findByText('Failed: storage unavailable')).toBeDefined();
+  expect(queryByText('Wallet ready')).toBeNull();
 });

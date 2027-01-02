@@ -41,14 +41,22 @@ it('reopens a pending Send in two StrictMode observers and follows its finalizat
   };
   const sender = renderHook(() => useSendOperation(), options);
   const prepared = await act(() => sender.result.current.prepare({ mintUrl, amount: 20, unit }));
+  sender.rerender();
+  expect(sender.result.current.currentOperation?.id).toBe(prepared.id);
+
   await reopen();
   sender.rerender();
-  await waitFor(() => expect(sender.result.current.currentOperation?.id).toBe(prepared.id));
-  const refreshed = await act(() => sender.result.current.refresh());
-  expect(refreshed.state).toBe('prepared');
-  const { token } = await act(() => sender.result.current.execute());
-  const original = manager.wallet.encodeToken(token);
+  expect(sender.result.current.currentOperation).toBeNull();
+  expect(sender.result.current.status).toBe('idle');
   sender.unmount();
+
+  const resumed = renderHook(() => useSendOperation(prepared.id), options);
+  await waitFor(() => expect(resumed.result.current.currentOperation?.id).toBe(prepared.id));
+  const refreshed = await act(() => resumed.result.current.refresh());
+  expect(refreshed.state).toBe('prepared');
+  const { token } = await act(() => resumed.result.current.execute());
+  const original = manager.wallet.encodeToken(token);
+  resumed.unmount();
 
   await reopen();
   const first = renderHook(() => useSendOperation(prepared.id), options);

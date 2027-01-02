@@ -2,6 +2,18 @@ import type { Manager } from '@cashu/coco-core';
 import { useMemo } from 'react';
 import { ManagerCtx, useManagerContext } from '../contexts/ManagerContext';
 
+const managerKeys = new WeakMap<Manager, number>();
+let nextManagerKey = 0;
+
+function getManagerKey(manager: Manager): number {
+  let key = managerKeys.get(manager);
+  if (key === undefined) {
+    key = nextManagerKey++;
+    managerKeys.set(manager, key);
+  }
+  return key;
+}
+
 /**
  * Renders children only when manager is initialized.
  * Optionally accepts a fallback (e.g., spinner or null) while initializing,
@@ -22,6 +34,7 @@ export const ManagerGate = ({
   return <>{children}</>;
 };
 
+/** Scope child state to one Manager instance. Replacing it remounts the entire subtree. */
 export const ManagerProvider = ({
   manager,
   children,
@@ -38,5 +51,9 @@ export const ManagerProvider = ({
     }),
     [manager],
   );
-  return <ManagerCtx.Provider value={value}>{children}</ManagerCtx.Provider>;
+  return (
+    <ManagerCtx.Provider key={getManagerKey(manager)} value={value}>
+      {children}
+    </ManagerCtx.Provider>
+  );
 };
